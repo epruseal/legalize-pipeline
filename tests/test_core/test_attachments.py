@@ -361,6 +361,74 @@ def test_fetch_network_error_after_three_attempts(tmp_path):
     assert (meta["reason"], meta["attempts"], meta["http_status"]) == ("network_error", 3, None)
 
 
+def _short_read_errors():
+    import http.client
+
+    import urllib3
+
+    incomplete = urllib3.exceptions.IncompleteRead(10, 90)
+    protocol = urllib3.exceptions.ProtocolError("Connection broken: IncompleteRead", incomplete)
+    chunked = requests.exceptions.ChunkedEncodingError(protocol)
+    caused = urllib3.exceptions.ProtocolError("Connection broken")
+    caused.__cause__ = http.client.IncompleteRead(b"x", 5)
+    return {"incomplete": incomplete, "protocol": protocol, "chunked": chunked, "cause": caused}
+
+
+@pytest.mark.parametrize("name", ["incomplete", "protocol", "chunked", "cause"])
+def test_fetch_short_body_after_retries_is_truncated(tmp_path, name):
+    error = _short_read_errors()[name]
+    meta, session = _fetch_failure(tmp_path, *[FakeResponse(200, error=error) for _ in range(3)])
+    assert (meta["reason"], meta["attempts"], meta["http_status"]) == ("truncated", 3, 200)
+    assert len(session.requests) == 3
+
+
+def test_fetch_last_attempt_decides_short_body_reason(tmp_path):
+    import urllib3
+
+    short = _short_read_errors()["protocol"]
+    reset = urllib3.exceptions.ProtocolError("Connection aborted", ConnectionResetError(104, "reset"))
+    meta, _ = _fetch_failure(tmp_path, FakeResponse(200, error=short), FakeResponse(200, error=short),
+                             FakeResponse(200, error=reset), key="8")
+    assert meta["reason"] == "network_error"
+    meta, _ = _fetch_failure(tmp_path, requests.ConnectionError("down"), requests.ConnectionError("down"),
+                             FakeResponse(200, error=short), key="7")
+    assert meta["reason"] == "truncated"
+
+
+def test_fetch_short_body_from_real_server_is_truncated():
+    """A real socket short body goes through requests and urllib3 Content-Length enforcement."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    hits = []
+
+    class ShortBody(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"%PDF-short")
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), ShortBody)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        session = att.make_session()
+        session.trust_env = False
+        result = att.Fetcher(session, delay=0).download(f"http://127.0.0.1:{server.server_port}/LSW/flDownload.do?flSeq=1")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    assert (result.status, result.reason, result.attempts, result.http_status) == ("failed", "truncated", 3, 200)
+    assert len(hits) == 3
+
+
 def test_fetch_body_read_error_is_retried(tmp_path):
     import urllib3
 

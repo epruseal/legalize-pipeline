@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -345,7 +346,28 @@ class _Abort(Exception):
         self.http_status = http_status
 
 
-_NETWORK_ERRORS = (requests.RequestException, urllib3.exceptions.HTTPError, OSError)
+_NETWORK_ERRORS = (requests.RequestException, urllib3.exceptions.HTTPError, http.client.HTTPException, OSError)
+_SHORT_BODY_ERRORS = (urllib3.exceptions.IncompleteRead, http.client.IncompleteRead)
+
+
+def _is_short_body(error: BaseException) -> bool:
+    """Return True when the error chain shows a body shorter than Content-Length.
+
+    urllib3 raises IncompleteRead, often wrapped in ProtocolError, and requests can wrap
+    that again in ChunkedEncodingError. Search causes, contexts and exception arguments.
+    """
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, _SHORT_BODY_ERRORS):
+            return True
+        pending.extend(item for item in (current.__cause__, current.__context__, *current.args)
+                       if isinstance(item, BaseException))
+    return False
 
 
 def make_session() -> requests.Session:
@@ -428,9 +450,12 @@ class Fetcher:
                     response.close()
             except _Abort as abort:
                 return FetchResult("failed", attempts, reason=abort.reason, http_status=abort.http_status)
-            except _NETWORK_ERRORS:
+            except _NETWORK_ERRORS as error:
                 if attempts < MAX_ATTEMPTS:
                     continue
+                # The last attempt decides the reason. A short body is truncated, not a network error.
+                if _is_short_body(error):
+                    return FetchResult("failed", attempts, reason="truncated", http_status=200)
                 return FetchResult("failed", attempts, reason="network_error")
             return _judge_body(content, headers, attempts)
 
