@@ -51,6 +51,7 @@ def _guard_against_shared_cache_pollution():
     / `foo법` invariant violation. This fixture snapshots the cache dirs at
     session start and diffs at teardown.
     """
+    import core.attachments as attachments
     import core.quota_budget as quota_budget
 
     import admrules.cache as adm_cache
@@ -67,6 +68,8 @@ def _guard_against_shared_cache_pollution():
         ("precedents.cache.PREC_CACHE_DIR", prec_cache.PREC_CACHE_DIR),
         ("admrules.cache.CACHE_DIR", adm_cache.CACHE_DIR),
         ("ordinances.cache.CACHE_DIR", ord_cache.CACHE_DIR),
+        # 첨부 원문 캐시는 다시 받는 비용이 크다.
+        ("core.attachments.default_cache_root()", attachments.default_cache_root()),
     ]
     # Checkpoints are single files rather than directories, and are the kind of
     # shared state that silently leaks between tests: a test that skips
@@ -140,6 +143,81 @@ def _isolate_shared_ledgers(tmp_path, monkeypatch):
     monkeypatch.setattr(law_failures, "LOCK_FILE", tmp_path / "failed_msts.lock")
     monkeypatch.setattr(law_failures, "_FAILED_KEYS", None)
     monkeypatch.setattr(law_failures, "_FAILED_STAMP", None)
+
+
+@pytest.fixture(autouse=True)
+def _reset_attachment_rendering():
+    """Return attachment rendering to the default off state after every test."""
+    import core.attachments as attachments
+
+    yield
+    attachments.reset_rendering()
+
+
+class AttachmentStore:
+    """Write attachment cache records under a tmp_path root for tests."""
+
+    def __init__(self, root: Path):
+        self.root = root
+
+    def dir(self, key: str) -> Path:
+        from core.attachments import key_dir
+
+        return key_dir(self.root, key)
+
+    def write(self, key: str, name: str, content: bytes | str) -> Path:
+        path = self.dir(key) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content.encode("utf-8") if isinstance(content, str) else content)
+        return path
+
+    def record(self, key: str, name: str, record: dict) -> Path:
+        from core.attachments import dump_record
+
+        return self.write(key, name, dump_record(record))
+
+    def fetched(self, key: str, content: bytes = b"%PDF-1.7 test", fmt: str = "pdf") -> dict:
+        import hashlib
+
+        self.write(key, "file.bin", content)
+        meta = {"schema": 1, "key": key, "url": f"https://www.law.go.kr/LSW/flDownload.do?flSeq={key}",
+                "status": "ok", "sha256": hashlib.sha256(content).hexdigest(), "size": len(content),
+                "format": fmt, "fetched_at": "2026-12-08T00:00:00Z", "attempts": 1}
+        self.record(key, "meta.json", meta)
+        return meta
+
+    def fetch_failed(self, key: str, reason: str = "html_error", http_status: int | None = 200) -> dict:
+        meta = {"schema": 1, "key": key, "url": f"https://www.law.go.kr/LSW/flDownload.do?flSeq={key}",
+                "status": "failed", "reason": reason, "http_status": http_status,
+                "fetched_at": "2026-12-08T00:00:00Z", "attempts": 1}
+        self.record(key, "meta.json", meta)
+        return meta
+
+    def converted(self, key: str, markdown: str, content: bytes = b"%PDF-1.7 test") -> dict:
+        import hashlib
+
+        meta = self.fetched(key, content)
+        data = markdown.encode("utf-8")
+        self.write(key, "converted.md", data)
+        record = {"schema": 1, "status": "ok", "source_sha256": meta["sha256"],
+                  "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "converter": "kordoc 4.25.56"}
+        self.record(key, "convert.json", record)
+        return record
+
+    def convert_failed(self, key: str, reason: str = "unsupported_format", content: bytes = b"%PDF-1.7 test") -> dict:
+        meta = self.fetched(key, content)
+        record = {"schema": 1, "status": "failed", "source_sha256": meta["sha256"],
+                  "converter": "kordoc 4.25.56", "reason": reason}
+        self.record(key, "convert.json", record)
+        return record
+
+
+@pytest.fixture
+def attachment_store(tmp_path: Path, monkeypatch) -> AttachmentStore:
+    """An attachment cache under tmp_path. Commands also resolve it through the environment."""
+    root = tmp_path / "attachments"
+    monkeypatch.setenv("LEGALIZE_ATTACHMENT_CACHE_DIR", str(root))
+    return AttachmentStore(root)
 
 
 @pytest.fixture

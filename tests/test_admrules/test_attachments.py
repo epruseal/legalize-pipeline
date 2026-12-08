@@ -1,0 +1,141 @@
+"""Attachment rendering, snapshot mode and commands for administrative rules (pipeline#13)."""
+
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from admrules import attachments as admrule_attachments
+from admrules import cache, fetch_cache, snapshot, update
+from admrules.converter import xml_to_markdown
+from admrules.import_admrules import import_from_cache
+from core import attachments
+
+BYLAW = """<별표><별표번호>0001</별표번호><별표구분>별표</별표구분><별표제목>수수료</별표제목>
+<별표서식파일링크>/LSW/flDownload.do?flSeq=77</별표서식파일링크></별표>"""
+
+XML = f"""<AdmRulService><행정규칙ID>123</행정규칙ID><행정규칙일련번호>1</행정규칙일련번호>
+<행정규칙명>첨부 고시</행정규칙명><행정규칙종류>고시</행정규칙종류><소관부처명>금융감독원</소관부처명>
+<발령일자>20240101</발령일자><현행여부>Y</현행여부><제개정구분명>제정</제개정구분명><제개정구분코드>200401</제개정구분코드>
+<조문내용>제1조 본문 1</조문내용>{BYLAW}</AdmRulService>"""
+
+ATTACHMENT_ONLY = """<AdmRulService><행정규칙ID>9</행정규칙ID><행정규칙일련번호>9</행정규칙일련번호>
+<행정규칙명>원문 고시</행정규칙명><행정규칙종류>고시</행정규칙종류><소관부처명>금융감독원</소관부처명>
+<발령일자>20240101</발령일자><첨부파일><첨부파일명>원문.pdf</첨부파일명>
+<첨부파일링크>/LSW/flDownload.do?flSeq=88</첨부파일링크></첨부파일></AdmRulService>"""
+
+
+def test_default_off_output_ignores_cache(attachment_store):
+    attachment_store.converted("77", "수수료 표\n")
+    default = xml_to_markdown(XML)
+    with attachments.rendering_disabled():
+        assert xml_to_markdown(XML) == default
+    assert "원문키" not in default and "## 첨부" not in default
+
+
+def test_rendering_appends_after_body(attachment_store):
+    meta = attachment_store.fetched("77")
+    attachment_store.converted("77", "수수료 표\n")
+    default = xml_to_markdown(XML)
+    with attachments.configured(attachment_store.root):
+        markdown = xml_to_markdown(XML)
+    assert "  원문키: '77'\n  원문상태: '수집됨'\n" in markdown
+    assert f"  원문크기: {meta['size']}\n" in markdown
+    default_fm, default_body = default.split("---\n", 2)[1:]
+    fm, body = markdown.split("---\n", 2)[1:]
+    added = {"원문키": "77", "원문상태": "수집됨", "원문sha256": meta["sha256"], "원문크기": meta["size"],
+             "원문형식": "pdf", "변환상태": "변환됨"}
+    expected = yaml.safe_load(default_fm)
+    expected["첨부파일"][0].update(added)
+    assert yaml.safe_load(fm) == expected
+    assert body == default_body.rstrip("\n") + "\n\n## 첨부\n\n### 수수료\n\n수수료 표\n"
+
+
+def test_attachment_metadata_argument_path_is_annotated(attachment_store):
+    attachment_store.converted("5", "별지\n")
+    supplied = [{"별표번호": "1", "별표가지번호": "", "별표구분": "별지", "제목": "",
+                 "파일링크": attachments.download_url("5")}]
+    with attachments.configured(attachment_store.root):
+        markdown = xml_to_markdown(XML, attachment_metadata=supplied)
+    assert "  원문키: '5'\n" in markdown and "원문키: '77'" not in markdown
+    assert markdown.endswith("\n\n## 첨부\n\n### 별지 1\n\n별지\n")
+    assert supplied[0].get("원문키") is None
+
+
+def test_attachment_only_path_is_annotated(attachment_store):
+    attachment_store.converted("88", "원문 본문\n")
+    with attachments.configured(attachment_store.root):
+        markdown = xml_to_markdown(ATTACHMENT_ONLY)
+    assert "본문출처: 'attachment-only'" in markdown
+    assert "  별표구분: '원문첨부'\n  제목: '원문.pdf'\n" in markdown
+    assert "  원문키: '88'\n" in markdown
+    assert markdown.endswith("<https://www.law.go.kr/LSW/flDownload.do?flSeq=88>\n\n## 첨부\n\n### 원문.pdf\n\n원문 본문\n")
+
+
+def _init_repo(path):
+    subprocess.run(["git", "init", "-b", "main", str(path)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.invalid"], check=True)
+
+
+@pytest.fixture
+def published(tmp_path, monkeypatch, attachment_store):
+    """A repository rebuilt with --attachments, and request counting for later updates."""
+    from admrules import api_client, rebuild
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", XML.encode("utf-8"))
+    attachment_store.converted("77", "수수료 표\n")
+    snapshot.write_current_snapshot([{"행정규칙ID": "123", "행정규칙일련번호": "1", "현행연혁구분": "현행",
+                                      "제개정구분명": "제정"}])
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    monkeypatch.setattr(sys, "argv", ["admrules.rebuild", "--repo", str(repo), "--commit", "--attachments"])
+    rebuild.main()
+    assert attachments.rendering_root() == attachment_store.root
+    attachments.reset_rendering()
+    calls = []
+    monkeypatch.setattr(api_client, "_request", lambda url, params: calls.append(params) or SimpleNamespace(content=XML.encode()))
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kw: [
+        {"행정규칙ID": "123", "행정규칙일련번호": "1", "현행연혁구분": "현행", "제개정구분명": "제정"}
+    ] if kw.get("history") is False else [])
+    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
+    return SimpleNamespace(repo=repo, calls=calls, store=attachment_store)
+
+
+def test_snapshot_same_mode_does_not_refetch(published):
+    body = next(published.repo.rglob("본문.md")).read_text(encoding="utf-8")
+    assert body.endswith("\n\n## 첨부\n\n### 수수료\n\n수수료 표\n")
+    head = subprocess.check_output(["git", "-C", str(published.repo), "rev-parse", "HEAD"])
+    with attachments.configured(published.store.root):
+        result = update.run(repo=published.repo, commit=True, workers=1)
+    assert result["snapshot_refetched"] == 0 and result["committed"] == 0
+    assert published.calls == []
+    assert subprocess.check_output(["git", "-C", str(published.repo), "rev-parse", "HEAD"]) == head
+
+
+def test_snapshot_mode_switch_requires_rebuild(published):
+    with pytest.raises(snapshot.RebuildRequired, match="rebuild required"):
+        update.run(repo=published.repo, commit=True, workers=1)
+    assert len(published.calls) == 1
+
+
+def test_snapshot_state_change_after_publication_requires_rebuild(published):
+    published.store.convert_failed("77", "timeout")
+    with attachments.configured(published.store.root), pytest.raises(snapshot.RebuildRequired):
+        update.run(repo=published.repo, commit=True, workers=1)
+    assert len(published.calls) == 1
+
+
+def test_command_includes_retired_serials_and_source_attachments(tmp_path, monkeypatch, attachment_store, capsys):
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", XML.encode("utf-8"))
+    retired = tmp_path / "cache" / "retired"
+    retired.mkdir()
+    (retired / "9.xml").write_bytes(ATTACHMENT_ONLY.encode("utf-8"))
+    assert cache.list_cached_serials() == ["1", "9"]
+    assert [attachments.attachment_key(a) for a in admrule_attachments.attachments_for("9")] == ["88"]
+    assert admrule_attachments.main(["status", "--all"]) == 0
+    assert capsys.readouterr().out.startswith("documents=2 keys=2 link_errors=0\n")
