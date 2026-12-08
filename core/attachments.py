@@ -195,7 +195,8 @@ def _load_record(path: Path) -> dict | None:
         return None
     try:
         parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_Pairs, parse_constant=_reject_constant)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers invalid UTF-8, JSONDecodeError and integers above the digit limit.
         raise AttachmentCacheError(f"{path}: invalid JSON: {exc}") from exc
     if not isinstance(parsed, _Pairs):
         raise AttachmentCacheError(f"{path}: top level is not an object")
@@ -289,6 +290,10 @@ def read_convert(directory: Path) -> dict | None:
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _converted_matches(directory: Path, record: dict) -> bool:
+    return _file_matches(directory / "converted.md", record["sha256"], record["size"])
 
 
 def _file_matches(path: Path, sha256: str, size: int) -> bool:
@@ -503,7 +508,8 @@ def fetch_key(fetcher: Fetcher, root: Path, key: str, *, retry_failed: bool = Fa
             _replace_file(directory / "meta.json", dump_record(record))
             return "fetched"
         record.update(reason=result.reason, http_status=result.http_status)
-        for name in ("file.bin", "converted.md", "convert.json"):
+        # Remove convert.json before converted.md, so a concurrent build sees no conversion, not a damaged one.
+        for name in ("file.bin", "convert.json", "converted.md"):
             _remove(directory / name)
         _replace_file(directory / "meta.json", dump_record(record))
         return "failed"
@@ -603,7 +609,9 @@ def convert_key(root: Path, key: str, *, kordoc: str, converter: str,
             return "not_fetched"
         previous = read_convert(directory)
         if previous is not None and previous["source_sha256"] == meta["sha256"]:
-            if previous["status"] == "ok" or not retry_failed:
+            if previous["status"] == "ok" and _converted_matches(directory, previous):
+                return "skipped"
+            if previous["status"] == "failed" and not retry_failed:
                 return "skipped"
         source = directory / "file.bin"
         if not _file_matches(source, meta["sha256"], meta["size"]):
@@ -856,8 +864,10 @@ def _status_of(root: Path, key: str, counts: Counter, reasons: Counter) -> None:
     elif record["status"] == "failed":
         counts["변환실패"] += 1
         reasons[f"변환실패:{record['reason']}"] += 1
-    else:
+    elif _converted_matches(directory, record):
         counts["변환됨"] += 1
+    else:
+        counts["손상"] += 1
 
 
 def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:

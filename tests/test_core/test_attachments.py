@@ -28,6 +28,7 @@ LINK_VECTORS = [
     ("https://www.law.go.kr.evil.example/flDownload.do?flSeq=1", None),
     ("https://user@www.law.go.kr/flDownload.do?flSeq=1", None),
     ("https://www.law.go.kr:8443/flDownload.do?flSeq=1", None),
+    ("https://a:1.law.go.kr/flDownload.do?flSeq=1", None),
     ("https://www.law.go.kr/LSW/flDownload.do?flSeq=12a", None),
     ("https://www.law.go.kr/LSW/flDownload.do?flSeq=1&flSeq=2", None),
     ("https://www.law.go.kr/LSW/flDownload.do?flSeq=&flSeq=5", None),
@@ -149,6 +150,10 @@ def test_valid_records_are_read(tmp_path):
     assert att.read_convert(tmp_path / "missing") is None
 
 
+def _with_extra(raw_value: bytes) -> bytes:
+    return att.dump_record(_meta_ok())[:-2] + b',\n  "extra": ' + raw_value + b"\n}\n"
+
+
 META_CORRUPTIONS = [
     ("not json", b"{"),
     ("array", b"[]\n"),
@@ -178,6 +183,12 @@ META_CORRUPTIONS = [
     ("failed http_status bool", att.dump_record(_meta_failed(http_status=False))),
     ("failed http_status missing", att.dump_record(_without(_meta_failed(), "http_status"))),
     ("failed attempts negative", att.dump_record(_meta_failed(attempts=-1))),
+    ("huge integer in extra field", _with_extra(b"9" * 5000)),
+    ("NaN in extra field", _with_extra(b"NaN")),
+    ("Infinity in extra field", _with_extra(b"Infinity")),
+    ("-Infinity in extra field", _with_extra(b"-Infinity")),
+    ("deep nesting in extra field", _with_extra(b"[" * 200000 + b"]" * 200000)),
+    ("invalid UTF-8", att.dump_record(_meta_ok())[:-2] + b',\n  "x": "\xff"\n}\n'),
 ]
 
 
@@ -270,8 +281,11 @@ def test_fetch_success_writes_file_then_meta(tmp_path, monkeypatch):
     order = []
     original = att._replace_file
     monkeypatch.setattr(att, "_replace_file", lambda path, content: order.append(path.name) or original(path, content))
-    fetcher, session, _ = _fetcher(FakeResponse(200, PDF, {"Content-Length": str(len(PDF))}))
+    response = FakeResponse(200, PDF, {"Content-Length": str(len(PDF))})
+    fetcher, session, _ = _fetcher(response)
     assert att.fetch_key(fetcher, tmp_path, "157579739") == "fetched"
+    assert response.raw.calls and all(decode is False for decode in response.raw.calls)
+    assert response.closed
     directory = att.key_dir(tmp_path, "157579739")
     assert order == ["file.bin", "meta.json"]
     assert (directory / "file.bin").read_bytes() == PDF
@@ -531,7 +545,7 @@ def test_refetch_failure_removes_files_before_meta(attachment_store, monkeypatch
     monkeypatch.setattr(att, "_replace_file", lambda path, data: events.append(("write", path.name)) or original_replace(path, data))
     fetcher, _, _ = _fetcher(FakeResponse(404))
     assert att.fetch_key(fetcher, attachment_store.root, "11") == "failed"
-    assert events == [("rm", "file.bin"), ("rm", "converted.md"), ("rm", "convert.json"), ("write", "meta.json")]
+    assert events == [("rm", "file.bin"), ("rm", "convert.json"), ("rm", "converted.md"), ("write", "meta.json")]
     assert sorted(p.name for p in attachment_store.dir("11").iterdir()) == [".lock", "meta.json"]
 
 
@@ -964,3 +978,30 @@ def test_apply_rendering_argument(attachment_store):
     assert att.rendering_root() is None
     att.apply_rendering_argument(parser.parse_args(["--attachments"]))
     assert att.rendering_root() == attachment_store.root
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+def test_convert_redoes_ok_record_with_damaged_markdown(attachment_store, kordoc, damage):
+    attachment_store.converted("50", "old\n", b"MODE:ok\nnew")
+    path = attachment_store.dir("50") / "converted.md"
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_text("odd\n")
+    assert att.convert_key(attachment_store.root, "50", kordoc=str(kordoc), converter="kordoc 4.25.56") == "converted"
+    assert path.read_text() == "new\n"
+    record = att.read_convert(attachment_store.dir("50"))
+    assert record["sha256"] == hashlib.sha256(b"new\n").hexdigest()
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+def test_status_counts_damaged_converted_markdown(attachment_store, capsys, damage):
+    attachment_store.converted("100", "x\n")
+    path = attachment_store.dir("100") / "converted.md"
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_text("y\n")
+    assert att.run_cli(_corpus({"a": [_item("100")]}), ["status", "--all"]) == 0
+    out = capsys.readouterr().out
+    assert "변환됨: 0\n" in out and "손상: 1\n" in out
