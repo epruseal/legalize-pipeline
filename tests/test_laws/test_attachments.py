@@ -109,8 +109,13 @@ from unittest.mock import MagicMock  # noqa: E402
 from laws import failures  # noqa: E402
 
 
-def _damaged_detail(attachment_store):
-    attachment_store.write("31", "meta.json", b'{"schema": 1, "schema": 1}')
+def _damaged_detail(attachment_store, damage="duplicate"):
+    if damage == "duplicate":
+        attachment_store.write("31", "meta.json", b'{"schema": 1, "schema": 1}')
+    else:
+        shard = attachment_store.root / "031"
+        shard.mkdir(parents=True)
+        (shard / "31").write_text("not a directory")
     return {
         "metadata": {"법령명한글": "손상법", "법령MST": "31", "법령ID": "000031", "법령구분": "법률",
                      "법령구분코드": "", "소관부처명": "", "공포일자": "20240101", "공포번호": "1",
@@ -133,10 +138,11 @@ def no_ledger(monkeypatch):
     assert not failures.FAILED_FILE.exists()
 
 
-def test_damaged_cache_stops_import_from_cache(tmp_path, monkeypatch, attachment_store, no_ledger):
+@pytest.mark.parametrize("damage", ["duplicate", "not_a_directory"])
+def test_damaged_cache_stops_import_from_cache(tmp_path, monkeypatch, attachment_store, no_ledger, damage):
     from laws import import_laws
 
-    detail = _damaged_detail(attachment_store)
+    detail = _damaged_detail(attachment_store, damage)
     commit = MagicMock(return_value="abc")
     fake_cache = MagicMock()
     fake_cache.list_cached_msts.return_value = ["31"]

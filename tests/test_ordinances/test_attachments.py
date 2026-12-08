@@ -81,8 +81,9 @@ def test_command_lists_current_and_history_ids(tmp_path, monkeypatch, attachment
     assert capsys.readouterr().out.startswith("documents=2 keys=2 link_errors=0\n")
 
 
+@pytest.mark.parametrize("damage", ["array", "not_a_directory"])
 @pytest.mark.parametrize("entry", ["import", "cli"])
-def test_damaged_cache_stops_import_before_any_commit(tmp_path, monkeypatch, attachment_store, entry):
+def test_damaged_cache_stops_import_before_any_commit(tmp_path, monkeypatch, attachment_store, entry, damage):
     import subprocess
     import sys
     from unittest.mock import MagicMock
@@ -100,7 +101,11 @@ def test_damaged_cache_stops_import_before_any_commit(tmp_path, monkeypatch, att
               .replace("flSeq=166940347", "flSeq=9"))
     cache.put_detail("12346", second.encode("utf-8"), historical=True)
     attachment_store.converted("166940347", "정상\n")
-    attachment_store.write("9", "meta.json", b"[]")
+    if damage == "array":
+        attachment_store.write("9", "meta.json", b"[]")
+    else:
+        (attachment_store.root / "009").mkdir(parents=True)
+        (attachment_store.root / "009" / "9").write_text("not a directory")
     repo = tmp_path / "repo"
     subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
     with pytest.raises(attachments.AttachmentCacheError):

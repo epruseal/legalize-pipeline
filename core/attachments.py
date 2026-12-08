@@ -193,6 +193,9 @@ def _load_record(path: Path) -> dict | None:
         raw = path.read_bytes()
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        # A key path that is a file, or a permission error, is a damaged cache.
+        raise AttachmentCacheError(f"{path}: cannot read: {exc}") from exc
     try:
         parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_Pairs, parse_constant=_reject_constant)
     except (ValueError, RecursionError) as exc:
@@ -216,8 +219,20 @@ def _is_hex64(value) -> bool:
     return isinstance(value, str) and _HEX64_RE.fullmatch(value) is not None
 
 
-def _is_nonempty_str(value) -> bool:
-    return isinstance(value, str) and value != ""
+FETCH_REASONS = frozenset({
+    "too_many_redirects", "redirect_off_host", "network_error", "too_large", "unexpected_encoding",
+    "empty_body", "truncated", "html_error", "text_error",
+})
+CONVERT_REASONS = frozenset({"unsupported_format", "converter_error", "timeout", "empty_output", "output_too_large"})
+_HTTP_REASON_RE = re.compile(r"http_[0-9]{3}")
+
+
+def _is_fetch_reason(value) -> bool:
+    return isinstance(value, str) and (value in FETCH_REASONS or _HTTP_REASON_RE.fullmatch(value) is not None)
+
+
+def _is_convert_reason(value) -> bool:
+    return isinstance(value, str) and value in CONVERT_REASONS
 
 
 def _require(record: dict, path: Path, checks: dict[str, Callable[[object], bool]]) -> None:
@@ -253,7 +268,7 @@ def read_meta(directory: Path, key: str) -> dict | None:
     elif status == "failed":
         _require(record, path, {
             **common,
-            "reason": _is_nonempty_str,
+            "reason": _is_fetch_reason,
             "http_status": lambda value: value is None or _is_int(value),
             "attempts": lambda value: _is_int(value) and value >= 0,
         })
@@ -282,7 +297,7 @@ def read_convert(directory: Path) -> dict | None:
             "size": lambda value: _is_int(value) and value >= 1,
         })
     elif status == "failed":
-        _require(record, path, {**common, "reason": _is_nonempty_str})
+        _require(record, path, {**common, "reason": _is_convert_reason})
     else:
         raise AttachmentCacheError(f"{path}: invalid field 'status'")
     return record
@@ -732,8 +747,8 @@ def _annotate(root: Path, attachment: dict) -> tuple[dict, str | None]:
     path = directory / "converted.md"
     try:
         content = path.read_bytes()
-    except FileNotFoundError as exc:
-        raise AttachmentCacheError(f"{path}: missing converted Markdown") from exc
+    except OSError as exc:
+        raise AttachmentCacheError(f"{path}: cannot read converted Markdown: {exc}") from exc
     if len(content) != record["size"] or hashlib.sha256(content).hexdigest() != record["sha256"]:
         raise AttachmentCacheError(f"{path}: sha256 or size differs from convert.json")
     try:

@@ -189,6 +189,13 @@ META_CORRUPTIONS = [
     ("-Infinity in extra field", _with_extra(b"-Infinity")),
     ("deep nesting in extra field", _with_extra(b"[" * 200000 + b"]" * 200000)),
     ("invalid UTF-8", att.dump_record(_meta_ok())[:-2] + b',\n  "x": "\xff"\n}\n'),
+    ("failed reason unknown", att.dump_record(_meta_failed(reason="bogus"))),
+    ("failed reason convert code", att.dump_record(_meta_failed(reason="timeout"))),
+    ("failed reason http two digits", att.dump_record(_meta_failed(reason="http_40"))),
+    ("failed reason http four digits", att.dump_record(_meta_failed(reason="http_4040"))),
+    ("failed reason http upper", att.dump_record(_meta_failed(reason="HTTP_404"))),
+    ("failed reason http fullwidth digits", att.dump_record(_meta_failed(reason="http_\uff14\uff10\uff14"))),
+    ("failed reason http trailing newline", att.dump_record(_meta_failed(reason="http_404\n"))),
 ]
 
 
@@ -210,6 +217,8 @@ CONVERT_CORRUPTIONS = [
     ("converter int", att.dump_record(_convert_ok(converter=1))),
     ("failed reason empty", att.dump_record(_convert_failed(reason=""))),
     ("failed source sha missing", att.dump_record(_without(_convert_failed(), "source_sha256"))),
+    ("failed reason unknown", att.dump_record(_convert_failed(reason="bogus"))),
+    ("failed reason fetch code", att.dump_record(_convert_failed(reason="network_error"))),
 ]
 
 
@@ -218,6 +227,47 @@ def test_convert_corruption_is_a_build_error(tmp_path, label, content):
     (tmp_path / "convert.json").write_bytes(content)
     with pytest.raises(att.AttachmentCacheError):
         att.read_convert(tmp_path)
+
+
+@pytest.mark.parametrize("reason", sorted(att.FETCH_REASONS) + ["http_404", "http_200", "http_999"])
+def test_fetch_failure_reasons_are_accepted(tmp_path, reason):
+    (tmp_path / "meta.json").write_bytes(att.dump_record(_meta_failed(reason=reason)))
+    assert att.read_meta(tmp_path, "123")["reason"] == reason
+
+
+@pytest.mark.parametrize("reason", sorted(att.CONVERT_REASONS))
+def test_convert_failure_reasons_are_accepted(tmp_path, reason):
+    (tmp_path / "convert.json").write_bytes(att.dump_record(_convert_failed(reason=reason)))
+    assert att.read_convert(tmp_path)["reason"] == reason
+
+
+def test_unreadable_key_path_is_a_build_error(attachment_store):
+    shard = attachment_store.root / "123"
+    shard.mkdir(parents=True)
+    (shard / "123").write_text("not a directory")
+    with att.configured(attachment_store.root), pytest.raises(att.AttachmentCacheError, match="cannot read"):
+        att.annotate_attachments([_item("123")])
+
+
+def test_unreadable_record_is_a_build_error(attachment_store):
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root can read files without permission bits")
+    path = attachment_store.record("124", "meta.json", _meta_ok("124"))
+    path.chmod(0)
+    try:
+        with att.configured(attachment_store.root), pytest.raises(att.AttachmentCacheError, match="cannot read"):
+            att.annotate_attachments([_item("124")])
+    finally:
+        path.chmod(0o644)
+
+
+def test_converted_markdown_directory_is_a_build_error(attachment_store):
+    attachment_store.converted("125", "x\n")
+    path = attachment_store.dir("125") / "converted.md"
+    path.unlink()
+    path.mkdir()
+    with att.configured(attachment_store.root), pytest.raises(att.AttachmentCacheError, match="cannot read"):
+        att.annotate_attachments([_item("125")])
 
 
 def test_cache_error_is_not_a_value_error():
