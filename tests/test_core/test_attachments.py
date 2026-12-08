@@ -1,5 +1,6 @@
 """Tests for core/attachments.py (pipeline#13)."""
 
+import collections
 import contextlib
 import hashlib
 import json
@@ -197,9 +198,15 @@ META_CORRUPTIONS = [
     ("failed reason http upper", att.dump_record(_meta_failed(reason="HTTP_404"))),
     ("failed reason http fullwidth digits", att.dump_record(_meta_failed(reason="http_\uff14\uff10\uff14"))),
     ("failed reason http trailing newline", att.dump_record(_meta_failed(reason="http_404\n"))),
-    ("integer above u64 in extra field", _with_extra(str(2 ** 64).encode())),
-    ("integer below i64 in extra field", _with_extra(str(-(2 ** 63) - 1).encode())),
     ("size above u64", att.dump_record(_meta_ok(size=2 ** 64))),
+    ("attempts below i64", att.dump_record(_meta_ok(attempts=-(2 ** 63) - 1))),
+    ("attempts minus zero", att.dump_record(_meta_ok()).replace(b'"attempts": 1', b'"attempts": -0')),
+    ("failed attempts minus zero", att.dump_record(_meta_failed()).replace(b'"attempts": 0', b'"attempts": -0')),
+    ("failed http_status minus zero",
+     att.dump_record(_meta_failed()).replace(b'"http_status": null', b'"http_status": -0')),
+    ("failed http_status above u64", att.dump_record(_meta_failed(http_status=2 ** 64))),
+    ("128 nested arrays", _with_extra(b"[" * 127 + b"]" * 127)),
+    ("128 nested objects", _with_extra(b'{"a": ' * 127 + b"1" + b"}" * 127)),
     ("400-digit integer in extra field", _with_extra(b"9" * 400)),
     ("infinite float in extra field", _with_extra(b"1e400")),
     ("negative infinite float in extra field", _with_extra(b"-1e400")),
@@ -284,10 +291,21 @@ def test_converted_markdown_directory_is_a_build_error(attachment_store):
 @pytest.mark.parametrize("raw_value", [
     str(2 ** 64 - 1).encode(), str(-(2 ** 63)).encode(), b"1e308", b"-0.5", b"1e-400",
     b'"\\ud83d\\ude00"', b'{"nested": [1, 2.5, "\xea\xb0\x80"]}',
+    # serde_json reads these integers as f64. Only known integer fields reject them.
+    str(2 ** 64).encode(), str(-(2 ** 63) - 1).encode(), b"[" + str(2 ** 70).encode() + b"]",
+    b'{"x": ' + str(2 ** 64).encode() + b"}", b"-0", b"[-0]",
+    # 127 nested containers with the top-level object. serde_json accepts this depth.
+    b"[" * 126 + b"]" * 126, b'{"a": ' * 126 + b"1" + b"}" * 126,
 ])
 def test_boundary_values_in_extra_field_are_accepted(tmp_path, raw_value):
     (tmp_path / "meta.json").write_bytes(_with_extra(raw_value))
     assert att.read_meta(tmp_path, "123")["status"] == "ok"
+
+
+def test_integer_outside_serde_range_is_read_as_float(tmp_path):
+    (tmp_path / "meta.json").write_bytes(_with_extra(b"[" + str(2 ** 64).encode() + b", -0]"))
+    extra = att.read_meta(tmp_path, "123")["extra"]
+    assert extra == [float(2 ** 64), 0.0] and all(type(value) is float for value in extra)
 
 
 def test_cache_error_is_not_a_value_error():
@@ -1156,6 +1174,35 @@ def test_fetch_unparsable_location_from_real_server_is_off_host():
     assert hits == ["/f"]
 
 
+@pytest.mark.parametrize("separator", ["?", "#", "\\"])
+def test_redirect_authority_cut_by_urllib3_is_off_host(separator):
+    # The link rule reads "evil.example?.law.go.kr" as one host. urllib3 connects to evil.example.
+    # A loopback proxy receives every request, so a request to evil.example would show in hits.
+    start = "http://www.law.go.kr/f"
+    redirect = (b"HTTP/1.1 302 Found\r\nLocation: http://evil.example" + separator.encode()
+                + b".law.go.kr/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    served = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(PDF) + PDF
+    with raw_http_server(collections.defaultdict(lambda: served, {start: redirect})) as (proxy, hits):
+        fetcher = _real_fetcher()
+        fetcher.session.proxies = {"http": proxy}
+        result = fetcher.download(start)
+    assert (result.status, result.reason, result.attempts) == ("failed", "redirect_off_host", 1)
+    assert hits == [start]
+
+
+@pytest.mark.parametrize("url,allowed", [
+    ("https://www.law.go.kr/x", True),
+    ("https://WWW.LAW.GO.KR/x?y#z", True),
+    ("https://evil.example?.law.go.kr/x", False),
+    ("https://evil.example#.law.go.kr/x", False),
+    ("https://evil.example\\.law.go.kr/x", False),
+    ("https://[evil.law.go.kr/x", False),  # urllib3 cannot parse it.
+    ("https://evil.example/x", False),
+])
+def test_redirect_allowed(url, allowed):
+    assert att._redirect_allowed(url) is allowed
+
+
 # ---------------------------------------------------------------------------
 # Unreadable keys are skipped and reported. Later keys still run.
 # ---------------------------------------------------------------------------
@@ -1271,3 +1318,106 @@ def test_cli_convert_reports_corrupt_record_and_continues(attachment_store, kord
     assert att.run_cli(_corpus({"a": [_item("100"), _item("200")]}), ["convert", "--all"]) == 1
     assert "100: " in capsys.readouterr().err
     assert (attachment_store.dir("200") / "converted.md").exists()
+
+
+def _break_key(store, key, how):
+    """Make the whole key path unusable: a regular file, or a directory with mode 0."""
+    directory = store.dir(key)
+    if how == "file":
+        for child in directory.iterdir():
+            child.unlink()
+        directory.rmdir()
+        directory.write_text("not a directory")
+    else:
+        directory.chmod(0)
+    return directory
+
+
+def _restore_key(directory):
+    if directory.is_file():
+        directory.unlink()
+    else:
+        directory.chmod(0o755)
+
+
+KEY_BREAKS = ["file", "no_permission"]
+
+
+@pytest.mark.parametrize("how", KEY_BREAKS)
+@pytest.mark.parametrize("command", ["status", "convert", "fetch"])
+def test_cli_reports_unusable_key_path_and_continues(attachment_store, kordoc, monkeypatch, capsys, command, how):
+    _skip_if_root(how)
+    attachment_store.fetched("100", b"MODE:ok\nx")
+    attachment_store.fetched("200", b"MODE:ok\ny")
+    broken = _break_key(attachment_store, "100", how)
+    session = FakeSession(FakeResponse(200, PDF))
+    monkeypatch.setattr(att, "make_session", lambda: session)
+    monkeypatch.setenv("KORDOC_BIN", str(kordoc))
+    argv = {"status": ["status", "--all"], "convert": ["convert", "--all"],
+            "fetch": ["fetch", "--all", "--delay", "0", "--retry-failed"]}[command]
+    try:
+        assert att.run_cli(_corpus({"a": [_item("100")], "b": [_item("200")]}), argv) == 1
+    finally:
+        _restore_key(broken)
+    captured = capsys.readouterr()
+    assert "error: 100: " in captured.err
+    last = captured.out.splitlines()[-1] if command != "status" else captured.out
+    if command == "status":
+        assert "손상: 1\n" in last and "수집됨: 1\n" in last
+    elif command == "convert":
+        assert last == "converted=1 failed=0 skipped=0 not_fetched=0 source_mismatch=0"
+        assert (attachment_store.dir("200") / "converted.md").read_text() == "y\n"
+    else:
+        assert last == "fetched=0 failed=0 skipped=1"
+        assert session.requests == []
+
+
+def test_cli_status_counts_non_utf8_converted_markdown_as_damaged(attachment_store, capsys):
+    record = attachment_store.converted("100", "x\n")
+    content = b"\xff\n"
+    attachment_store.write("100", "converted.md", content)
+    attachment_store.record("100", "convert.json",
+                            {**record, "sha256": hashlib.sha256(content).hexdigest(), "size": len(content)})
+    attachment_store.converted("200", "y\n")
+    assert att.run_cli(_corpus({"a": [_item("100"), _item("200")]}), ["status", "--all"]) == 1
+    captured = capsys.readouterr()
+    assert "손상: 1\n" in captured.out and "변환됨: 1\n" in captured.out and "수집됨: 1\n" in captured.out
+    assert "invalid UTF-8" in captured.err
+
+
+def test_cli_reports_document_that_cannot_be_read_and_continues(attachment_store, capsys):
+    def attachments_for(document_id):
+        if document_id == "a":
+            raise OSError("broken cache file")
+        return [_item("200")]
+
+    attachment_store.converted("200", "y\n")
+    corpus = att.Corpus("test", lambda: ["a", "b"], attachments_for)
+    assert att.run_cli(corpus, ["status", "--all"]) == 1
+    captured = capsys.readouterr()
+    assert "documents=2 keys=1" in captured.out and "변환됨: 1\n" in captured.out
+    assert "error: a: broken cache file" in captured.err
+
+
+def test_replace_file_removes_temporary_file_when_replace_fails(tmp_path, monkeypatch):
+    def fail(source, target):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(att.os, "replace", fail)
+    with pytest.raises(OSError, match="replace failed"):
+        att._replace_file(tmp_path / "meta.json", b"{}")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_short_body_search_stops_on_cyclic_exception_chain():
+    error = ValueError("outer")
+    inner = RuntimeError("inner")
+    error.__context__ = inner
+    inner.__context__ = error
+    assert att._is_short_body(error) is False
+
+
+def test_missing_kordoc_executable_is_converter_error(tmp_path):
+    source = tmp_path / "file.bin"
+    source.write_bytes(PDF)
+    assert att._run_kordoc(str(tmp_path / "no-kordoc"), source, tmp_path, 5) == ("failed", "converter_error")

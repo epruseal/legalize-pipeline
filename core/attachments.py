@@ -82,10 +82,14 @@ def _strip_scheme(url: str) -> str | None:
     authority = rest[:slash]
     if "@" in authority or ":" in authority:
         return None
-    host = _ascii_lower(authority)
-    if host != "law.go.kr" and not host.endswith(".law.go.kr"):
+    if not _is_law_host(authority):
         return None
     return rest[slash:]
+
+
+def _is_law_host(host: str) -> bool:
+    host = _ascii_lower(host)
+    return host == "law.go.kr" or host.endswith(".law.go.kr")
 
 
 def link_key(url: str) -> str | None:
@@ -189,14 +193,23 @@ def _reject_constant(name: str):
 
 
 _INT_MIN, _INT_MAX = -(2 ** 63), 2 ** 64 - 1
+# serde_json stops at 128 nested arrays and objects. The top-level object counts as one.
+_MAX_DEPTH = 127
 
 
-def _parse_int(text: str) -> int:
-    # The compiler reads JSON with serde_json. Accept only integers in its i64 and u64 range.
-    value = int(text)
-    if not _INT_MIN <= value <= _INT_MAX:
-        raise AttachmentCacheError(f"integer out of range: {text[:40]}")
-    return value
+def _parse_int(text: str) -> int | float:
+    """Read an integer as serde_json does.
+
+    serde_json reads "-0" and integers outside the i64 and u64 range as f64.
+    Known integer fields then reject the float. An infinite value is an error.
+    """
+    if text == "-0":
+        return -0.0
+    if len(text.lstrip("-")) <= 20:  # 2**64 - 1 has 20 digits.
+        value = int(text)
+        if _INT_MIN <= value <= _INT_MAX:
+            return value
+    return _parse_float(text)
 
 
 def _parse_float(text: str) -> float:
@@ -210,20 +223,24 @@ def _has_lone_surrogate(text: str) -> bool:
     return any("\ud800" <= char <= "\udfff" for char in text)
 
 
-def _check_strings(parsed) -> None:
-    """Reject lone surrogates in every key and string value. serde_json rejects them too."""
-    pending = [parsed]
+def _check_values(parsed) -> None:
+    """Reject what serde_json rejects after parsing: lone surrogates and deep nesting."""
+    pending = [(parsed, 0)]
     while pending:
-        value = pending.pop()
+        value, depth = pending.pop()
         if isinstance(value, str):
             if _has_lone_surrogate(value):
                 raise AttachmentCacheError("string contains a lone surrogate")
-        elif isinstance(value, _Pairs):
-            for name, item in value:
-                pending.append(name)
-                pending.append(item)
-        elif isinstance(value, list):
-            pending.extend(value)
+        elif isinstance(value, list):  # Also _Pairs.
+            depth += 1
+            if depth > _MAX_DEPTH:
+                raise AttachmentCacheError(f"nesting deeper than {_MAX_DEPTH}")
+            if isinstance(value, _Pairs):
+                for name, item in value:
+                    pending.append((name, depth))
+                    pending.append((item, depth))
+            else:
+                pending.extend((item, depth) for item in value)
 
 
 def _load_record(path: Path) -> dict | None:
@@ -244,7 +261,7 @@ def _load_record(path: Path) -> dict | None:
     except AttachmentCacheError as exc:
         raise AttachmentCacheError(f"{path}: {exc}") from exc
     try:
-        _check_strings(parsed)
+        _check_values(parsed)
     except AttachmentCacheError as exc:
         raise AttachmentCacheError(f"{path}: {exc}") from exc
     if not isinstance(parsed, _Pairs):
@@ -437,6 +454,24 @@ def _is_short_body(error: BaseException) -> bool:
     return False
 
 
+def _redirect_allowed(url: str) -> bool:
+    """Check a redirect target with the link rule and with the host that urllib3 connects to.
+
+    The link rule ends the authority at the first "/". urllib3 also ends it at "?", "#" and "\\".
+    """
+    rest = _strip_scheme(url)
+    if rest is None:
+        return False
+    authority = url[: len(url) - len(rest)]
+    if any(char in authority for char in "?#\\"):
+        return False
+    try:
+        host = urllib3.util.parse_url(url).host
+    except urllib3.exceptions.LocationParseError:
+        return False
+    return host is not None and _is_law_host(host)
+
+
 def make_session() -> requests.Session:
     session = requests.Session()
     session.headers.update({"User-Agent": "legalize-pipeline", "Accept-Encoding": "identity"})
@@ -492,7 +527,7 @@ class Fetcher:
             except ValueError as exc:
                 # urljoin rejects some Location values, for example a malformed IPv6 host.
                 raise _Abort("redirect_off_host") from exc
-            if _strip_scheme(current) is None:
+            if not _redirect_allowed(current):
                 raise _Abort("redirect_off_host")
 
     @staticmethod
@@ -673,9 +708,14 @@ def _run_kordoc(kordoc: str, source: Path, directory: Path, timeout: float) -> t
 def convert_key(root: Path, key: str, *, kordoc: str, converter: str,
                 retry_failed: bool = False, timeout: float = DEFAULT_CONVERT_TIMEOUT) -> str:
     """Convert one key. Return converted, failed, skipped, not_fetched or source_mismatch."""
-    directory = key_dir(root, key)
-    if not (directory / "meta.json").exists():
+    meta_path = key_dir(root, key) / "meta.json"
+    try:
+        meta_path.stat()
+    except FileNotFoundError:
         return "not_fetched"
+    except OSError as exc:
+        # The key path is a file, or the key directory cannot be searched.
+        raise AttachmentCacheError(f"{meta_path}: cannot read: {exc}") from exc
     with locked_key(root, key) as directory:
         meta = read_meta(directory, key)
         if meta is None or meta["status"] != "ok":
@@ -802,6 +842,13 @@ def _annotate(root: Path, attachment: dict) -> tuple[dict, str | None]:
         item["변환상태"] = "변환실패"
         item["변환실패사유"] = record["reason"]
         return item, None
+    markdown = _read_converted(directory, record)
+    item["변환상태"] = "변환됨"
+    return item, markdown
+
+
+def _read_converted(directory: Path, record: dict) -> str:
+    """Return converted.md of an ok convert record. Any difference from the record is damage."""
     path = directory / "converted.md"
     try:
         content = path.read_bytes()
@@ -810,11 +857,9 @@ def _annotate(root: Path, attachment: dict) -> tuple[dict, str | None]:
     if len(content) != record["size"] or hashlib.sha256(content).hexdigest() != record["sha256"]:
         raise AttachmentCacheError(f"{path}: sha256 or size differs from convert.json")
     try:
-        markdown = content.decode("utf-8")
+        return content.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise AttachmentCacheError(f"{path}: invalid UTF-8") from exc
-    item["변환상태"] = "변환됨"
-    return item, markdown
 
 
 def annotate_attachments(attachments: list[dict] | None) -> tuple[list[dict], list[tuple[str, str]]]:
@@ -935,9 +980,8 @@ def _count_status(directory: Path, key: str, counts: Counter, reasons: Counter) 
         reasons[f"수집실패:{meta['reason']}"] += 1
         return
     record = read_convert(directory)
-    if record is not None and record["status"] == "ok" and record["source_sha256"] == meta["sha256"] \
-            and not _converted_matches(directory, record):
-        raise AttachmentCacheError(f"{directory / 'converted.md'}: missing or differs from convert.json")
+    if record is not None and record["status"] == "ok" and record["source_sha256"] == meta["sha256"]:
+        _read_converted(directory, record)  # Count what the build would reject as damaged.
     counts["수집됨"] += 1
     if record is None or record["source_sha256"] != meta["sha256"]:
         counts["미변환"] += 1
