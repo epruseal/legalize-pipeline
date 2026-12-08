@@ -152,6 +152,19 @@ def test_valid_records_are_read(tmp_path):
     assert att.read_convert(tmp_path / "missing") is None
 
 
+@pytest.mark.parametrize("record,filename,field", [
+    (_meta_failed(http_status=2 ** 64 - 1), "meta.json", "http_status"),
+    (_meta_ok(attempts=2 ** 64 - 1), "meta.json", "attempts"),
+    (_meta_ok(size=2 ** 64 - 1), "meta.json", "size"),
+    (_convert_ok(size=2 ** 64 - 1), "convert.json", "size"),
+])
+def test_known_integer_fields_accept_u64_max(tmp_path, record, filename, field):
+    (tmp_path / filename).write_bytes(att.dump_record(record))
+    parsed = att.read_meta(tmp_path, "123") if filename == "meta.json" else att.read_convert(tmp_path)
+    assert type(parsed[field]) is int
+    assert parsed[field] == 18446744073709551615
+
+
 def _with_extra(raw_value: bytes) -> bytes:
     return att.dump_record(_meta_ok())[:-2] + b',\n  "extra": ' + raw_value + b"\n}\n"
 
@@ -1156,6 +1169,42 @@ def _real_fetcher():
     return att.Fetcher(session, delay=0)
 
 
+@pytest.mark.parametrize("length,expected", [
+    ("9" * 5000, "truncated"),
+    ("0" * 5000 + "12", "ok"),
+    (" 00012 ", "ok"),
+    ("13", "truncated"),
+    ("not-a-number", "ok"),
+], ids=["giant", "leading-zeros", "whitespace", "mismatch", "non-numeric"])
+def test_cli_fetch_long_length_continues(attachment_store, monkeypatch, capsys, length, expected):
+    content = b"%PDF-1.7test"
+    assert len(content) == 12
+    first = (b"HTTP/1.1 200 OK\r\nContent-Length: " + length.encode()
+             + b"\r\nConnection: close\r\n\r\n" + content)
+    healthy = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n" + content
+    docs = {"a": [_item("100"), _item("200")]}
+    with raw_http_server({"/f?flSeq=100": first, "/f?flSeq=200": healthy}) as (base, hits):
+        monkeypatch.setattr(att, "DOWNLOAD_URL", base + "/f?flSeq={key}")
+        session = att.make_session()
+        session.trust_env = False
+        monkeypatch.setattr(att, "make_session", lambda: session)
+        try:
+            assert att.run_cli(_corpus(docs), ["fetch", "--all", "--delay", "0"]) == 0
+        finally:
+            session.close()
+    first_meta = att.read_meta(attachment_store.dir("100"), "100")
+    if expected == "ok":
+        assert first_meta["status"] == "ok"
+        assert (attachment_store.dir("100") / "file.bin").read_bytes() == content
+    else:
+        assert (first_meta["status"], first_meta["reason"], first_meta["http_status"]) == ("failed", expected, 200)
+        assert not (attachment_store.dir("100") / "file.bin").exists()
+    assert att.read_meta(attachment_store.dir("200"), "200")["status"] == "ok"
+    assert (attachment_store.dir("200") / "file.bin").read_bytes() == content
+    assert hits[-1] == "/f?flSeq=200"
+    assert not capsys.readouterr().err
+
+
 def test_fetch_chunked_cut_from_real_server_is_truncated():
     cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n100\r\n" + PDF
     with raw_http_server({"/f": cut}) as (base, hits):
@@ -1181,11 +1230,12 @@ def test_fetch_unparsable_location_from_real_server_is_off_host():
 
 
 @pytest.mark.parametrize("separator", ["?", "#", "\\"])
-def test_redirect_authority_cut_by_urllib3_is_off_host(separator):
-    # The link rule reads "evil.example?.law.go.kr" as one host. urllib3 connects to evil.example.
-    # A loopback proxy receives every request, so a request to evil.example would show in hits.
+@pytest.mark.parametrize("host", ["evil.example", "www.law.go.kr"])
+def test_redirect_authority_cut_by_urllib3_is_off_host(separator, host):
+    # The link rule and urllib3 end the authority at different delimiters.
+    # The loopback proxy records any request after the redirect.
     start = "http://www.law.go.kr/f"
-    redirect = (b"HTTP/1.1 302 Found\r\nLocation: http://evil.example" + separator.encode()
+    redirect = (b"HTTP/1.1 302 Found\r\nLocation: http://" + host.encode() + separator.encode()
                 + b".law.go.kr/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     served = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(PDF) + PDF
     with raw_http_server(collections.defaultdict(lambda: served, {start: redirect})) as (proxy, hits):
@@ -1199,6 +1249,9 @@ def test_redirect_authority_cut_by_urllib3_is_off_host(separator):
 @pytest.mark.parametrize("url,allowed", [
     ("https://www.law.go.kr/x", True),
     ("https://WWW.LAW.GO.KR/x?y#z", True),
+    ("https://www.law.go.kr?.law.go.kr/x", False),
+    ("https://www.law.go.kr#.law.go.kr/x", False),
+    ("https://www.law.go.kr\\.law.go.kr/x", False),
     ("https://evil.example?.law.go.kr/x", False),
     ("https://evil.example#.law.go.kr/x", False),
     ("https://evil.example\\.law.go.kr/x", False),
@@ -1277,6 +1330,27 @@ def test_cli_convert_skips_unreadable_file_and_continues(attachment_store, kordo
     captured = capsys.readouterr()
     assert captured.out.splitlines()[-1] == "converted=1 failed=0 skipped=0 not_fetched=0 source_mismatch=0"
     assert "100: " in captured.err and "cannot read" in captured.err
+    assert (attachment_store.dir("200") / "converted.md").read_text() == "y\n"
+
+
+@pytest.mark.parametrize("how", UNREADABLE)
+def test_cli_convert_lock_failure_continues(attachment_store, kordoc, monkeypatch, capsys, how):
+    _skip_if_root(how)
+    attachment_store.fetched("100", b"MODE:ok\nx")
+    attachment_store.fetched("200", b"MODE:ok\ny")
+    lock = attachment_store.dir("100") / ".lock"
+    lock.touch()
+    broken = _break(attachment_store, "100", ".lock", how)
+    monkeypatch.setenv("KORDOC_BIN", str(kordoc))
+    try:
+        assert att.run_cli(_corpus({"a": [_item("100"), _item("200")]}), ["convert", "--all"]) == 1
+    finally:
+        _restore(broken)
+    captured = capsys.readouterr()
+    assert "error: 100: " in captured.err and ".lock" in captured.err
+    assert captured.out.splitlines()[-1] == "converted=1 failed=0 skipped=0 not_fetched=0 source_mismatch=0"
+    assert not (attachment_store.dir("100") / "convert.json").exists()
+    assert att.read_convert(attachment_store.dir("200"))["status"] == "ok"
     assert (attachment_store.dir("200") / "converted.md").read_text() == "y\n"
 
 

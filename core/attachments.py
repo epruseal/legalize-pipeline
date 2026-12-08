@@ -599,8 +599,9 @@ def _judge_body(content: bytes, headers, attempts: int) -> FetchResult:
         return failed("empty_body")
     length = headers.get("Content-Length")
     # A non-numeric Content-Length gives no length to compare, so it is ignored.
-    if length is not None and _is_ascii_digits(length.strip()) and int(length) != len(content):
-        return failed("truncated")
+    if length is not None and _is_ascii_digits(length.strip()):
+        if (length.strip().lstrip("0") or "0") != str(len(content)):
+            return failed("truncated")
     detected = detect_format(content)
     if detected == "unknown":
         if _looks_like_html(content):
