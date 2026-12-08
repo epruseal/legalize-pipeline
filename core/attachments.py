@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import subprocess
@@ -187,6 +188,44 @@ def _reject_constant(name: str):
     raise AttachmentCacheError(f"non-standard JSON constant {name}")
 
 
+_INT_MIN, _INT_MAX = -(2 ** 63), 2 ** 64 - 1
+
+
+def _parse_int(text: str) -> int:
+    # The compiler reads JSON with serde_json. Accept only integers in its i64 and u64 range.
+    value = int(text)
+    if not _INT_MIN <= value <= _INT_MAX:
+        raise AttachmentCacheError(f"integer out of range: {text[:40]}")
+    return value
+
+
+def _parse_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise AttachmentCacheError(f"number out of range: {text[:40]}")
+    return value
+
+
+def _has_lone_surrogate(text: str) -> bool:
+    return any("\ud800" <= char <= "\udfff" for char in text)
+
+
+def _check_strings(parsed) -> None:
+    """Reject lone surrogates in every key and string value. serde_json rejects them too."""
+    pending = [parsed]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            if _has_lone_surrogate(value):
+                raise AttachmentCacheError("string contains a lone surrogate")
+        elif isinstance(value, _Pairs):
+            for name, item in value:
+                pending.append(name)
+                pending.append(item)
+        elif isinstance(value, list):
+            pending.extend(value)
+
+
 def _load_record(path: Path) -> dict | None:
     """Read one top-level JSON object. Reject duplicate top-level keys."""
     try:
@@ -197,10 +236,17 @@ def _load_record(path: Path) -> dict | None:
         # A key path that is a file, or a permission error, is a damaged cache.
         raise AttachmentCacheError(f"{path}: cannot read: {exc}") from exc
     try:
-        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_Pairs, parse_constant=_reject_constant)
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_Pairs, parse_constant=_reject_constant,
+                            parse_int=_parse_int, parse_float=_parse_float)
     except (ValueError, RecursionError) as exc:
         # ValueError covers invalid UTF-8, JSONDecodeError and integers above the digit limit.
         raise AttachmentCacheError(f"{path}: invalid JSON: {exc}") from exc
+    except AttachmentCacheError as exc:
+        raise AttachmentCacheError(f"{path}: {exc}") from exc
+    try:
+        _check_strings(parsed)
+    except AttachmentCacheError as exc:
+        raise AttachmentCacheError(f"{path}: {exc}") from exc
     if not isinstance(parsed, _Pairs):
         raise AttachmentCacheError(f"{path}: top level is not an object")
     record: dict = {}
@@ -272,8 +318,6 @@ def read_meta(directory: Path, key: str) -> dict | None:
             "http_status": lambda value: value is None or _is_int(value),
             "attempts": lambda value: _is_int(value) and value >= 0,
         })
-        if "http_status" not in record:
-            raise AttachmentCacheError(f"{path}: invalid field 'http_status'")
     else:
         raise AttachmentCacheError(f"{path}: invalid field 'status'")
     return record
@@ -316,6 +360,9 @@ def _file_matches(path: Path, sha256: str, size: int) -> bool:
         content = path.read_bytes()
     except FileNotFoundError:
         return False
+    except OSError as exc:
+        # A directory or an unreadable file needs an operator. Report it and skip the key.
+        raise AttachmentCacheError(f"{path}: cannot read: {exc}") from exc
     return len(content) == size and hashlib.sha256(content).hexdigest() == sha256
 
 
@@ -425,7 +472,14 @@ class Fetcher:
         current = url
         redirects = 0
         while True:
-            response = self._get(current)
+            try:
+                response = self._get(current)
+            except requests.RequestException:
+                raise
+            except ValueError as exc:
+                # requests parses Location even with allow_redirects=False and raises ValueError
+                # for a malformed value, for example "http://[::1".
+                raise _Abort("redirect_off_host") from exc
             if response.status_code not in _REDIRECT_STATUSES or not response.headers.get("Location"):
                 return response
             location = response.headers["Location"]
@@ -433,7 +487,11 @@ class Fetcher:
             if redirects >= MAX_REDIRECTS:
                 raise _Abort("too_many_redirects")
             redirects += 1
-            current = urljoin(current, location)
+            try:
+                current = urljoin(current, location)
+            except ValueError as exc:
+                # urljoin rejects some Location values, for example a malformed IPv6 host.
+                raise _Abort("redirect_off_host") from exc
             if _strip_scheme(current) is None:
                 raise _Abort("redirect_off_host")
 
@@ -858,31 +916,36 @@ def _collect(corpus: Corpus, ids: list[str], errors: list[str]) -> tuple[list[st
     return list(keys), link_errors
 
 
-def _status_of(root: Path, key: str, counts: Counter, reasons: Counter) -> None:
+def _status_of(root: Path, key: str, counts: Counter, reasons: Counter, errors: list[str]) -> None:
     directory = key_dir(root, key)
     try:
-        meta = read_meta(directory, key)
-        if meta is None:
-            counts["미수집"] += 1
-            return
-        if meta["status"] == "failed":
-            counts["수집실패"] += 1
-            reasons[f"수집실패:{meta['reason']}"] += 1
-            return
-        counts["수집됨"] += 1
-        record = read_convert(directory)
-    except AttachmentCacheError:
+        _count_status(directory, key, counts, reasons)
+    except (AttachmentCacheError, OSError) as exc:
         counts["손상"] += 1
+        errors.append(f"{key}: {exc}")
+
+
+def _count_status(directory: Path, key: str, counts: Counter, reasons: Counter) -> None:
+    meta = read_meta(directory, key)
+    if meta is None:
+        counts["미수집"] += 1
         return
+    if meta["status"] == "failed":
+        counts["수집실패"] += 1
+        reasons[f"수집실패:{meta['reason']}"] += 1
+        return
+    record = read_convert(directory)
+    if record is not None and record["status"] == "ok" and record["source_sha256"] == meta["sha256"] \
+            and not _converted_matches(directory, record):
+        raise AttachmentCacheError(f"{directory / 'converted.md'}: missing or differs from convert.json")
+    counts["수집됨"] += 1
     if record is None or record["source_sha256"] != meta["sha256"]:
         counts["미변환"] += 1
     elif record["status"] == "failed":
         counts["변환실패"] += 1
         reasons[f"변환실패:{record['reason']}"] += 1
-    elif _converted_matches(directory, record):
-        counts["변환됨"] += 1
     else:
-        counts["손상"] += 1
+        counts["변환됨"] += 1
 
 
 def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:
@@ -898,7 +961,7 @@ def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:
         reasons: Counter = Counter()
         outcomes["링크오류"] = link_errors
         for key in keys:
-            _status_of(root, key, outcomes, reasons)
+            _status_of(root, key, outcomes, reasons, errors)
         for label in STATUS_LABELS:
             print(f"{label}: {outcomes[label]}")
         for reason, count in sorted(reasons.items()):
@@ -908,7 +971,7 @@ def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:
         for key in keys:
             try:
                 outcomes[fetch_key(fetcher, root, key, retry_failed=args.retry_failed)] += 1
-            except AttachmentCacheError as exc:
+            except (AttachmentCacheError, OSError) as exc:
                 errors.append(f"{key}: {exc}")
         print(" ".join(f"{name}={outcomes[name]}" for name in ("fetched", "failed", "skipped")))
     else:
@@ -922,7 +985,7 @@ def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:
             try:
                 outcome = convert_key(root, key, kordoc=kordoc, converter=converter,
                                       retry_failed=args.retry_failed, timeout=args.timeout)
-            except AttachmentCacheError as exc:
+            except (AttachmentCacheError, OSError) as exc:
                 errors.append(f"{key}: {exc}")
                 continue
             if outcome == "source_mismatch":

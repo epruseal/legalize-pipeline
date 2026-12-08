@@ -1,5 +1,6 @@
 """Tests for core/attachments.py (pipeline#13)."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -196,6 +197,16 @@ META_CORRUPTIONS = [
     ("failed reason http upper", att.dump_record(_meta_failed(reason="HTTP_404"))),
     ("failed reason http fullwidth digits", att.dump_record(_meta_failed(reason="http_\uff14\uff10\uff14"))),
     ("failed reason http trailing newline", att.dump_record(_meta_failed(reason="http_404\n"))),
+    ("integer above u64 in extra field", _with_extra(str(2 ** 64).encode())),
+    ("integer below i64 in extra field", _with_extra(str(-(2 ** 63) - 1).encode())),
+    ("size above u64", att.dump_record(_meta_ok(size=2 ** 64))),
+    ("400-digit integer in extra field", _with_extra(b"9" * 400)),
+    ("infinite float in extra field", _with_extra(b"1e400")),
+    ("negative infinite float in extra field", _with_extra(b"-1e400")),
+    ("lone surrogate in extra value", _with_extra(b'"\\ud800"')),
+    ("lone low surrogate in nested value", _with_extra(b'["ok", {"x": "a\\udc00"}]')),
+    ("lone surrogate in key", att.dump_record(_meta_ok())[:-2] + b',\n  "\\ud83d": 1\n}\n'),
+    ("lone surrogate in url", att.dump_record(_meta_ok()).replace(b'"url": "', b'"url": "\\ud800', 1)),
 ]
 
 
@@ -268,6 +279,15 @@ def test_converted_markdown_directory_is_a_build_error(attachment_store):
     path.mkdir()
     with att.configured(attachment_store.root), pytest.raises(att.AttachmentCacheError, match="cannot read"):
         att.annotate_attachments([_item("125")])
+
+
+@pytest.mark.parametrize("raw_value", [
+    str(2 ** 64 - 1).encode(), str(-(2 ** 63)).encode(), b"1e308", b"-0.5", b"1e-400",
+    b'"\\ud83d\\ude00"', b'{"nested": [1, 2.5, "\xea\xb0\x80"]}',
+])
+def test_boundary_values_in_extra_field_are_accepted(tmp_path, raw_value):
+    (tmp_path / "meta.json").write_bytes(_with_extra(raw_value))
+    assert att.read_meta(tmp_path, "123")["status"] == "ok"
 
 
 def test_cache_error_is_not_a_value_error():
@@ -412,6 +432,13 @@ def test_fetch_three_redirects_are_followed(tmp_path):
 def test_fetch_redirect_off_host(tmp_path, location):
     meta, _ = _fetch_failure(tmp_path, _redirect(location))
     assert meta["reason"] == "redirect_off_host"
+
+
+@pytest.mark.parametrize("location", ["http://[::1", "https://[zz]/x"])
+def test_fetch_unparsable_location_is_off_host(tmp_path, location):
+    meta, session = _fetch_failure(tmp_path, _redirect(location))
+    assert (meta["reason"], meta["attempts"]) == ("redirect_off_host", 1)
+    assert len(session.requests) == 1
 
 
 def test_fetch_redirect_to_subdomain_is_allowed(tmp_path):
@@ -965,7 +992,7 @@ def test_cli_status_counts(attachment_store, capsys):
     attachment_store.converted("100", "x\n")
     attachment_store.fetch_failed("200", "http_404", 404)
     attachment_store.write("300", "meta.json", b"{")
-    assert att.run_cli(_corpus(DOCS), ["status", "--all"]) == 0
+    assert att.run_cli(_corpus(DOCS), ["status", "--all"]) == 1
     out = capsys.readouterr().out.splitlines()
     assert out[0] == "documents=3 keys=3 link_errors=1"
     assert out[1:] == ["링크오류: 1", "미수집: 0", "수집실패: 1", "수집됨: 1", "미변환: 0", "변환실패: 0",
@@ -1052,6 +1079,195 @@ def test_status_counts_damaged_converted_markdown(attachment_store, capsys, dama
         path.unlink()
     else:
         path.write_text("y\n")
-    assert att.run_cli(_corpus({"a": [_item("100")]}), ["status", "--all"]) == 0
+    assert att.run_cli(_corpus({"a": [_item("100")]}), ["status", "--all"]) == 1
     out = capsys.readouterr().out
-    assert "변환됨: 0\n" in out and "손상: 1\n" in out
+    assert "수집됨: 0\n" in out and "변환됨: 0\n" in out and "손상: 1\n" in out
+
+
+# ---------------------------------------------------------------------------
+# Real sockets: raw HTTP responses through requests and urllib3
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def raw_http_server(responses: dict[str, bytes]):
+    """Serve fixed raw HTTP responses by request path on 127.0.0.1 and close each connection."""
+    import socket
+    import threading
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    hits: list[str] = []
+
+    def serve():
+        while True:
+            try:
+                connection, _ = server.accept()
+            except OSError:
+                return
+            with connection:
+                request = b""
+                while b"\r\n\r\n" not in request:
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        break
+                    request += chunk
+                path = request.split(b" ", 2)[1].decode() if request.count(b" ") >= 2 else ""
+                hits.append(path)
+                connection.sendall(responses[path])
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.getsockname()[1]}", hits
+    finally:
+        server.close()
+        thread.join(timeout=5)
+
+
+def _real_fetcher():
+    session = att.make_session()
+    session.trust_env = False
+    return att.Fetcher(session, delay=0)
+
+
+def test_fetch_chunked_cut_from_real_server_is_truncated():
+    cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n100\r\n" + PDF
+    with raw_http_server({"/f": cut}) as (base, hits):
+        result = _real_fetcher().download(f"{base}/f")
+    assert (result.status, result.reason, result.attempts, result.http_status) == ("failed", "truncated", 3, 200)
+    assert hits == ["/f"] * 3
+
+
+def test_fetch_complete_chunked_body_from_real_server_is_kept():
+    body = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" \
+        + f"{len(PDF):x}".encode() + b"\r\n" + PDF + b"\r\n0\r\n\r\n"
+    with raw_http_server({"/f": body}) as (base, _):
+        result = _real_fetcher().download(f"{base}/f")
+    assert (result.status, result.content, result.format) == ("ok", PDF, "pdf")
+
+
+def test_fetch_unparsable_location_from_real_server_is_off_host():
+    bad = b"HTTP/1.1 302 Found\r\nLocation: http://[::1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    with raw_http_server({"/f": bad}) as (base, hits):
+        result = _real_fetcher().download(f"{base}/f")
+    assert (result.status, result.reason, result.attempts) == ("failed", "redirect_off_host", 1)
+    assert hits == ["/f"]
+
+
+# ---------------------------------------------------------------------------
+# Unreadable keys are skipped and reported. Later keys still run.
+# ---------------------------------------------------------------------------
+
+
+def _break(store, key, name, how):
+    path = store.dir(key) / name
+    if how == "directory":
+        path.unlink(missing_ok=True)
+        path.mkdir()
+    else:
+        path.chmod(0)
+    return path
+
+
+def _restore(path):
+    if path.is_dir():
+        path.rmdir()
+    else:
+        path.chmod(0o644)
+
+
+UNREADABLE = ["directory", "no_permission"]
+
+
+def _skip_if_root(how):
+    if how == "no_permission" and hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root can read files without permission bits")
+
+
+@pytest.mark.parametrize("how", UNREADABLE)
+def test_cli_fetch_skips_unreadable_file_and_continues(attachment_store, monkeypatch, capsys, how):
+    _skip_if_root(how)
+    attachment_store.fetched("100", PDF)
+    broken = _break(attachment_store, "100", "file.bin", how)
+    session = FakeSession(FakeResponse(200, PDF))
+    monkeypatch.setattr(att, "make_session", lambda: session)
+    docs = {"a": [_item("100")], "b": [_item("200")]}
+    try:
+        assert att.run_cli(_corpus(docs), ["fetch", "--all", "--delay", "0"]) == 1
+    finally:
+        _restore(broken)
+    captured = capsys.readouterr()
+    assert captured.out.splitlines()[-1] == "fetched=1 failed=0 skipped=0"
+    assert "100: " in captured.err and "cannot read" in captured.err
+    assert [url for url, _ in session.requests] == [att.download_url("200")]
+    assert att.read_meta(attachment_store.dir("200"), "200")["status"] == "ok"
+
+
+@pytest.mark.parametrize("name", ["file.bin", "converted.md"])
+@pytest.mark.parametrize("how", UNREADABLE)
+def test_cli_convert_skips_unreadable_file_and_continues(attachment_store, kordoc, monkeypatch, capsys, name, how):
+    _skip_if_root(how)
+    if name == "file.bin":
+        attachment_store.fetched("100", b"MODE:ok\nx")  # Not converted yet, so convert reads file.bin.
+    else:
+        attachment_store.converted("100", "x\n", b"MODE:ok\nx")
+    broken = _break(attachment_store, "100", name, how)
+    attachment_store.fetched("200", b"MODE:ok\ny")
+    monkeypatch.setenv("KORDOC_BIN", str(kordoc))
+    docs = {"a": [_item("100")], "b": [_item("200")]}
+    try:
+        assert att.run_cli(_corpus(docs), ["convert", "--all"]) == 1
+    finally:
+        _restore(broken)
+    captured = capsys.readouterr()
+    assert captured.out.splitlines()[-1] == "converted=1 failed=0 skipped=0 not_fetched=0 source_mismatch=0"
+    assert "100: " in captured.err and "cannot read" in captured.err
+    assert (attachment_store.dir("200") / "converted.md").read_text() == "y\n"
+
+
+@pytest.mark.parametrize("name", ["converted.md", "meta.json"])
+@pytest.mark.parametrize("how", UNREADABLE)
+def test_cli_status_counts_unreadable_key_as_damaged(attachment_store, capsys, name, how):
+    _skip_if_root(how)
+    attachment_store.converted("100", "x\n")
+    broken = _break(attachment_store, "100", name, how)
+    attachment_store.converted("200", "y\n")
+    docs = {"a": [_item("100")], "b": [_item("200")]}
+    try:
+        assert att.run_cli(_corpus(docs), ["status", "--all"]) == 1
+    finally:
+        _restore(broken)
+    captured = capsys.readouterr()
+    assert "수집됨: 1\n" in captured.out and "변환됨: 1\n" in captured.out and "손상: 1\n" in captured.out
+    assert "100: " in captured.err
+
+
+def test_cli_status_counts_unconverted_and_failed_conversions(attachment_store, capsys):
+    attachment_store.fetched("100")
+    attachment_store.convert_failed("200", "timeout")
+    docs = {"a": [_item("100"), _item("200")]}
+    assert att.run_cli(_corpus(docs), ["status", "--all"]) == 0
+    out = capsys.readouterr().out
+    assert "수집됨: 2\n" in out and "미변환: 1\n" in out and "변환실패: 1\n" in out
+    assert "변환실패:timeout: 1\n" in out
+
+
+def test_cli_fetch_reports_corrupt_record_and_continues(attachment_store, monkeypatch, capsys):
+    attachment_store.write("100", "meta.json", b"{")
+    session = FakeSession(FakeResponse(200, PDF))
+    monkeypatch.setattr(att, "make_session", lambda: session)
+    assert att.run_cli(_corpus({"a": [_item("100"), _item("200")]}), ["fetch", "--all", "--delay", "0"]) == 1
+    assert "100: " in capsys.readouterr().err
+    assert [url for url, _ in session.requests] == [att.download_url("200")]
+
+
+def test_cli_convert_reports_corrupt_record_and_continues(attachment_store, kordoc, monkeypatch, capsys):
+    attachment_store.fetched("100", b"MODE:ok\nx")
+    attachment_store.write("100", "convert.json", b"[]")
+    attachment_store.fetched("200", b"MODE:ok\ny")
+    monkeypatch.setenv("KORDOC_BIN", str(kordoc))
+    assert att.run_cli(_corpus({"a": [_item("100"), _item("200")]}), ["convert", "--all"]) == 1
+    assert "100: " in capsys.readouterr().err
+    assert (attachment_store.dir("200") / "converted.md").exists()
