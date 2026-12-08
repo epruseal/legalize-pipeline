@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from core.attachments import add_rendering_argument, apply_rendering_argument
+from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
 
 from . import cache
@@ -168,6 +168,9 @@ def import_from_cache(
             entries.append(candidate)
         except UnsupportedOrdinanceType:
             counters["skipped"] += 1
+        except AttachmentCacheError:
+            # A damaged attachment cache stops the build before any commit.
+            raise
         except Exception:
             logger.exception("Failed rendering ordinance cache_key=%s", candidate["cache_key"])
             counters["errors"] += 1

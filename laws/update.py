@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 
 import yaml
 
-from core.attachments import add_rendering_argument, apply_rendering_argument
+from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from .api_client import get_law_detail, get_law_history, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
 from .checkpoint import get_last_update, get_processed_msts, mark_processed, set_last_update
@@ -396,7 +396,8 @@ def update(
                 committed += 1
                 logger.info(f"  [{i}/{len(new_laws)}] Committed MST={mst} {prom_date} {fetched_name}")
 
-        except RebuildRequired:
+        except (RebuildRequired, AttachmentCacheError):
+            # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine

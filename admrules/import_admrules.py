@@ -11,7 +11,7 @@ from core.xml import parse_xml
 
 import yaml
 
-from core.attachments import add_rendering_argument, apply_rendering_argument
+from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
 
 from . import cache
@@ -144,6 +144,9 @@ def import_from_cache(
                 "repeal": is_repeal_revision(metadata),
                 "markdown": xml_to_markdown(raw),
             })
+        except AttachmentCacheError:
+            # A damaged attachment cache stops the build before any commit.
+            raise
         except Exception:
             logger.exception("Failed parsing admrule serial=%s", serial)
             counters["errors"] += 1

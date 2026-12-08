@@ -150,3 +150,31 @@ def test_command_includes_retired_serials_and_source_attachments(tmp_path, monke
     assert [attachments.attachment_key(a) for a in admrule_attachments.attachments_for("9")] == ["88"]
     assert admrule_attachments.main(["status", "--all"]) == 0
     assert capsys.readouterr().out.startswith("documents=2 keys=2 link_errors=0\n")
+
+
+def _assert_no_history(repo):
+    assert subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], capture_output=True).returncode != 0
+    assert not list(repo.rglob("본문.md"))
+
+
+@pytest.mark.parametrize("entry", ["import", "cli"])
+def test_damaged_cache_stops_import_before_any_commit(tmp_path, monkeypatch, attachment_store, entry):
+    from admrules import rebuild
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", XML.encode("utf-8"))
+    cache.put_detail("2", XML.replace("<행정규칙일련번호>1<", "<행정규칙일련번호>2<").replace("flSeq=77", "flSeq=78")
+                     .replace("<행정규칙ID>123<", "<행정규칙ID>124<").encode("utf-8"))
+    attachment_store.converted("77", "정상\n")
+    attachment_store.write("78", "meta.json", b'{"schema": 1, "schema": 1}')
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    with pytest.raises(attachments.AttachmentCacheError):
+        if entry == "import":
+            with attachments.configured(attachment_store.root):
+                import_from_cache(repo, commit=True)
+        else:
+            monkeypatch.setattr(sys, "argv", ["admrules.rebuild", "--repo", str(repo), "--commit",
+                                              "--limit", "5", "--attachments"])
+            rebuild.main()
+    _assert_no_history(repo)

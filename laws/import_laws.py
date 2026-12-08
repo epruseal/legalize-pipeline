@@ -16,7 +16,7 @@ from pathlib import Path
 
 import yaml
 
-from core.attachments import add_rendering_argument, apply_rendering_argument
+from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from . import cache
 from .api_client import get_law_detail, get_law_history, search_laws
 from .checkpoint import get_processed_msts, mark_processed
@@ -210,7 +210,8 @@ def import_law_with_history(
                 committed += 1
                 logger.info(f"  [{i}/{len(history)}] Committed MST={mst} {prom_date} {amendment}")
 
-        except RebuildRequired:
+        except (RebuildRequired, AttachmentCacheError):
+            # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine
@@ -278,6 +279,8 @@ def import_from_api(
         try:
             count = import_law_with_history(name, law_type_filter, dry_run)
             committed += count
+        except AttachmentCacheError:
+            raise
         except Exception as e:
             logger.error(f"Failed history import for {name}: {e}")
             errors += 1
@@ -402,7 +405,8 @@ def import_from_cache(
                 committed += 1
                 logger.info(f"  [{i}/{len(entries)}] Committed MST={mst} {prom_date} {law_name}")
 
-        except RebuildRequired:
+        except (RebuildRequired, AttachmentCacheError):
+            # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine
@@ -565,7 +569,8 @@ def import_from_csv(
                 mark_processed(mst)
                 clear_failed(mst)
                 committed += 1
-        except RebuildRequired:
+        except (RebuildRequired, AttachmentCacheError):
+            # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine

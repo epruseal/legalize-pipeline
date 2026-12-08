@@ -11,7 +11,7 @@ Usage (from legalize-pipeline root):
 import argparse
 import logging
 
-from core.attachments import add_rendering_argument, apply_rendering_argument
+from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from . import cache
 from .api_client import get_law_detail
 from .config import BOT_AUTHOR, LAW_REPO
@@ -183,6 +183,9 @@ def rebuild_law_commits(entries: list[tuple[str, dict]], dry_run: bool = False) 
             )
             committed += 1
 
+        except AttachmentCacheError:
+            # A damaged attachment cache stops the build. Do not record or quarantine it.
+            raise
         except ValueError as e:  # empty body (P1)
             from .failures import log_failure, mark_failed_and_quarantine
             log_failure("rebuild", str(mst), law_name, e)

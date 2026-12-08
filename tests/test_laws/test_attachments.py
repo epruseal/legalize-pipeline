@@ -97,3 +97,118 @@ def test_command_reads_links_from_cached_detail(tmp_path, monkeypatch, attachmen
     out = capsys.readouterr().out
     assert out.startswith("documents=1 keys=2 link_errors=0\n")
     assert "변환됨: 1\n" in out and "미수집: 1\n" in out
+
+
+# ---------------------------------------------------------------------------
+# A damaged attachment cache stops every law build. No ledger, no quarantine.
+# ---------------------------------------------------------------------------
+
+import pytest  # noqa: E402
+from unittest.mock import MagicMock  # noqa: E402
+
+from laws import failures  # noqa: E402
+
+
+def _damaged_detail(attachment_store):
+    attachment_store.write("31", "meta.json", b'{"schema": 1, "schema": 1}')
+    return {
+        "metadata": {"법령명한글": "손상법", "법령MST": "31", "법령ID": "000031", "법령구분": "법률",
+                     "법령구분코드": "", "소관부처명": "", "공포일자": "20240101", "공포번호": "1",
+                     "시행일자": "", "제개정구분": "", "법령분야": ""},
+        "articles": [{"조문번호": "1", "조문제목": "목적", "조문내용": "제1조(목적) 본문", "항": []}],
+        "addenda": [],
+        "attachments": [{"별표번호": "1", "별표가지번호": "", "별표구분": "별표", "제목": "서식",
+                         "파일링크": attachments.download_url("31")}],
+        "raw_xml": b"<law/>",
+    }
+
+
+@pytest.fixture
+def no_ledger(monkeypatch):
+    spies = {name: MagicMock() for name in ("mark_failed", "mark_failed_and_quarantine", "log_failure")}
+    for name, spy in spies.items():
+        monkeypatch.setattr(failures, name, spy)
+    yield spies
+    assert all(not spy.called for spy in spies.values()), {k: v.call_args_list for k, v in spies.items()}
+    assert not failures.FAILED_FILE.exists()
+
+
+def test_damaged_cache_stops_import_from_cache(tmp_path, monkeypatch, attachment_store, no_ledger):
+    from laws import import_laws
+
+    detail = _damaged_detail(attachment_store)
+    commit = MagicMock(return_value="abc")
+    fake_cache = MagicMock()
+    fake_cache.list_cached_msts.return_value = ["31"]
+    monkeypatch.setattr(import_laws, "cache", fake_cache)
+    monkeypatch.setattr(import_laws, "get_law_detail", lambda mst: detail)
+    monkeypatch.setattr(import_laws, "get_processed_msts", lambda: set())
+    monkeypatch.setattr(import_laws, "mark_processed", MagicMock())
+    monkeypatch.setattr(import_laws, "require_monotonic_revision", lambda *args: None)
+    monkeypatch.setattr(import_laws, "commit_law", commit)
+    monkeypatch.setattr(import_laws, "KR_DIR", tmp_path / "repo" / "kr")
+    with attachments.configured(attachment_store.root), pytest.raises(attachments.AttachmentCacheError):
+        import_laws.import_from_cache()
+    commit.assert_not_called()
+    assert not (tmp_path / "repo").exists()
+
+
+def test_damaged_cache_stops_import_from_api(monkeypatch, attachment_store, no_ledger):
+    from laws import import_laws
+
+    monkeypatch.setattr(import_laws, "fetch_all_laws", lambda: [{"법령명한글": "손상법"}, {"법령명한글": "다음법"}])
+    seen = []
+
+    def failing(name, *args):
+        seen.append(name)
+        raise attachments.AttachmentCacheError("damaged")
+
+    monkeypatch.setattr(import_laws, "import_law_with_history", failing)
+    with pytest.raises(attachments.AttachmentCacheError):
+        import_laws.import_from_api()
+    assert len(seen) == 1
+
+
+def test_damaged_cache_stops_rebuild(tmp_path, monkeypatch, attachment_store, no_ledger):
+    from laws import rebuild
+
+    run_git = MagicMock()
+    monkeypatch.setattr(rebuild, "LAW_REPO", tmp_path / "repo")
+    monkeypatch.setattr(rebuild, "_run_git", run_git)
+    with attachments.configured(attachment_store.root), pytest.raises(attachments.AttachmentCacheError):
+        rebuild.rebuild_law_commits([("31", _damaged_detail(attachment_store))], dry_run=False)
+    run_git.assert_not_called()
+    assert not list((tmp_path / "repo").rglob("*.md"))
+
+
+def test_damaged_cache_stops_update(tmp_path, monkeypatch, attachment_store, no_ledger):
+    import laws.update as update_mod
+
+    detail = _damaged_detail(attachment_store)
+    kr_dir = tmp_path / "kr"
+    existing = kr_dir / "손상법" / "법률.md"
+    existing.parent.mkdir(parents=True)
+    existing.write_text("published", encoding="utf-8")
+    commit = MagicMock(return_value=True)
+    monkeypatch.setattr(update_mod, "KR_DIR", kr_dir)
+    monkeypatch.setattr(update_mod, "LAW_API_KEY", "test-key")
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / ".cache")
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [])
+    monkeypatch.setattr(update_mod, "search_laws", lambda **kw: {
+        "laws": [{"법령일련번호": "31", "법령명한글": "손상법", "공포일자": "20240101",
+                  "제개정구분명": "일부개정", "공포번호": "1"}], "totalCnt": 1})
+    monkeypatch.setattr(update_mod, "get_law_detail", lambda mst: detail)
+    monkeypatch.setattr(update_mod, "get_last_update", lambda: None)
+    monkeypatch.setattr(update_mod, "get_processed_msts", lambda: set())
+    monkeypatch.setattr(update_mod, "mark_processed", MagicMock())
+    monkeypatch.setattr(update_mod, "set_last_update", MagicMock())
+    monkeypatch.setattr(update_mod, "_commit_exists_for_mst", lambda mst: False)
+    monkeypatch.setattr(update_mod, "require_monotonic_revision", lambda *args: None)
+    monkeypatch.setattr(update_mod, "commit_law", commit)
+    monkeypatch.setattr(update_mod, "reset_path_registry", lambda: None)
+    monkeypatch.setattr(update_mod, "get_law_path", lambda name, law_type, law_id="": f"kr/{name}/법률.md")
+    with attachments.configured(attachment_store.root), pytest.raises(attachments.AttachmentCacheError):
+        update_mod.update(days=1, dry_run=False)
+    commit.assert_not_called()
+    assert existing.read_text(encoding="utf-8") == "published"
+    assert not list(existing.parent.glob(".*.stale"))

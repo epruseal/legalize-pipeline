@@ -1,5 +1,7 @@
 """Attachment rendering and commands for ordinances (pipeline#13)."""
 
+import pytest
+
 from core import attachments
 from ordinances import attachments as ordinance_attachments
 from ordinances import cache, converter
@@ -77,3 +79,38 @@ def test_command_lists_current_and_history_ids(tmp_path, monkeypatch, attachment
     assert [attachments.attachment_key(a) for a in ordinance_attachments.attachments_for("history/456")] == ["5"]
     assert ordinance_attachments.main(["status", "--id", "history/456", "--id", "123"]) == 0
     assert capsys.readouterr().out.startswith("documents=2 keys=2 link_errors=0\n")
+
+
+@pytest.mark.parametrize("entry", ["import", "cli"])
+def test_damaged_cache_stops_import_before_any_commit(tmp_path, monkeypatch, attachment_store, entry):
+    import subprocess
+    import sys
+    from unittest.mock import MagicMock
+
+    from ordinances import failures, import_ordinances, rebuild
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(cache, "HISTORY_DIR", tmp_path / "cache" / "history")
+    quarantine, append = MagicMock(), MagicMock()
+    monkeypatch.setattr(converter, "quarantine_type", quarantine)
+    monkeypatch.setattr(failures, "append_failure", append)
+    cache.put_detail("12345", XML.encode("utf-8"), historical=True)
+    second = (XML.replace("<자치법규일련번호>12345<", "<자치법규일련번호>12346<")
+              .replace("<자치법규ID>2000111<", "<자치법규ID>2000112<").replace("테스트 조례", "둘째 조례")
+              .replace("flSeq=166940347", "flSeq=9"))
+    cache.put_detail("12346", second.encode("utf-8"), historical=True)
+    attachment_store.converted("166940347", "정상\n")
+    attachment_store.write("9", "meta.json", b"[]")
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    with pytest.raises(attachments.AttachmentCacheError):
+        if entry == "import":
+            with attachments.configured(attachment_store.root):
+                import_ordinances.import_from_cache(repo, commit=True)
+        else:
+            monkeypatch.setattr(sys, "argv", ["ordinances.rebuild", "--repo", str(repo), "--commit", "--attachments"])
+            rebuild.main()
+    assert subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], capture_output=True).returncode != 0
+    assert not list(repo.rglob("본문.md"))
+    quarantine.assert_not_called()
+    append.assert_not_called()
