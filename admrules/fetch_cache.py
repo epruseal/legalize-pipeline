@@ -5,6 +5,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from core.attachments import add_rendering_argument, apply_rendering_argument
 from core.counter import Counter
 from core.quota_budget import ensure_headroom, record_requests
 from core.xml import parse_xml
@@ -172,7 +173,9 @@ def main() -> None:
     parser.add_argument("--published-repo", type=Path, help="Compare selected documents with this published checkout")
     parser.add_argument("--workers", type=int, default=CONCURRENT_WORKERS)
     parser.add_argument("--skip-quota-check", action="store_true")
+    add_rendering_argument(parser)
     args = parser.parse_args()
+    apply_rendering_argument(args)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if not args.skip_quota_check:

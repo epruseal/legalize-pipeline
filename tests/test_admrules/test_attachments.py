@@ -129,6 +129,17 @@ def test_snapshot_state_change_after_publication_requires_rebuild(published):
     assert len(published.calls) == 1
 
 
+@pytest.mark.parametrize("flag,refetched", [(["--attachments"], 0), ([], 1)])
+def test_fetch_cache_published_repo_uses_run_mode(published, monkeypatch, flag, refetched):
+    rows = [{"행정규칙ID": "123", "행정규칙일련번호": "1", "현행연혁구분": "현행", "제개정구분명": "제정"}]
+    monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: rows)
+    monkeypatch.setattr(sys, "argv", ["admrules.fetch_cache", "--skip-quota-check", "--workers", "1",
+                                      "--published-repo", str(published.repo), *flag])
+    fetch_cache.main()
+    assert len(published.calls) == refetched
+    assert snapshot.load_current_snapshot()["refreshed_details"] == refetched
+
+
 def test_command_includes_retired_serials_and_source_attachments(tmp_path, monkeypatch, attachment_store, capsys):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     cache.put_detail("1", XML.encode("utf-8"))

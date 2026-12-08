@@ -174,7 +174,7 @@ python -m laws.import_laws --from-cache --attachments
 
 - ID는 각 코퍼스의 캐시 키를 그대로 씁니다. 법령은 `detail/{MST}.xml`의 MST, 행정규칙은 `admrule/`과 `admrule/retired/`의 일련번호, 자치법규는 `123`과 `history/456` 형식입니다. `--limit N`은 문자열 정렬 순서로 앞 N개를 고릅니다.
 - 순서는 `fetch`, `convert`, 빌드입니다. 빌드는 그 시점의 캐시 상태로 판을 렌더링합니다.
-- `--attachments`는 `laws.import_laws`, `laws.rebuild`, `laws.update`, `admrules.import_admrules`(`admrules.rebuild`), `admrules.update`, `ordinances.import_ordinances`(`ordinances.rebuild`), `ordinances.update`에 있습니다.
+- `--attachments`는 `laws.import_laws`, `laws.rebuild`, `laws.update`, `admrules.import_admrules`(`admrules.rebuild`), `admrules.update`, `admrules.fetch_cache`(`--published-repo` 비교), `ordinances.import_ordinances`(`ordinances.rebuild`), `ordinances.update`에 있습니다.
 - 옵션을 켜면 첨부파일 항목마다 `원문키`, `원문상태`(`링크오류`, `미수집`, `수집실패`, `수집됨`), `원문sha256`, `원문크기`, `원문형식`, `원문실패사유`, `변환상태`(`미변환`, `변환실패`, `변환됨`), `변환실패사유` 가운데 해당하는 키가 붙습니다. 변환됨 항목이 있으면 본문 끝에 `## 첨부` 절과 항목별 `### {제목}` 절을 덧붙입니다.
 - 첨부 캐시 기록이 손상됐거나 `converted.md`가 `convert.json`과 다르면 빌드는 오류로 멈춥니다.
 - `fetch`는 law.go.kr(하위 도메인 포함)의 `flDownload.do?flSeq=` 링크에서 키를 얻고 `https://www.law.go.kr/LSW/flDownload.do?flSeq={키}`로 받습니다. 리다이렉트는 law.go.kr 안에서 3회까지 따르고, 네트워크 오류와 429와 5xx는 3회까지 시도합니다. 실패 사유(`http_404`, `html_error` 등)는 `meta.json`에 남고, 실패 기록은 `--retry-failed`를 줄 때만 다시 받습니다. 변환 실패 기록도 같습니다.
@@ -186,7 +186,7 @@ python -m laws.import_laws --from-cache --attachments
 매일 옵션 없이 update하는 운영 저장소는 첨부를 끈 모드입니다. 모드를 바꾸려면 새 저장소를 rebuild합니다.
 모드를 섞으면 같은 판이 다른 바이트로 렌더링됩니다.
 행정규칙 update는 현행 트리를 다시 렌더링해 비교하므로 모드가 다르면 모든 첨부 규칙을 변경으로 판정합니다.
-`admrules.fetch_cache --published-repo`에는 `--attachments`가 없어 첨부를 끈 모드로 비교합니다. 첨부를 켠 저장소를 이 옵션에 넘기지 않습니다.
+`admrules.fetch_cache --published-repo`도 게시 트리를 다시 렌더링해 비교하므로 그 저장소의 모드에 맞춰 `--attachments`를 주거나 뺍니다.
 
 #### 첨부 상태 반영 시점
 

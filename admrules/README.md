@@ -63,8 +63,8 @@ If an attachment state changes after publication, the update refetches that rule
 With `--commit`, the update then stops with `RebuildRequired`, and it refetches the rule on each run until a rebuild.
 Without `--commit`, `reconcile_current_snapshot` rewrites the current tree.
 If the state does not change, the update does not refetch.
-`admrules.fetch_cache --published-repo` has no `--attachments` option and compares in the default mode.
-Do not give it a repository built with attachments.
+`admrules.fetch_cache --published-repo` also re-renders the published tree for its comparison.
+Give it `--attachments` when the published repository was built with attachments.
 See the top-level [README](../README.md#5-별표와-별지-첨부-원문-선택) for the cache layout and kordoc installation.
 
 ## Known upstream gaps
