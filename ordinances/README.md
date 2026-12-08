@@ -42,6 +42,23 @@ LAW_OC=<api_key> python -m ordinances.update
 
 `update.py`는 공포일자 범위로 신규 공포 건만 수집한다 (연혁 backfill 불필요).
 
+### 별표와 별지 첨부 원문 (선택)
+
+```bash
+# 대상: --id(반복, 예: 123, history/456), --ids-file, --limit N, --all 중 하나
+python -m ordinances.attachments fetch --limit 10
+python -m ordinances.attachments convert --limit 10
+python -m ordinances.attachments status --limit 10
+
+# 변환 결과를 판 본문 끝 `## 첨부` 절에 덧붙여 빌드
+python -m ordinances.rebuild --repo <새 저장소> --commit --attachments
+python -m ordinances.update --attachments
+```
+
+첨부 링크는 `별표단위`의 `별표첨부파일명`에서 읽습니다. 원문 오류(`원문오류`)가 있는 판에도 같은 절을 덧붙입니다.
+한 저장소는 처음 빌드한 모드를 계속 씁니다. update는 이미 게시한 판을 다시 렌더링하지 않으므로 게시 뒤 수집과 변환 결과는 rebuild에서 반영됩니다.
+캐시 배치, kordoc 설치, 저장소 모드 불변식은 상위 [README](../README.md#5-별표와-별지-첨부-원문-선택)를 참조하세요.
+
 ## 지자체 명칭 정규화
 
 `jurisdictions.py`의 `GWANGYEOK` 집합이 광역 단위 목록이고, `split_jurisdiction()`이

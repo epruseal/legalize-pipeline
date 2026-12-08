@@ -29,6 +29,7 @@ core/                  # 파이프라인 공통 인프라
   atomic_io.py         # 원자적 파일 쓰기 (tempfile + rename)
   throttle.py          # 스레드 안전 rate limiter
   counter.py           # 스레드 안전 진행 카운터
+  attachments.py       # 별표와 별지 원문 링크 키, 첨부 캐시, 수집, kordoc 변환, 본문 덧붙임
 laws/                  # 법령 파이프라인 (python -m laws.update)
   __init__.py          # 패키지 마커
   config.py            # 법령 전용 설정 (KR_DIR, CHILD_SUFFIXES 등)
@@ -43,6 +44,7 @@ laws/                  # 법령 파이프라인 (python -m laws.update)
   update.py            # 증분 업데이트 (최근 N일)
   generate_metadata.py # metadata.json, stats.json 생성
   validate.py          # 유효성 검증 (frontmatter, Unicode, 파일 일치)
+  attachments.py       # 첨부 원문 수집과 변환 명령 (python -m laws.attachments fetch|convert|status)
 precedents/            # 판례 파이프라인 (python -m precedents.fetch_cache)
   __init__.py          # 패키지 마커
   config.py            # 캐시 경로, API 설정 (LAW_OC 공유)
@@ -53,6 +55,9 @@ precedents/            # 판례 파이프라인 (python -m precedents.fetch_cach
   import_precedents.py # 캐시 → Markdown 일괄 변환 (병렬 쓰기)
 .github/workflows/     # CI/CD (daily-laws-update.yml, daily-precedent-update.yml 등)
 ```
+
+`admrules/attachments.py`와 `ordinances/attachments.py`는 행정규칙과 자치법규에 같은 첨부 명령을 제공합니다.
+첨부 명령의 순서(fetch, convert, 빌드), 저장소 모드 불변식, kordoc 설치는 `README.md`의 첨부 원문 절에 있습니다.
 
 ### 런타임 워크스페이스
 

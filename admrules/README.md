@@ -41,6 +41,32 @@ for that identity. `200407` (`폐지제정`) writes a replacement body.
 If the code is absent, the converter compares the exact names `폐지` and `타법폐지`.
 Earlier text remains in Git history.
 
+## Attachment originals (optional)
+
+```bash
+# Select exactly one of --id SERIAL (repeatable), --ids-file, --limit N, --all.
+python -m admrules.attachments fetch --limit 10
+python -m admrules.attachments convert --limit 10
+python -m admrules.attachments status --limit 10
+
+# Append converted Markdown to each revision under a `## 첨부` section.
+python -m admrules.rebuild --repo <fresh repo> --commit --attachments
+python -m admrules.update --attachments
+```
+
+IDs include serials under `admrule/retired/`.
+The commands read `별표` links and, for a rule without body text, the `첨부파일` links of the attachment-only body.
+Run `fetch`, then `convert`, then the build.
+Use the first build mode of a data repository for every later rebuild and update.
+The update re-renders the current tree and compares it with the published tree.
+If an attachment state changes after publication, the update refetches that rule.
+With `--commit`, the update then stops with `RebuildRequired`, and it refetches the rule on each run until a rebuild.
+Without `--commit`, `reconcile_current_snapshot` rewrites the current tree.
+If the state does not change, the update does not refetch.
+`admrules.fetch_cache --published-repo` has no `--attachments` option and compares in the default mode.
+Do not give it a repository built with attachments.
+See the top-level [README](../README.md#5-별표와-별지-첨부-원문-선택) for the cache layout and kordoc installation.
+
 ## Known upstream gaps
 
 Some serials appear in the `nw=2` search index but their detail lookup fails
