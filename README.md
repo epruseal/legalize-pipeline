@@ -176,10 +176,13 @@ python -m laws.import_laws --from-cache --attachments
 - 순서는 `fetch`, `convert`, 빌드입니다. 빌드는 그 시점의 캐시 상태로 판을 렌더링합니다.
 - `--attachments`는 `laws.import_laws`, `laws.rebuild`, `laws.update`, `admrules.import_admrules`(`admrules.rebuild`), `admrules.update`, `admrules.fetch_cache`(`--published-repo` 비교), `ordinances.import_ordinances`(`ordinances.rebuild`), `ordinances.update`에 있습니다.
 - 옵션을 켜면 첨부파일 항목마다 `원문키`, `원문상태`(`링크오류`, `미수집`, `수집실패`, `수집됨`), `원문sha256`, `원문크기`, `원문형식`, `원문실패사유`, `변환상태`(`미변환`, `변환실패`, `변환됨`), `변환실패사유` 가운데 해당하는 키가 붙습니다. 변환됨 항목이 있으면 본문 끝에 `## 첨부` 절과 항목별 `### {제목}` 절을 덧붙입니다.
-- 첨부 캐시 기록이 손상됐거나 `converted.md`가 `convert.json`과 다르면 빌드는 오류로 멈춥니다.
+- 첨부 캐시 기록이 손상됐거나 `converted.md`가 `convert.json`과 다르면 빌드는 `AttachmentCacheError`로 멈추고 0이 아닌 종료 코드로 끝납니다. 그 판은 실패 원장(`.failed_msts.json` 등)에 기록하거나 격리하지 않습니다.
+  - 행정규칙과 자치법규는 모든 판을 렌더링한 뒤에 커밋하므로 아무것도 커밋하지 않고 멈춥니다.
+  - 법령은 판마다 렌더링하고 커밋하므로 손상된 판에서 멈춥니다. 그 앞의 판은 이미 커밋되어 있습니다. 캐시를 고친 뒤 새 저장소에서 rebuild합니다.
 - 첨부 캐시 루트가 디렉터리로 없으면 빌드는 시작하지 않고 오류로 멈춥니다. 경로를 잘못 주었을 때 모든 항목이 `미수집`으로 기록되는 일을 막습니다. compiler의 `--attachments-dir`도 같습니다.
-- `fetch`는 law.go.kr(하위 도메인 포함)의 `flDownload.do?flSeq=` 링크에서 키를 얻고 `https://www.law.go.kr/LSW/flDownload.do?flSeq={키}`로 받습니다. 리다이렉트는 law.go.kr 안에서 3회까지 따르고, 네트워크 오류와 429와 5xx는 3회까지 시도합니다. 실패 사유(`http_404`, `html_error` 등)는 `meta.json`에 남고, 실패 기록은 `--retry-failed`를 줄 때만 다시 받습니다. 변환 실패 기록도 같습니다.
+- `fetch`는 law.go.kr(하위 도메인 포함)의 `flDownload.do?flSeq=` 링크에서 키를 얻고 `https://www.law.go.kr/LSW/flDownload.do?flSeq={키}`로 받습니다. 리다이렉트는 law.go.kr 안에서 3회까지 따르고, 네트워크 오류, 짧은 본문, 429, 5xx는 3회까지 시도합니다. 마지막 시도에서 본문이 `Content-Length`보다 짧았으면 `truncated`로, 그 밖의 연결 오류였으면 `network_error`로 기록합니다. 실패 사유(`http_404`, `html_error` 등)는 `meta.json`에 남고, 실패 기록은 `--retry-failed`를 줄 때만 다시 받습니다. 변환 실패 기록도 같습니다.
 - `convert`는 시작할 때 `kordoc --version`을 확인합니다. 실패하면 아무것도 변환하지 않고 종료 코드 1로 끝납니다.
+- `convert`는 성공 기록이 있어도 `converted.md`가 없거나 sha256과 크기가 기록과 다르면 다시 변환합니다. `status`는 그런 키를 `손상`으로 셉니다.
 
 #### 저장소 모드 불변식
 
