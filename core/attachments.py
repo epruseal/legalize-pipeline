@@ -629,10 +629,18 @@ def convert_key(root: Path, key: str, *, kordoc: str, converter: str,
 _rendering_root: Path | None = None
 
 
+def _existing_cache_root(cache_root: Path | str) -> Path:
+    # Stop on a missing root, like the compiler's --attachments-dir. A typo must not mark every entry 미수집.
+    root = Path(cache_root)
+    if not root.is_dir():
+        raise AttachmentCacheError(f"attachment cache root is not a directory: {root}")
+    return root
+
+
 def configure_rendering(cache_root: Path | str) -> None:
     """Turn on attachment rendering for every converter in this process."""
     global _rendering_root
-    _rendering_root = Path(cache_root)
+    _rendering_root = _existing_cache_root(cache_root)
 
 
 def reset_rendering() -> None:
@@ -656,7 +664,7 @@ def _rendering(root: Path | None) -> Iterator[None]:
 
 
 def configured(cache_root: Path | str) -> contextlib.AbstractContextManager[None]:
-    return _rendering(Path(cache_root))
+    return _rendering(_existing_cache_root(cache_root))
 
 
 def rendering_disabled() -> contextlib.AbstractContextManager[None]:

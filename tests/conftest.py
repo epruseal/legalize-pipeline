@@ -216,6 +216,7 @@ class AttachmentStore:
 def attachment_store(tmp_path: Path, monkeypatch) -> AttachmentStore:
     """An attachment cache under tmp_path. Commands also resolve it through the environment."""
     root = tmp_path / "attachments"
+    root.mkdir()
     monkeypatch.setenv("LEGALIZE_ATTACHMENT_CACHE_DIR", str(root))
     return AttachmentStore(root)
 

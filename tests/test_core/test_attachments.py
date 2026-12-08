@@ -771,6 +771,15 @@ def test_rendering_context_managers(tmp_path):
     assert att.rendering_root() is None
 
 
+def test_rendering_rejects_missing_cache_root(tmp_path):
+    missing = tmp_path / "missing"
+    with pytest.raises(att.AttachmentCacheError):
+        att.configure_rendering(missing)
+    with pytest.raises(att.AttachmentCacheError):
+        att.configured(missing)
+    assert att.rendering_root() is None
+
+
 def test_annotate_states(attachment_store):
     store = attachment_store
     meta = store.fetched("2")
