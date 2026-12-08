@@ -5,6 +5,7 @@ import re
 
 import yaml
 
+from core.attachments import annotate_attachments, append_section
 from core.markdown import escape_accidental_markdown_links
 
 from .config import CHILD_SUFFIXES, TYPE_TO_FILENAME
@@ -228,7 +229,7 @@ def build_frontmatter(metadata: dict, attachments: list[dict] | None = None) -> 
         "상태": "시행",
         "출처": f"https://www.law.go.kr/법령/{normalized_name.replace(' ', '')}",
         "첨부파일": [
-            {key: _QuotedStr(value) if key in ("별표번호", "별표가지번호") and value.isdecimal() else value
+            {key: _QuotedStr(value) if key in ("별표번호", "별표가지번호", "원문키") and isinstance(value, str) and value.isdecimal() else value
              for key, value in attachment.items()}
             for attachment in attachments or []
         ],
@@ -399,8 +400,13 @@ def articles_to_markdown(articles: list[dict]) -> str:
 
 def law_to_markdown(detail: dict) -> str:
     """Convert a full law detail response to a complete Markdown document."""
+    attachments, rendered = annotate_attachments(detail.get("attachments", []))
+    return append_section(_law_markdown(detail, attachments), rendered)
+
+
+def _law_markdown(detail: dict, attachments: list[dict]) -> str:
     metadata = detail["metadata"]
-    frontmatter = build_frontmatter(metadata, detail.get("attachments", []))
+    frontmatter = build_frontmatter(metadata, attachments)
 
     yaml_str = yaml.dump(
         frontmatter,

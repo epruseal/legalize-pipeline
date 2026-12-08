@@ -9,6 +9,7 @@ from core.xml import parse_xml
 
 import yaml
 
+from core.attachments import annotate_attachments, append_section
 from core.markdown import escape_accidental_markdown_links
 from laws.converter import articles_to_markdown
 
@@ -378,6 +379,11 @@ def source_fields_to_markdown(detail: dict) -> str:
 
 
 def ordinance_to_markdown(detail: dict) -> str:
+    markdown, rendered = _ordinance_markdown(detail)
+    return append_section(markdown, rendered)
+
+
+def _ordinance_markdown(detail: dict) -> tuple[str, list[tuple[str, str]]]:
     metadata = detail["metadata"]
     articles_md = articles_to_markdown(detail.get("articles", []))
     has_addenda = any((item.get("부칙내용") or "").strip() for item in detail.get("addenda", []))
@@ -386,6 +392,7 @@ def ordinance_to_markdown(detail: dict) -> str:
     else:
         metadata["body_source"] = "parsing-failed"
     fm = build_frontmatter(metadata, detail.get("attachments", []))
+    fm["첨부파일"], rendered = annotate_attachments(fm["첨부파일"])
     source_errors = detail.get("source_errors", [])
     if source_errors:
         fm["원문오류"] = source_errors
@@ -400,7 +407,7 @@ def ordinance_to_markdown(detail: dict) -> str:
     body_parts = [f"# {name}", ""]
     if source_errors:
         body_parts.append(source_fields_to_markdown(detail))
-        return f"---\n{yaml_str}---\n\n" + "\n".join(body_parts).rstrip() + "\n"
+        return f"---\n{yaml_str}---\n\n" + "\n".join(body_parts).rstrip() + "\n", rendered
     if articles_md.strip():
         body_parts.append(articles_md)
     for item in detail.get("addenda", []):
@@ -412,7 +419,7 @@ def ordinance_to_markdown(detail: dict) -> str:
     if len(body_parts) == 2:
         body_parts.append("본문은 첨부파일 또는 원문을 참조하세요.")
     body = "\n".join(body_parts).rstrip()
-    return f"---\n{yaml_str}---\n\n{body}\n"
+    return f"---\n{yaml_str}---\n\n{body}\n", rendered
 
 
 def xml_to_markdown(raw_xml: bytes | str, *, use_registry: bool = False) -> tuple[str, str]:

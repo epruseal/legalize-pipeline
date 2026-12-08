@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from core.attachments import add_rendering_argument, apply_rendering_argument
 from core.github_actions import report_partial_fetch
 
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
@@ -115,7 +116,9 @@ def main() -> None:
     parser.add_argument("--knd", action="append", help="행정규칙종류 code. Repeatable.")
     parser.add_argument("--org", default="", help="Optional law.go.kr org code filter")
     parser.add_argument("--days", type=int, default=14, help="Look back this many days for daily updates")
+    add_rendering_argument(parser)
     args = parser.parse_args()
+    apply_rendering_argument(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         stats = run(

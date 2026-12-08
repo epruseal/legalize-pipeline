@@ -16,6 +16,7 @@ from pathlib import Path
 
 import yaml
 
+from core.attachments import add_rendering_argument, apply_rendering_argument
 from . import cache
 from .api_client import get_law_detail, get_law_history, search_laws
 from .checkpoint import get_processed_msts, mark_processed
@@ -649,7 +650,9 @@ def main():
                         help="Use operator-supplied name list to search API and fill gaps")
     parser.add_argument("--missing-laws-list", type=Path,
                         help="Path to newline-delimited law name list for --search-api")
+    add_rendering_argument(parser)
     args = parser.parse_args()
+    apply_rendering_argument(args)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 

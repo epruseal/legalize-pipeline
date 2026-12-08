@@ -11,6 +11,7 @@ Usage (from legalize-pipeline root):
 import argparse
 import logging
 
+from core.attachments import add_rendering_argument, apply_rendering_argument
 from . import cache
 from .api_client import get_law_detail
 from .config import BOT_AUTHOR, LAW_REPO
@@ -234,7 +235,9 @@ def main():
         "--infra-date",
         help="ISO 8601 date for infra commit (e.g. 2026-03-30T12:00:00+09:00)",
     )
+    add_rendering_argument(parser)
     args = parser.parse_args()
+    apply_rendering_argument(args)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 

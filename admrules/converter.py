@@ -10,6 +10,7 @@ from core.xml import parse_xml
 
 import yaml
 
+from core.attachments import annotate_attachments, append_section
 from core.markdown import escape_accidental_markdown_links
 
 from .config import VALID_ADMRULE_TYPES
@@ -627,6 +628,7 @@ def xml_to_markdown(raw_xml: bytes | str, attachment_metadata: list[dict] | None
             body = "본문은 국가법령정보센터 원문 또는 첨부파일을 참조하세요."
 
     frontmatter = build_frontmatter(metadata, attachments)
+    frontmatter["첨부파일"], rendered = annotate_attachments(frontmatter["첨부파일"])
     body = _render_structured_body(metadata.get("행정규칙명", ""), body)
     yaml_text = yaml.dump(
         _quote_yaml_strings(frontmatter),
@@ -636,4 +638,4 @@ def xml_to_markdown(raw_xml: bytes | str, attachment_metadata: list[dict] | None
         default_flow_style=False,
         width=float("inf"),
     ).strip()
-    return f"---\n{yaml_text}\n---\n\n{body.strip()}\n"
+    return append_section(f"---\n{yaml_text}\n---\n\n{body.strip()}\n", rendered)

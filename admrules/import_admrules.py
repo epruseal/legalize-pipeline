@@ -11,6 +11,7 @@ from core.xml import parse_xml
 
 import yaml
 
+from core.attachments import add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
 
 from . import cache
@@ -206,7 +207,9 @@ def main() -> None:
     parser.add_argument("--repo", type=Path, default=ADMRULE_REPO)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--commit", action="store_true")
+    add_rendering_argument(parser)
     args = parser.parse_args()
+    apply_rendering_argument(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.limit is None:
         from .snapshot import validate_snapshot_inputs

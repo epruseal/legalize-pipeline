@@ -6,6 +6,7 @@ import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from core.attachments import add_rendering_argument, apply_rendering_argument
 from core.github_actions import report_partial_fetch
 
 from . import cache, deferred_revisions
@@ -170,7 +171,9 @@ def main() -> None:
     parser.add_argument("--org", default="", help="Optional law.go.kr 광역 org code")
     parser.add_argument("--sborg", default="", help="Optional law.go.kr 기초 sborg code")
     parser.add_argument("--days", type=int, default=14, help="Look back this many days for daily updates")
+    add_rendering_argument(parser)
     args = parser.parse_args()
+    apply_rendering_argument(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     stats = run(
         repo=args.repo,

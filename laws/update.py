@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 
 import yaml
 
+from core.attachments import add_rendering_argument, apply_rendering_argument
 from .api_client import get_law_detail, get_law_history, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
 from .checkpoint import get_last_update, get_processed_msts, mark_processed, set_last_update
@@ -475,7 +476,9 @@ def main():
             f"(default: {DEFAULT_RECENT_DAYS})."
         ),
     )
+    add_rendering_argument(parser)
     args = parser.parse_args()
+    apply_rendering_argument(args)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 

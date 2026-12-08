@@ -7,6 +7,7 @@ from pathlib import Path
 
 import yaml
 
+from core.attachments import add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
 
 from . import cache
@@ -244,7 +245,9 @@ def main() -> None:
     parser.add_argument("--repo", type=Path, default=ORDINANCE_REPO)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--commit", action="store_true")
+    add_rendering_argument(parser)
     args = parser.parse_args()
+    apply_rendering_argument(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     stats = import_from_cache(args.repo, limit=args.limit, commit=args.commit)
     logger.info("ordinance import done: %s", stats)
