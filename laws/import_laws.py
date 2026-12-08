@@ -569,8 +569,7 @@ def import_from_csv(
                 mark_processed(mst)
                 clear_failed(mst)
                 committed += 1
-        except (RebuildRequired, AttachmentCacheError):
-            # A damaged attachment cache stops the build. Do not record or quarantine it.
+        except RebuildRequired:
             raise
         except ValueError as e:  # empty body (P1)
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine

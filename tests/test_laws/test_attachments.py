@@ -218,3 +218,27 @@ def test_damaged_cache_stops_update(tmp_path, monkeypatch, attachment_store, no_
     commit.assert_not_called()
     assert existing.read_text(encoding="utf-8") == "published"
     assert not list(existing.parent.glob(".*.stale"))
+
+
+def test_damaged_cache_stops_import_law_with_history(tmp_path, monkeypatch, attachment_store, no_ledger):
+    from laws import import_laws
+
+    detail = _damaged_detail(attachment_store)
+    commit = MagicMock(return_value="abc")
+    calls = []
+    monkeypatch.setattr(import_laws, "get_law_history", lambda name: [
+        {"법령일련번호": "31", "제개정구분명": "제정", "공포번호": "1", "공포일자": "20240101"},
+        {"법령일련번호": "32", "제개정구분명": "일부개정", "공포번호": "2", "공포일자": "20250101"},
+    ])
+    monkeypatch.setattr(import_laws, "get_law_detail", lambda mst: calls.append(mst) or detail)
+    monkeypatch.setattr(import_laws, "get_processed_msts", lambda: set())
+    monkeypatch.setattr(import_laws, "mark_processed", MagicMock())
+    monkeypatch.setattr(import_laws, "require_monotonic_revision", lambda *args: None)
+    monkeypatch.setattr(import_laws, "commit_law", commit)
+    monkeypatch.setattr(import_laws, "KR_DIR", tmp_path / "repo" / "kr")
+    import_laws.reset_path_registry()
+    with attachments.configured(attachment_store.root), pytest.raises(attachments.AttachmentCacheError):
+        import_laws.import_law_with_history("손상법")
+    assert calls == ["31"]
+    commit.assert_not_called()
+    assert not (tmp_path / "repo").exists()
