@@ -179,6 +179,8 @@ python -m laws.import_laws --from-cache --attachments
 - 첨부 캐시 기록이 손상됐거나 `converted.md`가 `convert.json`과 다르면 빌드는 `AttachmentCacheError`로 멈추고 0이 아닌 종료 코드로 끝납니다. 그 판은 실패 원장(`.failed_msts.json` 등)에 기록하거나 격리하지 않습니다.
   - 행정규칙과 자치법규는 모든 판을 렌더링한 뒤에 커밋하므로 아무것도 커밋하지 않고 멈춥니다.
   - 법령은 판마다 렌더링하고 커밋하므로 손상된 판에서 멈춥니다. 그 앞의 판은 이미 커밋되어 있습니다. 캐시를 고친 뒤 새 저장소에서 rebuild합니다.
+- `fetch`, `convert`와 빌드를 같은 첨부 캐시에 동시에 돌리지 않습니다. `fetch`와 `convert`는 키마다 잠금을 잡지만 빌드는 잠금을 잡지 않고 읽으므로, 쓰는 도중의 기록을 읽어 손상 오류로 멈출 수 있습니다.
+- 첨부 기록의 실패 사유는 정해진 코드만 허용합니다. 수집은 `http_` 뒤 세 자리 숫자이거나 `too_many_redirects`, `redirect_off_host`, `network_error`, `too_large`, `unexpected_encoding`, `empty_body`, `truncated`, `html_error`, `text_error` 가운데 하나이고, 변환은 `unsupported_format`, `converter_error`, `timeout`, `empty_output`, `output_too_large` 가운데 하나입니다. 그 밖의 값과 읽을 수 없는 캐시 경로(파일이 놓인 키 경로, 권한 오류)는 손상으로 보고 빌드를 멈춥니다.
 - 첨부 캐시 루트가 디렉터리로 없으면 빌드는 시작하지 않고 오류로 멈춥니다. 경로를 잘못 주었을 때 모든 항목이 `미수집`으로 기록되는 일을 막습니다. compiler의 `--attachments-dir`도 같습니다.
 - `fetch`는 law.go.kr(하위 도메인 포함)의 `flDownload.do?flSeq=` 링크에서 키를 얻고 `https://www.law.go.kr/LSW/flDownload.do?flSeq={키}`로 받습니다. 리다이렉트는 law.go.kr 안에서 3회까지 따르고, 네트워크 오류, 짧은 본문, 429, 5xx는 3회까지 시도합니다. 마지막 시도에서 본문이 `Content-Length`보다 짧았으면 `truncated`로, 그 밖의 연결 오류였으면 `network_error`로 기록합니다. 실패 사유(`http_404`, `html_error` 등)는 `meta.json`에 남고, 실패 기록은 `--retry-failed`를 줄 때만 다시 받습니다. 변환 실패 기록도 같습니다.
 - `convert`는 시작할 때 `kordoc --version`을 확인합니다. 실패하면 아무것도 변환하지 않고 종료 코드 1로 끝납니다.
