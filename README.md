@@ -185,7 +185,7 @@ python -m laws.import_laws --from-cache --attachments
 - `fetch`는 law.go.kr(하위 도메인 포함)의 `flDownload.do?flSeq=` 링크에서 키를 얻고 `https://www.law.go.kr/LSW/flDownload.do?flSeq={키}`로 받습니다. 리다이렉트는 law.go.kr 안에서 3회까지 따릅니다. 리다이렉트 대상은 두 가지로 검사합니다. 첫 `/` 앞의 host에 `?`, `#`, `\`가 있으면 거부합니다. urllib3가 실제로 접속할 host도 law.go.kr 규칙을 지켜야 합니다. 이 검사를 통과하지 못하거나 해석할 수 없는 `Location`은 `redirect_off_host`로 기록합니다. 네트워크 오류, 끊긴 본문, 429, 5xx는 3회까지 시도합니다. 끊긴 본문은 본문이 끝나기 전에 연결이 끊긴 경우입니다. `Content-Length`보다 적게 받은 경우와 chunked 본문이 마지막 청크 전에 끊긴 경우를 모두 포함합니다. 마지막 시도가 끊긴 본문이면 `truncated`로, 그 밖의 연결 오류면 `network_error`로 기록합니다. 실패 사유(`http_404`, `html_error` 등)는 `meta.json`에 남고, 실패 기록은 `--retry-failed`를 줄 때만 다시 받습니다. 변환 실패 기록도 같습니다.
 - `convert`는 시작할 때 `kordoc --version`을 확인합니다. 실패하면 아무것도 변환하지 않고 종료 코드 1로 끝납니다.
 - `fetch`, `convert`, `status`는 읽을 수 없는 키(키 경로가 일반 파일이거나 키 디렉터리에 권한이 없는 경우, `file.bin`이나 `converted.md`가 디렉터리이거나 권한이 없는 경우, 손상된 기록)를 건너뛰고 오류로 알린 뒤 나머지 키를 계속 처리합니다. 오류가 하나라도 있으면 종료 코드 1로 끝납니다.
-- `convert`는 성공 기록이 있어도 `converted.md`가 없거나 sha256과 크기가 기록과 다르면 다시 변환합니다. `status`는 그런 키와 기록과 같지만 UTF-8이 아닌 `converted.md`를 `손상`으로 셉니다. 빌드도 이런 키에서 멈춥니다.
+- `convert`는 성공 기록이 있어도 `converted.md`가 없거나, sha256과 크기가 기록과 다르거나, UTF-8이 아니면 다시 변환합니다. `status`는 그런 키를 `손상`으로 세고 빌드도 그 키에서 멈춥니다.
 
 #### 저장소 모드 불변식
 

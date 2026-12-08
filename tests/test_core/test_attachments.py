@@ -1075,14 +1075,20 @@ def test_apply_rendering_argument(attachment_store):
     assert att.rendering_root() == attachment_store.root
 
 
-@pytest.mark.parametrize("damage", ["missing", "changed"])
+@pytest.mark.parametrize("damage", ["missing", "changed", "not_utf8"])
 def test_convert_redoes_ok_record_with_damaged_markdown(attachment_store, kordoc, damage):
-    attachment_store.converted("50", "old\n", b"MODE:ok\nnew")
+    record = attachment_store.converted("50", "old\n", b"MODE:ok\nnew")
     path = attachment_store.dir("50") / "converted.md"
     if damage == "missing":
         path.unlink()
-    else:
+    elif damage == "changed":
         path.write_text("odd\n")
+    else:
+        # The record matches these bytes, so only the UTF-8 check finds the damage.
+        content = b"\xff\n"
+        path.write_bytes(content)
+        attachment_store.record("50", "convert.json",
+                                {**record, "sha256": hashlib.sha256(content).hexdigest(), "size": len(content)})
     assert att.convert_key(attachment_store.root, "50", kordoc=str(kordoc), converter="kordoc 4.25.56") == "converted"
     assert path.read_text() == "new\n"
     record = att.read_convert(attachment_store.dir("50"))

@@ -369,18 +369,33 @@ def _now() -> str:
 
 
 def _converted_matches(directory: Path, record: dict) -> bool:
-    return _file_matches(directory / "converted.md", record["sha256"], record["size"])
+    """Return True when converted.md is the recorded UTF-8 text. Otherwise convert again."""
+    content = _matching_content(directory / "converted.md", record["sha256"], record["size"])
+    if content is None:
+        return False
+    try:
+        content.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 def _file_matches(path: Path, sha256: str, size: int) -> bool:
+    return _matching_content(path, sha256, size) is not None
+
+
+def _matching_content(path: Path, sha256: str, size: int) -> bytes | None:
+    """Return the file content when it has the recorded size and sha256, else None."""
     try:
         content = path.read_bytes()
     except FileNotFoundError:
-        return False
+        return None
     except OSError as exc:
         # A directory or an unreadable file needs an operator. Report it and skip the key.
         raise AttachmentCacheError(f"{path}: cannot read: {exc}") from exc
-    return len(content) == size and hashlib.sha256(content).hexdigest() == sha256
+    if len(content) == size and hashlib.sha256(content).hexdigest() == sha256:
+        return content
+    return None
 
 
 # ---------------------------------------------------------------------------
