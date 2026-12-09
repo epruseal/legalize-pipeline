@@ -114,6 +114,24 @@ python -m laws.rebuild --infra-date "2026-03-30T12:00:00+09:00" --dry-run
 python -m laws.rebuild --infra-date "2026-03-30T12:00:00+09:00"
 ```
 
+### 별표와 별지 첨부 원문 (선택)
+
+```bash
+# 원문 수집, kordoc 변환, 상태 확인 (대상: --id MST(반복), --ids-file, --limit N, --all 중 하나)
+python -m laws.attachments fetch --limit 10
+python -m laws.attachments convert --limit 10
+python -m laws.attachments status --limit 10
+
+# 변환 결과를 판 본문 끝 `## 첨부` 절에 덧붙여 빌드
+python -m laws.import_laws --from-cache --attachments
+python -m laws.rebuild --attachments
+python -m laws.update --attachments
+```
+
+첨부 링크는 캐시된 상세 XML의 `별표단위`에서 읽습니다. 한 저장소는 처음 빌드한 모드를 계속 씁니다.
+update는 이미 게시한 판을 다시 렌더링하지 않으므로 게시 뒤 수집과 변환 결과는 rebuild에서 반영됩니다.
+캐시 배치, kordoc 설치, 저장소 모드 불변식은 상위 [README](../README.md#5-별표와-별지-첨부-원문-선택)를 참조하세요.
+
 ### 메타데이터 재생성
 
 ```bash

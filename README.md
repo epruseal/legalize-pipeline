@@ -83,6 +83,11 @@ python -m laws.update
 python -m laws.update --days 30
 ```
 
+법령 `main`은 각 법령에서 가장 최근에 공포된 판본을 가리킵니다. Markdown 상단 YAML의 `공포일자`와 `시행일자`는 원천이 제공하는 별도 날짜이며, 시행 예정 개정도 공포 시점에 수록합니다.
+현재 판본보다 오래된 미수록 판본이 발견되면 갱신을 중단합니다.
+캐시에 보존된 판본은 아래의 전체 재빌드에서 공포일 순서에 맞춰 추가합니다.
+법령 수록 감사와 판례 import의 중복 확인은 현재 브랜치의 정확한 원천 일련번호를 사용합니다. 보존 브랜치는 이전 판본 복구에 사용할 수 있습니다.
+
 #### 메타데이터 재생성
 
 ```bash
@@ -98,6 +103,8 @@ python -m laws.validate
 ```
 
 #### Git 히스토리 재구성
+
+기존 결과 저장소와 분리한 경로에서 실행하고, 발행 전에 현행 파일과 판본 이력을 비교합니다.
 
 ```bash
 # 미리보기
@@ -140,6 +147,62 @@ python -m images report
 # 자세한 내용은 images/README.md 참조
 ```
 
+### 5. 별표와 별지 첨부 원문 (선택)
+
+법령, 행정규칙, 자치법규의 별표와 별지 원문을 첨부 캐시에 받고 [kordoc](https://www.npmjs.com/package/kordoc)으로 Markdown으로 바꿉니다.
+원문 바이너리는 캐시에만 둡니다. 데이터 저장소에는 변환한 Markdown만 들어갑니다.
+기본 빌드는 첨부 캐시를 읽지 않으며 출력도 바뀌지 않습니다.
+
+```bash
+# kordoc 설치 (또는 KORDOC_BIN에 실행 파일 경로 지정)
+npm install -g kordoc@4.25.56
+
+# 1. 원문 수집: 대상은 --id(반복), --ids-file, --limit N, --all 가운데 정확히 하나
+python -m laws.attachments fetch --limit 10
+python -m admrules.attachments fetch --id 2100000012345
+python -m ordinances.attachments fetch --ids-file ids.txt --retry-failed --delay 1.0
+
+# 2. 변환: kordoc --no-ocr 실행, 파일당 제한 시간 기본 120초
+python -m laws.attachments convert --limit 10 --kordoc /path/to/kordoc --timeout 120
+
+# 3. 상태별 건수 확인
+python -m laws.attachments status --limit 10
+
+# 4. 빌드: --attachments를 켜면 첨부 상태와 변환 본문을 판 본문에 기록
+python -m laws.import_laws --from-cache --attachments
+```
+
+- ID는 각 코퍼스의 캐시 키를 그대로 씁니다. 법령은 `detail/{MST}.xml`의 MST, 행정규칙은 `admrule/`과 `admrule/retired/`의 일련번호, 자치법규는 `123`과 `history/456` 형식입니다. `--limit N`은 문자열 정렬 순서로 앞 N개를 고릅니다.
+- 순서는 `fetch`, `convert`, 빌드입니다. 빌드는 그 시점의 캐시 상태로 판을 렌더링합니다.
+- `--attachments`는 `laws.import_laws`, `laws.rebuild`, `laws.update`, `admrules.import_admrules`(`admrules.rebuild`), `admrules.update`, `admrules.fetch_cache`(`--published-repo` 비교), `ordinances.import_ordinances`(`ordinances.rebuild`), `ordinances.update`에 있습니다.
+- 옵션을 켜면 첨부파일 항목마다 `원문키`, `원문상태`(`링크오류`, `미수집`, `수집실패`, `수집됨`), `원문sha256`, `원문크기`, `원문형식`, `원문실패사유`, `변환상태`(`미변환`, `변환실패`, `변환됨`), `변환실패사유` 가운데 해당하는 키가 붙습니다. 변환됨 항목이 있으면 본문 끝에 `## 첨부` 절과 항목별 `### {제목}` 절을 덧붙입니다.
+- 첨부 캐시 기록이 손상됐거나 `converted.md`가 `convert.json`과 다르면 빌드는 `AttachmentCacheError`로 멈추고 0이 아닌 종료 코드로 끝납니다. 그 판은 실패 원장(`.failed_msts.json` 등)에 기록하거나 격리하지 않습니다.
+  - 행정규칙과 자치법규는 모든 판을 렌더링한 뒤에 커밋하므로 아무것도 커밋하지 않고 멈춥니다.
+  - 법령은 판마다 렌더링하고 커밋하므로 손상된 판에서 멈춥니다. 그 앞의 판은 이미 커밋되어 있습니다. 캐시를 고친 뒤 새 저장소에서 rebuild합니다.
+- `fetch`, `convert`와 빌드를 같은 첨부 캐시에 동시에 돌리지 않습니다. `fetch`와 `convert`는 키마다 잠금을 잡지만 빌드는 잠금을 잡지 않고 읽으므로, 쓰는 도중의 기록을 읽어 손상 오류로 멈출 수 있습니다.
+- 첨부 기록의 실패 사유는 정해진 코드만 허용합니다. 수집은 `http_` 뒤 세 자리 숫자이거나 `too_many_redirects`, `redirect_off_host`, `network_error`, `too_large`, `unexpected_encoding`, `empty_body`, `truncated`, `html_error`, `text_error` 가운데 하나이고, 변환은 `unsupported_format`, `converter_error`, `timeout`, `empty_output`, `output_too_large` 가운데 하나입니다. 그 밖의 값과 읽을 수 없는 캐시 경로(파일이 놓인 키 경로, 권한 오류)는 손상으로 보고 빌드를 멈춥니다. 기록 JSON은 컴파일러의 serde_json과 같은 규칙으로 읽습니다. 중첩이 128단계 이상이거나 무한대 수나 짝 없는 서로게이트가 있으면 손상입니다. i64와 u64 범위 밖의 정수와 `-0`은 실수로 읽으므로 알려진 정수 필드에서는 손상이고 추가 필드에서는 허용됩니다.
+- 첨부 캐시 루트가 디렉터리로 없으면 빌드는 시작하지 않고 오류로 멈춥니다. 경로를 잘못 주었을 때 모든 항목이 `미수집`으로 기록되는 일을 막습니다. compiler의 `--attachments-dir`도 같습니다.
+- `fetch`는 law.go.kr(하위 도메인 포함)의 `flDownload.do?flSeq=` 링크에서 키를 얻고 `https://www.law.go.kr/LSW/flDownload.do?flSeq={키}`로 받습니다. 리다이렉트는 law.go.kr 안에서 3회까지 따릅니다. 리다이렉트 대상은 두 가지로 검사합니다. 첫 `/` 앞의 host에 `?`, `#`, `\`가 있으면 거부합니다. urllib3가 실제로 접속할 host도 law.go.kr 규칙을 지켜야 합니다. 이 검사를 통과하지 못하거나 해석할 수 없는 `Location`은 `redirect_off_host`로 기록합니다. 네트워크 오류, 끊긴 본문, 429, 5xx는 3회까지 시도합니다. 끊긴 본문은 본문이 끝나기 전에 연결이 끊긴 경우입니다. `Content-Length`보다 적게 받은 경우와 chunked 본문이 마지막 청크 전에 끊긴 경우를 모두 포함합니다. 마지막 시도가 끊긴 본문이면 `truncated`로, 그 밖의 연결 오류면 `network_error`로 기록합니다. 실패 사유(`http_404`, `html_error` 등)는 `meta.json`에 남고, 실패 기록은 `--retry-failed`를 줄 때만 다시 받습니다. 변환 실패 기록도 같습니다.
+- `convert`는 시작할 때 `kordoc --version`을 확인합니다. 실패하면 아무것도 변환하지 않고 종료 코드 1로 끝납니다.
+- `fetch`, `convert`, `status`는 읽을 수 없는 키(키 경로가 일반 파일이거나 키 디렉터리에 권한이 없는 경우, `file.bin`이나 `converted.md`가 디렉터리이거나 권한이 없는 경우, 손상된 기록)를 건너뛰고 오류로 알린 뒤 나머지 키를 계속 처리합니다. 오류가 하나라도 있으면 종료 코드 1로 끝납니다.
+- `convert`는 성공 기록이 있어도 `converted.md`가 없거나, sha256과 크기가 기록과 다르거나, UTF-8이 아니면 다시 변환합니다. `status`는 그런 키를 `손상`으로 세고 빌드도 그 키에서 멈춥니다.
+
+#### 저장소 모드 불변식
+
+한 데이터 저장소는 처음 빌드한 모드(첨부 켬 또는 끔)를 이후 모든 rebuild와 update에서 그대로 씁니다.
+매일 옵션 없이 update하는 운영 저장소는 첨부를 끈 모드입니다. 모드를 바꾸려면 새 저장소를 rebuild합니다.
+모드를 섞으면 같은 판이 다른 바이트로 렌더링됩니다.
+행정규칙 update는 현행 트리를 다시 렌더링해 비교하므로 모드가 다르면 모든 첨부 규칙을 변경으로 판정합니다.
+`admrules.fetch_cache --published-repo`도 게시 트리를 다시 렌더링해 비교하므로 그 저장소의 모드에 맞춰 `--attachments`를 주거나 뺍니다.
+
+#### 첨부 상태 반영 시점
+
+첨부 상태는 그 판을 렌더링할 때 정해집니다.
+
+- 법령과 자치법규 update는 이미 게시한 판을 다시 렌더링하지 않습니다. 게시 뒤의 `fetch`와 `convert` 결과는 rebuild(또는 compiler 빌드)에서 반영됩니다.
+- 행정규칙 update는 현행 트리를 다시 렌더링해 비교합니다. 게시 뒤 첨부 상태가 바뀐 규칙은 다시 조회하고, `--commit` 경로는 기존 안전 장치대로 `RebuildRequired`로 멈춥니다. rebuild 전까지는 실행마다 같은 규칙을 다시 조회합니다. `--commit`이 아닌 경로는 현행 트리를 고쳐 씁니다.
+- 같은 모드에서 첨부 상태가 그대로면 다시 조회하지 않습니다.
+
 ## 캐시 구조
 
 ```
@@ -163,6 +226,11 @@ LEGALIZE-KR-WORKSPACE-ROOT/
     ordinance/ordinance_history_entries.json  # nw=2 전체 연혁 목록
     ordinance/_no_result_serials.txt    # 상세 API가 404를 반환한 연혁 일련번호
     images/                       # 이미지 캐시
+    attachments/{shard}/{flSeq}/  # 첨부 원문 캐시 (shard = flSeq 마지막 세 글자, 짧으면 앞을 0으로 채움)
+      file.bin                    # 수집한 원문 (수집 성공일 때만)
+      meta.json                   # 수집 기록 (성공 또는 실패 사유)
+      converted.md                # kordoc 변환 결과 (변환 성공일 때만)
+      convert.json                # 변환 기록 (원문 sha256, 변환기 버전, 실패 사유)
     .checkpoint.json              # 법령 처리 상태
     .failed_msts.json             # 법령 실패 ledger
 ```
@@ -257,6 +325,8 @@ LEGALIZE_KR_REPO=/path/to/legalize-kr
 PRECEDENT_KR_REPO=/path/to/precedent-kr
 ADMRULE_KR_REPO=/path/to/admrule-kr
 ORDINANCE_KR_REPO=/path/to/ordinance-kr
+LEGALIZE_ATTACHMENT_CACHE_DIR=/path/to/attachments  # 기본값: {LEGALIZE_CACHE_DIR}/attachments
+KORDOC_BIN=/path/to/kordoc                          # 기본값: PATH의 kordoc
 ```
 
 ## CI/CD

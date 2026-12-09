@@ -7,6 +7,7 @@ from pathlib import Path
 
 import yaml
 
+from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
 
 from . import cache
@@ -167,6 +168,9 @@ def import_from_cache(
             entries.append(candidate)
         except UnsupportedOrdinanceType:
             counters["skipped"] += 1
+        except AttachmentCacheError:
+            # A damaged attachment cache stops the build before any commit.
+            raise
         except Exception:
             logger.exception("Failed rendering ordinance cache_key=%s", candidate["cache_key"])
             counters["errors"] += 1
@@ -174,22 +178,24 @@ def import_from_cache(
     if not entries:
         return counters
 
-    committed_serials = committed_metadata(repo_dir)[0] if commit and not skip_dedup else set()
+    committed_serials, published_versions = committed_metadata(repo_dir) if commit else (set(), {})
     for entry in sorted(entries, key=_sort_key):
         try:
-            if entry["serial"] in committed_serials:
+            if not skip_dedup and entry["serial"] in committed_serials:
                 counters["skipped"] += 1
                 continue
             meta = entry["metadata"]
             rel_path = entry["rel_path"]
             previous_path = latest_paths.get(entry["identity"])
+            published = published_versions.get(entry["identity"])
             if commit and previous_path:
                 current = _frontmatter_from_markdown(repo_dir / previous_path)
-                if _sort_key({"metadata": current, "rel_path": previous_path}) > _sort_key(entry):
-                    raise ValueError(
-                        f"Older revision {entry['serial']} would replace a newer ordinance; "
-                        "rebuild its history in an isolated repository before publication"
-                    )
+                published = _sort_key({"metadata": current, "rel_path": previous_path})[:2]
+            if published and published > _sort_key(entry)[:2]:
+                raise ValueError(
+                    f"Older revision {entry['serial']} would replace a newer ordinance; "
+                    "rebuild its history in an isolated repository before publication"
+                )
             if entry["repeal"]:
                 previous_path = latest_paths.pop(entry["identity"], None)
                 deleted_path = previous_path if previous_path and _remove_stale_path(repo_dir, previous_path) else None
@@ -242,7 +248,9 @@ def main() -> None:
     parser.add_argument("--repo", type=Path, default=ORDINANCE_REPO)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--commit", action="store_true")
+    add_rendering_argument(parser)
     args = parser.parse_args()
+    apply_rendering_argument(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     stats = import_from_cache(args.repo, limit=args.limit, commit=args.commit)
     logger.info("ordinance import done: %s", stats)
