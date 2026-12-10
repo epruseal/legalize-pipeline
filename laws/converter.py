@@ -168,7 +168,7 @@ def _lineage_key(mst: str, metadata: dict) -> str:
     return f"id:{law_id}" if law_id else f"mst:{mst}"
 
 
-def plan_current_law_paths(entries: list[tuple[str, dict]]) -> dict[str, str]:
+def plan_current_law_paths(entries: list[tuple[str, dict]], *, occupied: dict[str, str] | None = None) -> dict[str, str]:
     """Plan output paths so each 법령ID lineage uses its latest law title.
 
     ``get_law_path`` intentionally keeps first-write-wins behavior for streaming
@@ -195,6 +195,8 @@ def plan_current_law_paths(entries: list[tuple[str, dict]]) -> dict[str, str]:
             latest_by_lineage[lineage] = (sort_key, metadata)
 
     reset_path_registry()
+    if occupied:
+        _assigned_paths.update(occupied)
     path_by_lineage: dict[str, str] = {}
     for lineage in lineage_order:
         _, metadata = latest_by_lineage[lineage]

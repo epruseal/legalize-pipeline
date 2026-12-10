@@ -170,7 +170,7 @@ def test_update_continues_newer_and_retains_pending(tmp_path, monkeypatch, sampl
     monkeypatch.setattr(update, "_published_candidate", lambda mst, name: mst == "30" and "30" in checkpoint.get_processed_msts())
     monkeypatch.setattr(update, "_find_existing_path_for_law_id", lambda *args: "kr/law.md")
     monkeypatch.setattr(import_laws, "head_law_version", lambda path: ("20240102", "2", "20"))
-    monkeypatch.setattr(update, "_resolve_write_path_for_law", lambda *args, **kwargs: ("kr/law.md", []))
+    monkeypatch.setattr(update, "_current_law_path", lambda *args: "kr/law.md")
     monkeypatch.setattr(update, "search_laws", lambda **kwargs: {"laws": [{"법령일련번호": "10"}, {"법령일련번호": "30"}], "totalCnt": 2})
     def detail(mst):
         value = copy.deepcopy(sample_law_detail)

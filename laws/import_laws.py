@@ -56,6 +56,16 @@ class OlderRevision(RebuildRequired):
     """The candidate predates the published revision."""
 
 
+def _occupied_paths() -> dict[str, str]:
+    from core.publication import document_fields
+    occupied = {}
+    for path in KR_DIR.rglob("*.md") if KR_DIR.exists() else []:
+        identity = str(document_fields(path.read_bytes()).get("법령ID") or "")
+        if identity:
+            occupied[str(path.relative_to(KR_DIR.parent))] = identity
+    return occupied
+
+
 def require_monotonic_revision(file_path: str, metadata: dict, mst: str) -> None:
     identity = str(metadata.get("법령ID") or "")
     paths = {file_path}
@@ -409,10 +419,12 @@ def import_from_cache(
         x[0],
     ))
 
+    planned_paths = plan_current_law_paths(entries, occupied=_occupied_paths())
+    from core.publication import published
+    entries = [(mst, detail) for mst, detail in entries
+               if not published(KR_DIR.parent, "laws", str(detail["metadata"].get("법령ID") or ""), mst)]
     if limit:
         entries = entries[:limit]
-
-    planned_paths = plan_current_law_paths(entries)
     logger.info(f"Importing {len(entries)} laws from cache")
 
     committed = 0
@@ -599,6 +611,10 @@ def import_from_csv(
         x.get("법령MST", ""),
     ))
 
+    path_entries = [(law["법령MST"], {"metadata": {**law, "법령명한글": law["법령명"], "법령구분": law["법령구분명"]}}) for law in laws]
+    planned_paths = plan_current_law_paths(path_entries, occupied=_occupied_paths())
+    from core.publication import published
+    laws = [law for law in laws if not published(KR_DIR.parent, "laws", str(law.get("법령ID") or ""), law["법령MST"])]
     if limit:
         laws = laws[:limit]
 
@@ -610,7 +626,7 @@ def import_from_csv(
 
         file_path = None
         try:
-            file_path = get_law_path(name, law_type, law.get("법령ID", ""))
+            file_path = planned_paths[mst]
             abs_path = KR_DIR.parent / file_path
 
             if dry_run:

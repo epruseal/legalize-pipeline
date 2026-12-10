@@ -1,10 +1,14 @@
-"""Read actual document publications from one fixed branch history."""
-from functools import lru_cache
+"""Read document publications and repeal evidence from the current ancestry."""
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import subprocess
 
 import yaml
+
+_ZERO = b"0" * 40
+_KEYS = {"laws": ("법령ID", "법령MST"), "admrules": ("행정규칙ID", "행정규칙일련번호")}
 
 
 def document_fields(raw: bytes) -> dict:
@@ -27,78 +31,60 @@ def source_tip(repo: Path) -> str:
     return result.stdout.decode().strip() if result.returncode == 0 else ""
 
 
-@lru_cache(maxsize=4)
-def _publications(repo: str, tip: str) -> tuple[frozenset, frozenset]:
-    if not tip:
-        return frozenset(), frozenset()
-    process = subprocess.Popen(["git", "-C", repo, "log", "--root", "--raw", "-z", "--no-renames", "--no-abbrev",
-                                "--format=%x00%H%x00%B%x00", tip], stdout=subprocess.PIPE)
-    blobs = set()
-    deletions = set()
-    blob_corpora = {}
-    repeal_records = set()
-    repeal_deletions = []
-    message = b""
-    current_changes = []
-    current_removed = []
+def _corpus(path: bytes) -> str | None:
+    if path.startswith(b"kr/") and path.endswith(b".md"):
+        return "laws"
+    return "admrules" if path.endswith("/본문.md".encode()) else None
 
-    def finish():
-        fields = {}
-        for key in ("행정규칙ID", "행정규칙일련번호", "제개정구분", "제개정구분코드"):
-            found = re.findall(("^" + key + r": ([^\n]*)$").encode(), message, re.M)
-            if len(found) == 1:
-                fields[key] = found[0].decode("utf-8")
-        if fields.get("행정규칙ID") and fields.get("행정규칙일련번호"):
-            if not current_changes or all(status == b"D" for status in current_changes):
-                key = ("admrules_repeal", fields["행정규칙ID"], fields["행정규칙일련번호"])
-                explicit = fields.get("제개정구분코드") in {"200404", "200410"} or fields.get("제개정구분") in {"폐지", "타법폐지"}
-                if current_changes:
-                    repeal_deletions.append((key, tuple(current_removed), explicit))
-                else:
-                    repeal_records.add(key)
-                    if explicit:
-                        repeal_records.add(("admrules", *key[1:]))
+
+@dataclass
+class _Commit:
+    oid: str
+    parents: list[str]
+    tree: str
+    message: bytes
+    changes: list = field(default_factory=list)
+    changed: bool = False
+
+
+def _read_commits(repo: str, tip: str, *, single: bool = False) -> dict[str, _Commit]:
+    # First-parent deltas describe each node, but traversal includes all reachable parents.
+    command = ["git", "-C", repo, "log", "--root", "--raw", "-z", "--no-renames",
+               "--no-abbrev", "--diff-merges=first-parent", "--format=%x00%H%x00%P%x00%T%x00%B%x00"]
+    if single:
+        command.append("-1")
+    process = subprocess.Popen([*command, tip], stdout=subprocess.PIPE)
     def tokens():
         pending = b""
-        while True:
-            chunk = process.stdout.read(65536)
-            if not chunk:
-                if pending:
-                    raise RuntimeError("Truncated publication token")
-                return
+        while chunk := process.stdout.read(65536):
             parts = (pending + chunk).split(b"\0")
             pending = parts.pop()
             yield from parts
-
+        if pending:
+            raise RuntimeError("Truncated publication token")
     reader = iter(tokens())
+    commits = {}
+    current = None
     try:
         for token in reader:
             token = token.lstrip(b"\n")
             if not token:
                 continue
             if re.fullmatch(rb"[0-9a-f]{40}", token):
-                finish()
-                message = next(reader)
-                current_changes = []
-                current_removed = []
+                oid = token.decode()
+                current = _Commit(oid, next(reader).decode().split(), next(reader).decode(), next(reader))
+                if oid in commits:
+                    raise RuntimeError("Repeated publication commit")
+                commits[oid] = current
                 continue
             match = re.fullmatch(rb":\d+ \d+ ([0-9a-f]{40}) ([0-9a-f]{40}) ([A-Z])[0-9]*", token)
-            if not match:
+            if current is None or not match:
                 raise RuntimeError("Invalid publication change record")
-            old, new, status = match.groups()
+            old, new, _ = match.groups()
             path = next(reader)
-            current_changes.append(status)
-            corpus = "laws" if path.startswith(b"kr/") and path.endswith(b".md") else "admrules" if path.endswith("/본문.md".encode()) else None
-            if corpus is None:
-                continue
-            if new != b"0" * 40:
-                blobs.add(new)
-                blob_corpora.setdefault(new, set()).add(corpus)
-            if status == b"D":
-                deletions.add(old)
-                if corpus == "admrules":
-                    current_removed.append(old)
-        finish()
+            current.changed = True
+            if _corpus(path):
+                current.changes.append((path, old, new))
         if process.wait():
             raise RuntimeError("Publication history read failed")
     finally:
@@ -106,48 +92,144 @@ def _publications(repo: str, tip: str) -> tuple[frozenset, frozenset]:
         if process.poll() is None:
             process.terminate()
             process.wait()
-    records = set(repeal_records)
-    removed = set()
-    deleted_identities = {}
-    batch = subprocess.Popen(["git", "-C", repo, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    return commits
+
+
+def _read_fields(repo: str, commits: dict, fields: dict) -> None:
+    objects = {oid for commit in commits.values() for _, old, new in commit.changes
+               for oid in (old, new) if oid != _ZERO and oid not in fields}
+    if not objects:
+        return
+    process = subprocess.Popen(["git", "-C", repo, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
-        for oid in sorted(blobs | deletions):
-            batch.stdin.write(oid + b"\n")
-            batch.stdin.flush()
-            header = batch.stdout.readline().split()
+        for oid in sorted(objects):
+            process.stdin.write(oid + b"\n")
+            process.stdin.flush()
+            header = process.stdout.readline().split()
             if len(header) != 3 or header[1] != b"blob":
                 raise RuntimeError("Publication object is not a blob")
             size = int(header[2])
-            raw = batch.stdout.read(size)
-            if len(raw) != size or batch.stdout.read(1) != b"\n":
+            raw = process.stdout.read(size)
+            if len(raw) != size or process.stdout.read(1) != b"\n":
                 raise RuntimeError("Truncated publication object")
-            fields = document_fields(raw)
-            if oid in deletions:
-                deleted_identities[oid] = str(fields.get("행정규칙ID") or "")
-            for corpus, identity, revision in (("laws", "법령ID", "법령MST"),
-                                                ("admrules", "행정규칙ID", "행정규칙일련번호")):
-                if corpus in blob_corpora.get(oid, set()) and fields.get(identity) and fields.get(revision):
-                    key = (corpus, str(fields[identity]), str(fields[revision]))
-                    if oid in blobs:
-                        records.add(key)
-                    if oid in deletions:
-                        removed.add(key)
-        batch.stdin.close()
-        if batch.wait():
+            fields[oid] = document_fields(raw)
+        process.stdin.close()
+        if process.wait():
             raise RuntimeError("Publication object read failed")
     finally:
-        batch.stdout.close()
-        if not batch.stdin.closed:
-            batch.stdin.close()
-        if batch.poll() is None:
-            batch.terminate()
-            batch.wait()
-    for key, deleted, explicit in repeal_deletions:
-        if deleted and all(deleted_identities.get(oid) == key[1] for oid in deleted):
-            records.add(key)
-            if explicit:
-                records.add(("admrules", *key[1:]))
-    return frozenset(records), frozenset(removed)
+        process.stdout.close()
+        if not process.stdin.closed:
+            process.stdin.close()
+        if process.poll() is None:
+            process.terminate()
+            process.wait()
+
+
+def _repeal(commit: _Commit) -> tuple[str, str, bool] | None:
+    values = {}
+    for key in ("행정규칙ID", "행정규칙일련번호", "제개정구분", "제개정구분코드"):
+        found = re.findall(("^" + key + r": ([^\n]*)$").encode(), commit.message, re.M)
+        if len(found) == 1:
+            values[key] = found[0].decode("utf-8")
+    if not values.get("행정규칙ID") or not values.get("행정규칙일련번호"):
+        return None
+    code = values.get("제개정구분코드")
+    explicit = code in {"200404", "200410"} if code else values.get("제개정구분") in {"폐지", "타법폐지"}
+    return values["행정규칙ID"], values["행정규칙일련번호"], explicit
+
+
+def _apply(commit: _Commit, paths: dict, counts: Counter, fields: dict, *, reverse=False):
+    changes = reversed(commit.changes) if reverse else commit.changes
+    for path, old, new in changes:
+        if reverse:
+            old, new = new, old
+        if paths.get(path, _ZERO) != old:
+            raise RuntimeError("Publication parent path differs from its delta")
+        corpus = _corpus(path)
+        identity_key = _KEYS[corpus][0]
+        if old != _ZERO:
+            identity = str(fields[old].get(identity_key) or "")
+            counts[(corpus, identity)] -= 1
+        if new == _ZERO:
+            paths.pop(path, None)
+        else:
+            paths[path] = new
+            identity = str(fields[new].get(identity_key) or "")
+            counts[(corpus, identity)] += 1
+
+
+def _record(commit, fields, records, result_counts, parent_counts, parent_trees):
+    for path, _, new in commit.changes:
+        if new == _ZERO:
+            continue
+        corpus = _corpus(path)
+        identity_key, revision_key = _KEYS[corpus]
+        values = fields[new]
+        if values.get(identity_key) and values.get(revision_key):
+            records.add((corpus, str(values[identity_key]), str(values[revision_key])))
+    repeal = _repeal(commit)
+    if repeal is None:
+        return
+    identity, serial, explicit = repeal
+    if result_counts.get(("admrules", identity), 0):
+        return
+    prior = [counts.get(("admrules", identity), 0) for counts in parent_counts] or [0]
+    empty = not commit.changed and all(tree == commit.tree for tree in parent_trees) and not any(prior)
+    deleted = any(prior) and any(old != _ZERO and new == _ZERO
+                                and str(fields[old].get("행정규칙ID") or "") == identity
+                                for path, old, new in commit.changes if _corpus(path) == "admrules")
+    if empty or deleted:
+        records.add(("admrules_repeal", identity, serial))
+        if explicit:
+            records.add(("admrules", identity, serial))
+
+
+@dataclass
+class _State:
+    tip: str
+    records: set
+    fields: dict
+    paths: dict
+    counts: Counter
+    tree: str
+
+
+def _publications(repo: str, tip: str) -> _State:
+    if not tip:
+        return _State("", set(), {}, {}, Counter(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+    commits = _read_commits(repo, tip)
+    fields = {}
+    _read_fields(repo, commits, fields)
+    children = defaultdict(list)
+    needed = defaultdict(set)
+    for commit in commits.values():
+        children[commit.parents[0] if commit.parents else ""].append(commit.oid)
+        repeal = _repeal(commit)
+        if repeal:
+            for oid in [commit.oid, *commit.parents]:
+                needed[oid].add(("admrules", repeal[0]))
+    saved_counts = {}
+    paths, counts, records = {}, Counter(), set()
+    head_paths, head_counts = {}, Counter()
+    stack = [(oid, False) for oid in children[""]]
+    while stack:
+        oid, leave = stack.pop()
+        commit = commits[oid]
+        if leave:
+            _apply(commit, paths, counts, fields, reverse=True)
+            continue
+        _apply(commit, paths, counts, fields)
+        saved_counts[oid] = {key: counts[key] for key in needed.get(oid, ())}
+        if oid == tip:
+            head_paths, head_counts = dict(paths), counts.copy()
+        stack.append((oid, True))
+        stack.extend((child, False) for child in children[oid])
+    empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    for commit in commits.values():
+        _record(commit, fields, records, saved_counts[commit.oid],
+                [saved_counts[parent] for parent in commit.parents],
+                [commits[parent].tree for parent in commit.parents] or [empty_tree])
+    return _State(tip, records, fields, head_paths, head_counts, commits[tip].tree)
 
 
 _SESSION_RECORDS = {}
@@ -155,39 +237,28 @@ _SESSION_RECORDS = {}
 
 def remember_commit(repo: Path, previous: str, paths: list[Path], message: str = "") -> None:
     key = str(Path(repo).resolve())
-    cached = _SESSION_RECORDS.get(key)
-    if cached is None or cached[0] != previous:
+    state = _SESSION_RECORDS.get(key)
+    if state is None or state.tip != previous:
         return
-    records = set(cached[1])
-    for path in paths:
-        absolute = path if path.is_absolute() else Path(repo) / path
-        if not absolute.is_file():
-            continue
-        relative = absolute.relative_to(Path(repo))
-        raw_path = relative.as_posix().encode()
-        committed = subprocess.run(["git", "-C", str(repo), "show", "HEAD:" + relative.as_posix()], capture_output=True)
-        if committed.returncode:
-            raise RuntimeError("Committed publication path is absent")
-        fields = document_fields(committed.stdout)
-        for corpus, identity, revision in (("laws", "법령ID", "법령MST"),
-                                           ("admrules", "행정규칙ID", "행정규칙일련번호")):
-            document_path = raw_path.startswith(b"kr/") and raw_path.endswith(b".md") if corpus == "laws" else raw_path.endswith("/본문.md".encode())
-            if document_path and fields.get(identity) and fields.get(revision):
-                records.add((corpus, str(fields[identity]), str(fields[revision])))
-    fields = dict(re.findall(r"^(행정규칙ID|행정규칙일련번호|제개정구분|제개정구분코드): (.*)$", message, re.M))
-    if fields.get("제개정구분코드") in {"200404", "200410"} or fields.get("제개정구분") in {"폐지", "타법폐지"}:
-        if fields.get("행정규칙ID") and fields.get("행정규칙일련번호"):
-            records.add(("admrules", fields["행정규칙ID"], fields["행정규칙일련번호"]))
-            records.add(("admrules_repeal", fields["행정규칙ID"], fields["행정규칙일련번호"]))
-    _SESSION_RECORDS[key] = (source_tip(repo), frozenset(records))
+    tip = source_tip(repo)
+    commits = _read_commits(key, tip, single=True)
+    commit = commits[tip]
+    if commit.parents != ([previous] if previous else []):
+        _SESSION_RECORDS.pop(key, None)
+        return
+    _read_fields(key, commits, state.fields)
+    repeal = _repeal(commit)
+    prior = {("admrules", repeal[0]): state.counts[("admrules", repeal[0])]} if repeal else {}
+    _apply(commit, state.paths, state.counts, state.fields)
+    _record(commit, state.fields, state.records, state.counts, [prior] if previous else [], [state.tree])
+    state.tip, state.tree = tip, commit.tree
 
 
 def published(repo: Path, corpus: str, identity: str, revision: str) -> bool:
-    tip = source_tip(repo)
     key = str(Path(repo).resolve())
-    cached = _SESSION_RECORDS.get(key)
-    if cached is None or cached[0] != tip:
-        records, _ = _publications(key, tip)
-        cached = (tip, records)
-        _SESSION_RECORDS[key] = cached
-    return (corpus, str(identity), str(revision)) in cached[1]
+    tip = source_tip(repo)
+    state = _SESSION_RECORDS.get(key)
+    if state is None or state.tip != tip:
+        state = _publications(key, tip)
+        _SESSION_RECORDS[key] = state
+    return (corpus, str(identity), str(revision)) in state.records

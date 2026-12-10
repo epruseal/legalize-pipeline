@@ -123,6 +123,9 @@ def _resolve_write_path_for_law(
     law_id: str,
     *,
     dry_run: bool = False,
+    metadata: dict | None = None,
+    mst: str = "",
+    attachment_preparation: PreparationOptions | None = None,
 ) -> tuple[str, list[str]]:
     """Return write path and extra paths needed to commit path migration.
 
@@ -132,11 +135,13 @@ def _resolve_write_path_for_law(
     시행규칙 are written under the current directory.
     """
 
-    if not law_id:
-        return get_law_path(law_name, law_type, law_id), []
-
-    existing_path = _find_existing_path_for_law_id(law_name, law_type, law_id)
-    current_path = _current_law_path(law_name, law_type, law_id)
+    existing_path = _find_existing_path_for_law_id(law_name, law_type, law_id) if law_id else None
+    current_path = _current_law_path(law_name, law_type, law_id) if law_id else get_law_path(law_name, law_type, law_id)
+    if metadata is not None and not dry_run:
+        for protected in dict.fromkeys([current_path, *([existing_path] if existing_path else [])]):
+            require_monotonic_revision(protected, metadata, mst)
+    if attachment_preparation is not None and not dry_run:
+        prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation)
     if not existing_path or existing_path == current_path:
         return current_path, []
 
@@ -367,18 +372,14 @@ def update(
             meta["제개정구분"] = law.get("제개정구분명", meta.get("제개정구분", ""))
             if not meta.get("공포번호"):
                 meta["공포번호"] = law.get("공포번호", "")
-            if not dry_run:
-                destination = _current_law_path(fetched_name, law_type, law_id)
-                existing = _find_existing_path_for_law_id(fetched_name, law_type, law_id)
-                for protected in dict.fromkeys([destination, *([existing] if existing else [])]):
-                    require_monotonic_revision(protected, meta, mst)
-            if attachment_preparation is not None and not dry_run:
-                prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation)
             file_path, extra_commit_paths = _resolve_write_path_for_law(
                 fetched_name,
                 law_type,
                 law_id,
                 dry_run=dry_run,
+                metadata=meta,
+                mst=mst,
+                attachment_preparation=attachment_preparation,
             )
             abs_path = KR_DIR.parent / file_path
 
@@ -533,8 +534,8 @@ def main():
         raise SystemExit(str(exc)) from exc
 
     if not args.dry_run:
-        from .generate_metadata import save as save_metadata
-        save_metadata()
+        from .generate_metadata import save_if_published
+        save_if_published(KR_DIR.parent)
 
     logger.info(f"Update complete: {committed} laws committed")
 

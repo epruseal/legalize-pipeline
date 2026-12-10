@@ -182,7 +182,7 @@ def _restoration(item: dict, path: bytes) -> bytes:
 
 def _insertion(ref: bytes, mark: int, parent: bytes, item: dict) -> list[bytes]:
     for field in ("author", "committer"):
-        if not isinstance(item[field], str) or not re.fullmatch(r"[^\n\r<>]+ <[^\n\r<>]+> -?[0-9]+ [+-][0-9]{4}", item[field]):
+        if not isinstance(item[field], str) or any(ord(char) < 32 or ord(char) == 127 for char in item[field]) or not re.fullmatch(r"[^\n\r<>]+ <[^\n\r<>]+> -?[0-9]+ [+-][0-9]{4}", item[field]):
             raise RecoveryInputError("Invalid insertion identity")
     message = item["message"].encode("utf-8")
     if not message.endswith(b"\n"):
