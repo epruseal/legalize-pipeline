@@ -9,6 +9,28 @@ import pytest
 from core.atomic_io import atomic_write_bytes, atomic_write_text
 
 
+@pytest.mark.parametrize("mode", ["short", "zero", "exception"])
+def test_partial_write_preserves_atomic_contract(tmp_path, monkeypatch, mode):
+    target = tmp_path / "output"
+    target.write_bytes(b"previous")
+    original = os.write
+    def write(fd, data):
+        if mode == "zero":
+            return 0
+        if mode == "exception":
+            raise OSError("fixture")
+        return original(fd, data[:2])
+    monkeypatch.setattr(os, "write", write)
+    if mode == "short":
+        atomic_write_bytes(target, b"complete content")
+        assert target.read_bytes() == b"complete content"
+    else:
+        with pytest.raises(OSError):
+            atomic_write_bytes(target, b"complete content")
+        assert target.read_bytes() == b"previous"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
 def test_atomic_write_bytes_creates_file(tmp_path: Path):
     target = tmp_path / "output.xml"
     atomic_write_bytes(target, b"hello bytes")

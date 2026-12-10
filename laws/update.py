@@ -34,7 +34,8 @@ from .converter import (
 from .failures import clear_failed
 from .git_engine import commit_law
 from core.git_engine import commit_exists
-from .import_laws import RebuildRequired, build_commit_msg, require_monotonic_revision
+from .import_laws import OlderRevision, RebuildRequired, build_commit_msg, require_monotonic_revision
+from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +211,8 @@ def update(
     """Query API for recently amended laws and import their latest versions."""
     if not LAW_API_KEY:
         logger.error("No API key (LAW_OC) configured. Cannot update.")
+        if not dry_run:
+            require_resolved(KR_DIR.parent)
         return 0
 
     reset_path_registry()
@@ -400,7 +403,10 @@ def update(
                 committed += 1
                 logger.info(f"  [{i}/{len(new_laws)}] Committed MST={mst} {prom_date} {fetched_name}")
 
-        except (RebuildRequired, AttachmentCacheError):
+        except OlderRevision:
+            defer_revision(KR_DIR.parent, "laws", mst, meta)
+            continue
+        except (RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
@@ -430,6 +436,8 @@ def update(
         set_last_update(format_date(today))
 
     logger.info(f"Update done: committed={committed}, errors={errors}")
+    if not dry_run:
+        require_resolved(KR_DIR.parent, committed=committed)
     return committed
 
 
@@ -499,6 +507,11 @@ def main():
             cache_backfill_recent_days=args.cache_backfill_recent_days,
             attachment_preparation=attachment_preparation,
         )
+    except RecoveryPending:
+        if not args.dry_run:
+            from .generate_metadata import save_if_published
+            save_if_published(KR_DIR.parent)
+        raise
     except RebuildRequired as exc:
         raise SystemExit(str(exc)) from exc
 

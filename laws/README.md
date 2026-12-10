@@ -20,6 +20,14 @@
 | `generate_metadata.py` | metadata.json, stats.json 생성 |
 | `validate.py` | 유효성 검증 (frontmatter, Unicode, 정합성) |
 
+## 누락 이력 복구 대기
+
+update와 API/캐시/CSV import는 게시판보다 과거인 후보를 덮어쓰지 않습니다. 과거 후보는 출력 저장소 옆의 `.{저장소명}.recovery-pending.json`에 원자적으로 보존하고 최신 후보를 계속 처리합니다. 과거 후보는 processed 또는 api_error로 기록하지 않습니다. 대기가 남으면 최종 실행은 비영 종료합니다. cursor가 전진하거나 다음 검색에 후보가 없어도 대기는 유지됩니다. 원장 저장 실패는 즉시 실행을 차단합니다.
+
+원장은 성공 checkpoint가 아닙니다. 대기 해소에는 별도 저장소에서 본문 이력을 복구하고 검증하는 절차가 필요합니다. update는 원장을 자동 삭제하지 않습니다. 실제 복구와 운영 전환은 별도 승인 대상입니다. 최초 누락 시점의 입력 목록이 없어 최초 원인은 확정하지 않았습니다.
+
+Python rebuild는 history MST와 detail MST의 합집합을 기존 순서로 정렬합니다. 캐시가 없는 history 판은 복구 성공으로 간주하지 않습니다.
+
 ## 자동 첨부 준비
 
 `laws.update --prepare-attachments`는 상세 확보, 필터와 과거판 검사 뒤 MST의 첨부를 준비하고 렌더링합니다. 기존 `--attachments`는 렌더링 전용입니다. 기본값은 OFF입니다. `--dry-run`은 첨부를 쓰지 않습니다. 준비 실패 판은 게시하거나 성공 checkpoint에 기록하지 않습니다. 이전에 커밋한 판은 유지합니다.
@@ -243,21 +251,11 @@ WORKSPACE_ROOT/
 - **Checkpoint**: `.cache/.checkpoint.json`의 `processed_msts` set 추적
 - **Update 모드**: checkpoint만 사용 (skip_dedup=True)
 
-## HEAD 퇴행 방지 (VersionTracker)
+## HEAD 역행 방지와 복구 대기
 
-파일에는 언제나 그 법령의 **최신 버전**이 있어야 한다. 그런데 연혁 백필로 뒤늦게
-발견된 과거 MST는 이전 실행이 이미 커밋한 최신본보다 오래됐고, 이를 커밋하면
-파일이 과거 본문으로 덮인다. 최신 MST는 위 중복 방지에 걸려 재커밋되지 않으므로
-HEAD가 구버전을 현행으로 제공하게 된다(연혁 자체는 커밋에 남는다).
+`require_monotonic_revision`은 게시된 frontmatter와 후보를 `(공포일자, 공포번호, MST)` 순으로 비교합니다. 과거 후보는 본문을 쓰기 전에 `OlderRevision`으로 구분합니다. 호출자는 후보를 복구 원장에 보존하고 다음 후보를 처리합니다. 최신본을 뒤에 재커밋하는 VersionTracker 경로는 사용하지 않습니다.
 
-`VersionTracker`(`import_laws.py`)가 파일별로 HEAD 기준 최신본과 현재 보유본을
-추적하고, 루프 종료 후 뒤처진 파일에 최신본을 재커밋한다. 버전 비교는
-`(공포일자, 공포번호, MST)` 순이다 — 같은 날 공포된 다른 MST도 정확히 구분된다.
-
-`converter.entry_sort_key`는 여기에 법령명이 더 들어간 `(공포일자, 법령명,
-공포번호, MST)`이지만, 비교 대상이 **한 파일 안의 버전들**이라 법령명이 상수여서
-결과 순서는 같다. 실제로 캐시 84,556건을 훑어도 같은 법령ID·같은 공포일자에
-법령명이 다른 사례는 0건이다.
+정렬에는 기존 `converter.entry_sort_key`의 `(공포일자, 법령명, 공포번호, MST)`를 사용합니다. update와 import CLI는 최신 커밋의 metadata 생성을 마친 뒤 복구 대기로 비영 종료합니다. metadata 저장이 실패한 뒤 재실행하면 현재 커밋 수가 없어도 게시 HEAD가 존재하는 저장소의 metadata를 다시 생성합니다. HEAD 없는 빈 저장소와 dry-run은 이 후처리 쓰기를 하지 않습니다. 저장 오류는 그대로 전파합니다. 캐시 import와 rebuild는 공유 cache-only 상세 읽기를 사용하므로 빈 파일, 누락 파일과 손상 원문에서 API로 대체하지 않습니다. API/history import의 네트워크 계약은 유지합니다.
 
 HEAD 값은 커밋된 마크다운의 frontmatter에서 읽는데, 작성 경로에 따라
 `공포일자: 2024-01-15`(API 경로)와 `공포일자: '2024-01-15'`(CSV 경로) 두 형식이

@@ -147,7 +147,7 @@ def test_damaged_cache_stops_import_from_cache(tmp_path, monkeypatch, attachment
     fake_cache = MagicMock()
     fake_cache.list_cached_msts.return_value = ["31"]
     monkeypatch.setattr(import_laws, "cache", fake_cache)
-    monkeypatch.setattr(import_laws, "get_law_detail", lambda mst: detail)
+    monkeypatch.setattr(import_laws, "get_cached_law_detail", lambda mst: detail)
     monkeypatch.setattr(import_laws, "get_processed_msts", lambda: set())
     monkeypatch.setattr(import_laws, "mark_processed", MagicMock())
     monkeypatch.setattr(import_laws, "require_monotonic_revision", lambda *args: None)

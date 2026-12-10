@@ -29,7 +29,7 @@ def test_orphans_excludes_on_disk(monkeypatch):
     monkeypatch.setattr("laws.import_laws.get_processed_msts", lambda: set())
 
     detail_mock = MagicMock(side_effect=Exception("no detail"))
-    with patch("laws.import_laws.get_law_detail", detail_mock):
+    with patch("laws.import_laws.get_cached_law_detail", detail_mock):
         import_from_cache(only_orphans=True, dry_run=True)
 
     called_msts = {call.args[0] for call in detail_mock.call_args_list}
@@ -43,7 +43,7 @@ def test_orphans_excludes_processed(monkeypatch):
     monkeypatch.setattr("laws.import_laws.get_processed_msts", lambda: {"1"})
 
     detail_mock = MagicMock(side_effect=Exception("no detail"))
-    with patch("laws.import_laws.get_law_detail", detail_mock):
+    with patch("laws.import_laws.get_cached_law_detail", detail_mock):
         import_from_cache(only_orphans=True, dry_run=True)
 
     called_msts = {call.args[0] for call in detail_mock.call_args_list}
@@ -58,7 +58,7 @@ def test_orphans_excludes_failed_msts(monkeypatch, tmp_path):
     failures.mark_failed("2", reason="empty_body", detail="", step="test")
 
     detail_mock = MagicMock(side_effect=Exception("no detail"))
-    with patch("laws.import_laws.get_law_detail", detail_mock):
+    with patch("laws.import_laws.get_cached_law_detail", detail_mock):
         import_from_cache(only_orphans=True, dry_run=True)
 
     called_msts = {call.args[0] for call in detail_mock.call_args_list}
@@ -73,7 +73,7 @@ def test_orphans_excludes_all_three_sets(monkeypatch, tmp_path):
     failures.mark_failed("3", reason="api_error", detail="", step="test")
 
     detail_mock = MagicMock(side_effect=Exception("no detail"))
-    with patch("laws.import_laws.get_law_detail", detail_mock):
+    with patch("laws.import_laws.get_cached_law_detail", detail_mock):
         import_from_cache(only_orphans=True, dry_run=True)
 
     called_msts = {call.args[0] for call in detail_mock.call_args_list}
@@ -85,7 +85,7 @@ def test_msts_filter_limits_cache_import(monkeypatch):
     monkeypatch.setattr("laws.import_laws.get_processed_msts", lambda: set())
 
     detail_mock = MagicMock(side_effect=Exception("no detail"))
-    with patch("laws.import_laws.get_law_detail", detail_mock):
+    with patch("laws.import_laws.get_cached_law_detail", detail_mock):
         import_from_cache(msts_filter={"2"}, dry_run=True)
 
     called_msts = {call.args[0] for call in detail_mock.call_args_list}

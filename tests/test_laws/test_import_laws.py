@@ -183,7 +183,7 @@ def test_import_from_cache_flow(tmp_path: Path):
     }
 
     with patch("laws.import_laws.cache") as mock_cache, \
-         patch("laws.import_laws.get_law_detail", return_value=detail), \
+         patch("laws.import_laws.get_cached_law_detail", return_value=detail), \
          patch("laws.import_laws.get_processed_msts", return_value=set()), \
          patch("laws.import_laws.mark_processed"), \
          patch("laws.import_laws.law_to_markdown", return_value="# 민법\n\n내용"), \
@@ -215,7 +215,7 @@ def test_import_from_cache_uses_latest_title_path_for_same_law_id():
     }
 
     with patch("laws.import_laws.cache") as mock_cache, \
-         patch("laws.import_laws.get_law_detail", side_effect=lambda mst: details[mst]), \
+         patch("laws.import_laws.get_cached_law_detail", side_effect=lambda mst: details[mst]), \
          patch("laws.import_laws.get_processed_msts", return_value=set()), \
          patch("laws.import_laws.mark_processed"), \
          patch("laws.import_laws.law_to_markdown", return_value="# 본문\n\n내용"), \

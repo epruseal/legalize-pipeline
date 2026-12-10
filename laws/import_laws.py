@@ -17,8 +17,9 @@ from pathlib import Path
 import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
+from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
 from . import cache
-from .api_client import get_law_detail, get_law_history, search_laws
+from .api_client import get_cached_law_detail, get_law_detail, get_law_history, search_laws
 from .checkpoint import get_processed_msts, mark_processed
 from .config import KR_DIR, LAW_API_KEY
 from .converter import (
@@ -51,6 +52,10 @@ class RebuildRequired(RuntimeError):
     """An older law revision requires insertion into rebuilt history."""
 
 
+class OlderRevision(RebuildRequired):
+    """The candidate predates the published revision."""
+
+
 def require_monotonic_revision(file_path: str, metadata: dict, mst: str) -> None:
     head = head_law_version(file_path)
     if head is None:
@@ -62,7 +67,7 @@ def require_monotonic_revision(file_path: str, metadata: dict, mst: str) -> None
         _as_int(mst),
     )
     if candidate < current:
-        raise RebuildRequired(f"Law rebuild required: MST {mst} predates published MST {head[2]} at {file_path}")
+        raise OlderRevision(f"Law rebuild required: MST {mst} predates published MST {head[2]} at {file_path}")
 
 
 def build_commit_msg(law_name: str, law_type: str, mst: str, meta: dict) -> str:
@@ -140,6 +145,7 @@ def import_law_with_history(
     law_name: str,
     law_type_filter: str | None = None,
     dry_run: bool = False,
+    check_recovery: bool = True,
 ) -> int:
     """Import all historical versions of a single law.
 
@@ -152,6 +158,8 @@ def import_law_with_history(
     history = get_law_history(law_name)
     if not history:
         logger.warning(f"No history found for: {law_name}")
+        if not dry_run and check_recovery:
+            require_resolved(KR_DIR.parent)
         return 0
 
     logger.info(f"Found {len(history)} historical versions for {law_name}")
@@ -210,7 +218,10 @@ def import_law_with_history(
                 committed += 1
                 logger.info(f"  [{i}/{len(history)}] Committed MST={mst} {prom_date} {amendment}")
 
-        except (RebuildRequired, AttachmentCacheError):
+        except OlderRevision:
+            defer_revision(KR_DIR.parent, "laws", mst, meta)
+            continue
+        except (RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
@@ -234,6 +245,8 @@ def import_law_with_history(
             errors += 1
 
     logger.info(f"History import for {law_name}: committed={committed}, errors={errors}")
+    if not dry_run and check_recovery:
+        require_resolved(KR_DIR.parent, committed=committed)
     return committed
 
 
@@ -277,9 +290,11 @@ def import_from_api(
         name = search_entry.get("법령명한글", "")
 
         try:
-            count = import_law_with_history(name, law_type_filter, dry_run)
+            count = import_law_with_history(name, law_type_filter, dry_run, False)
             committed += count
-        except AttachmentCacheError:
+        except RecoveryPending:
+            continue
+        except (AttachmentCacheError, RecoveryStateError):
             raise
         except Exception as e:
             logger.error(f"Failed history import for {name}: {e}")
@@ -289,6 +304,8 @@ def import_from_api(
             logger.info(f"Progress: {i}/{len(unique_laws)} laws (committed={committed}, errors={errors})")
 
     logger.info(f"API import done: committed={committed}, errors={errors}")
+    if not dry_run:
+        require_resolved(KR_DIR.parent, committed=committed)
     return committed
 
 
@@ -314,6 +331,8 @@ def import_from_cache(
 
     if not msts:
         logger.warning("No cached data found. Run fetch_cache.py first.")
+        if not dry_run:
+            require_resolved(KR_DIR.parent)
         return 0
 
     if msts_filter is not None:
@@ -343,7 +362,7 @@ def import_from_cache(
     entries: list[tuple[str, dict]] = []
     for mst in msts:
         try:
-            detail = get_law_detail(mst)
+            detail = get_cached_law_detail(mst)
             meta = detail["metadata"]
             law_type = meta.get("법령구분", "")
             if law_type_filter and law_type_filter != law_type:
@@ -405,7 +424,10 @@ def import_from_cache(
                 committed += 1
                 logger.info(f"  [{i}/{len(entries)}] Committed MST={mst} {prom_date} {law_name}")
 
-        except (RebuildRequired, AttachmentCacheError):
+        except OlderRevision:
+            defer_revision(KR_DIR.parent, "laws", mst, meta)
+            continue
+        except (RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
@@ -432,6 +454,8 @@ def import_from_cache(
             logger.info(f"Progress: {i}/{len(entries)} (committed={committed}, errors={errors})")
 
     logger.info(f"Cache import done: committed={committed}, errors={errors}")
+    if not dry_run:
+        require_resolved(KR_DIR.parent, committed=committed)
     return committed
 
 
@@ -569,7 +593,10 @@ def import_from_csv(
                 mark_processed(mst)
                 clear_failed(mst)
                 committed += 1
-        except RebuildRequired:
+        except OlderRevision:
+            defer_revision(KR_DIR.parent, "laws", mst, law)
+            continue
+        except (RebuildRequired, RecoveryStateError):
             raise
         except ValueError as e:  # empty body (P1)
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine
@@ -593,6 +620,8 @@ def import_from_csv(
             logger.info(f"Progress: {i}/{len(laws)} (committed={committed})")
 
     logger.info(f"CSV import done: committed={committed}")
+    if not dry_run:
+        require_resolved(KR_DIR.parent, committed=committed)
     return committed
 
 
@@ -660,26 +689,31 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-    if args.from_cache:
-        if args.search_api:
-            _run_search_api_recovery(args.missing_laws_list)
-        msts_filter = None
-        if args.msts_list:
-            msts_filter = _read_msts_filter(args.msts_list)
-        committed = import_from_cache(args.law_type, args.limit, args.dry_run,
-                                      only_orphans=args.only_orphans,
-                                      msts_filter=msts_filter)
-    elif args.csv:
-        committed = import_from_csv(args.csv, args.law_type, args.limit, args.dry_run)
-    elif args.law_name:
-        reset_path_registry()
-        committed = import_law_with_history(args.law_name, args.law_type, args.dry_run)
-    elif LAW_API_KEY:
-        committed = import_from_api(args.law_type, args.limit, args.dry_run)
-    else:
-        logger.error("No API key (LAW_OC) set and no --csv provided. Cannot import.")
-        sys.exit(1)
-
+    try:
+        if args.from_cache:
+            if args.search_api:
+                _run_search_api_recovery(args.missing_laws_list)
+            msts_filter = None
+            if args.msts_list:
+                msts_filter = _read_msts_filter(args.msts_list)
+            committed = import_from_cache(args.law_type, args.limit, args.dry_run,
+                                          only_orphans=args.only_orphans,
+                                          msts_filter=msts_filter)
+        elif args.csv:
+            committed = import_from_csv(args.csv, args.law_type, args.limit, args.dry_run)
+        elif args.law_name:
+            reset_path_registry()
+            committed = import_law_with_history(args.law_name, args.law_type, args.dry_run)
+        elif LAW_API_KEY:
+            committed = import_from_api(args.law_type, args.limit, args.dry_run)
+        else:
+            logger.error("No API key (LAW_OC) set and no --csv provided. Cannot import.")
+            sys.exit(1)
+    except RecoveryPending:
+        if not args.dry_run:
+            from .generate_metadata import save_if_published
+            save_if_published(KR_DIR.parent)
+        raise
     if not args.dry_run and committed > 0:
         logger.info("Generating metadata.json...")
         from .generate_metadata import save as save_metadata

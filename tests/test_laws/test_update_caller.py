@@ -655,8 +655,10 @@ def test_historical_backfill_requires_rebuild_before_writing(
         "과거 본문이다.",
     ]))
 
-    with pytest.raises(update_mod.RebuildRequired, match="MST 100 predates published MST 300"):
+    from core.recovery import RecoveryPending, pending
+    with pytest.raises(RecoveryPending, match="History recovery pending"):
         update_mod.update(days=14, augment_history=False, backfill_missing_from_cache=True)
+    assert "laws:100" in pending(repo)
 
     old_path = kr_dir / "테스트규칙" / "교육과학기술부령.md"
     assert current_path.read_text(encoding="utf-8") == current_content

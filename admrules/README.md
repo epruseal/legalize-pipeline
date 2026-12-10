@@ -41,6 +41,16 @@ for that identity. `200407` (`폐지제정`) writes a replacement body.
 If the code is absent, the converter compares the exact names `폐지` and `타법폐지`.
 Earlier text remains in Git history.
 
+## 발령일 동률 순서
+
+이력 import는 발령일이 같으면 행정규칙일련번호(MST)의 정수값이 작은 판을 먼저 처리합니다. 이 순서는 현행 snapshot 선택을 대체하지 않습니다. 별도 복구도 같은 동률 순서를 사용하며 판 본문과 후속 현행 상태를 별도로 검증합니다.
+
+## 누락 이력 복구 대기
+
+import는 게시판보다 과거인 후보를 복구 대기로 보존하고 최신 후보를 계속 처리합니다. 원장은 최종 출력 저장소 옆의 `.{저장소명}.recovery-pending.json`에 있으며 임시 candidate worktree 경로를 사용하지 않습니다. 원장 쓰기 실패는 실행을 차단합니다. 대기는 import 오류나 처리 성공과 구분하며 대기가 남으면 update/import CLI는 비영 종료합니다. 다음 실행에 후보가 없어도 대기는 유지됩니다.
+
+증분 게시의 clean worktree, snapshot 일치, branch 불변 및 fast-forward 검증은 유지합니다. 복구 대기만으로 최신 후보의 fast-forward를 막지는 않지만 snapshot 불일치와 실제 import 오류는 계속 게시를 차단합니다. 실패한 게시 뒤에도 복구 원장은 남습니다. 원장은 성공 checkpoint가 아니며 자동 삭제하지 않습니다. 실제 이력 복구와 운영 전환은 별도 승인 대상입니다.
+
 ## 자동 첨부 준비
 
 `admrules.update --prepare-attachments`는 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 준비 실패는 import와 게시를 차단합니다. 묶음 원문 첨부는 파일명마다 링크를 확인하며 정상 파일 앞뒤의 링크 없는 파일도 실패합니다. 기존 worktree 검증, fast-forward 및 `RebuildRequired`는 유지합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.

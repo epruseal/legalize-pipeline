@@ -312,10 +312,16 @@ def _subparagraphs_from_xml(paragraph: ElementTree.Element) -> list[dict]:
     return subparagraphs
 
 
+def get_cached_law_detail(mst_id: str | int) -> dict:
+    """Read cached detail without API fallback or cache writes."""
+    return get_law_detail(mst_id, cache_only=True)
+
+
 def get_law_detail(
     mst_id: str | int,
     *,
     max_retries: int = MAX_RETRIES,
+    cache_only: bool = False,
 ) -> dict:
     """Fetch full law text and metadata by MST ID.
 
@@ -333,6 +339,8 @@ def get_law_detail(
         logger.debug(f"Cache hit: detail MST={mst_id}")
         raw = cached
     else:
+        if cache_only:
+            raise ValueError(f"Missing or empty cached law detail: MST={mst_id}")
         resp = _request(
             f"{LAW_API_BASE}/lawService.do",
             params,
@@ -406,7 +414,7 @@ def get_law_detail(
 
     attachments = _attachments_from_xml(root)
     # Publish validated parser input only after all extraction succeeds.
-    if cached != raw:
+    if cached != raw and not cache_only:
         cache.put_detail(str(mst_id), raw)
     if reference_repaired:
         logger.warning("Repaired malformed XML for MST %s (unclosed 조문참고자료)", mst_id)

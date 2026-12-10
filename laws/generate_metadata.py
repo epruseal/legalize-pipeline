@@ -207,6 +207,16 @@ def build_stats(metadata: dict) -> dict:
     }
 
 
+def save_if_published(repo: Path) -> None:
+    """Retry metadata finalization when the publication repository has a HEAD."""
+    if not (repo / ".git").exists():
+        return
+    result = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
+                            capture_output=True, check=False)
+    if result.returncode == 0:
+        save()
+
+
 def save(metadata: dict | None = None) -> int:
     """Generate and save metadata.json, stats.json, and anomalies.json. Returns count of entries."""
     if metadata is None:
