@@ -193,7 +193,7 @@ def _absolute_law_url(value: str) -> str:
     return f"https://www.law.go.kr/{value}"
 
 
-def _attachments_from_xml(root: ElementTree.Element) -> list[dict]:
+def _attachments_from_xml(root: ElementTree.Element, *, include_unlinked: bool = False) -> list[dict]:
     attachments = []
     for node in root.findall(".//별표단위"):
         file_link = _absolute_law_url(
@@ -202,7 +202,7 @@ def _attachments_from_xml(root: ElementTree.Element) -> list[dict]:
         pdf_link = _absolute_law_url(
             node.findtext("별표서식PDF파일링크", "") or node.findtext("별표PDF파일링크", "")
         )
-        if not file_link and not pdf_link:
+        if not include_unlinked and not file_link and not pdf_link:
             continue
         attachment = {
             "별표번호": (node.findtext("별표번호", "") or "").strip(),

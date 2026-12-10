@@ -199,11 +199,11 @@ def build_source_url(ordinance_id: str, name: str) -> str:
     return f"https://www.law.go.kr/자치법규/{compact_name}" if compact_name else ""
 
 
-def _attachment_nodes(root: ElementTree.Element) -> list[dict]:
+def _attachment_nodes(root: ElementTree.Element, *, include_unlinked: bool = False) -> list[dict]:
     attachments = []
     for node in root.findall(".//별표단위"):
         file_link = (node.findtext("별표첨부파일명", "") or "").strip()
-        if not file_link:
+        if not include_unlinked and not file_link:
             continue
         attachments.append({
             "별표번호": (node.findtext("별표번호", "") or "").strip(),
@@ -306,12 +306,21 @@ def parse_ordinance_xml(raw_xml: bytes | str) -> dict:
     }
 
 
+def require_storage_type(metadata: dict) -> None:
+    """Reject ordinance types that the repository does not store."""
+    ordinance_type = metadata.get("자치법규종류", "")
+    if ordinance_type not in STORAGE_TYPES:
+        raise UnsupportedOrdinanceType(ordinance_type)
+
+
 def build_frontmatter(metadata: dict, attachments: list[dict] | None = None) -> dict:
     ordinance_id = str(metadata.get("자치법규ID", ""))
     ordinance_type = metadata.get("자치법규종류", "")
-    if ordinance_type not in STORAGE_TYPES:
+    try:
+        require_storage_type(metadata)
+    except UnsupportedOrdinanceType:
         quarantine_type(ordinance_id, ordinance_type)
-        raise UnsupportedOrdinanceType(ordinance_type)
+        raise
 
     gwangyeok, gicho = _split_jurisdiction_for_output(metadata.get("지자체기관명", ""))
     prom_date, prom_date_corrected = _promulgation_date(metadata.get("공포일자", ""))
@@ -339,8 +348,7 @@ def build_frontmatter(metadata: dict, attachments: list[dict] | None = None) -> 
 
 def compute_path(metadata: dict, *, use_registry: bool = False) -> str:
     ordinance_type = metadata.get("자치법규종류", "")
-    if ordinance_type not in STORAGE_TYPES:
-        raise UnsupportedOrdinanceType(ordinance_type)
+    require_storage_type(metadata)
     gwangyeok, gicho = _split_jurisdiction_for_output(metadata.get("지자체기관명", ""))
     ordinance_id = safe_path_part(str(metadata.get("자치법규ID", "")))
     name = safe_path_part(metadata.get("자치법규명", ""), suffix_on_truncate=ordinance_id)

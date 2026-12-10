@@ -3,6 +3,31 @@
 from admrules import update
 
 
+def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
+    from core.attachments import AttachmentCacheError, PreparationOptions
+    import pytest
+
+    class Counter:
+        def snapshot(self):
+            return 0, 1, 0
+
+    events = []
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [{"행정규칙일련번호": "1"}])
+    monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
+    monkeypatch.setattr(update, "_committed_serials", lambda repo: set())
+    monkeypatch.setattr(update, "write_current_snapshot", lambda *args, **kwargs: events.append("snapshot") or {"rules": {"id": "2"}, "refreshed_details": 0})
+
+    def prepare(corpus, ids, options):
+        events.append(ids)
+        raise AttachmentCacheError("failed")
+
+    monkeypatch.setattr(update, "prepare_attachments", prepare)
+    monkeypatch.setattr(update, "_publish_incremental", lambda *args: pytest.fail("published before preparation"))
+    with pytest.raises(AttachmentCacheError):
+        update.run(repo=tmp_path, commit=True, attachment_preparation=PreparationOptions())
+    assert events == ["snapshot", ["1", "2"]]
+
+
 def test_run_fetches_then_imports(tmp_path, monkeypatch):
     class Counter:
         def snapshot(self):

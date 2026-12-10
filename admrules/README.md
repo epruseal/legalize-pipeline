@@ -41,6 +41,12 @@ for that identity. `200407` (`폐지제정`) writes a replacement body.
 If the code is absent, the converter compares the exact names `폐지` and `타법폐지`.
 Earlier text remains in Git history.
 
+## 자동 첨부 준비
+
+`admrules.update --prepare-attachments`는 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 준비 실패는 import와 게시를 차단합니다. 묶음 원문 첨부는 파일명마다 링크를 확인하며 정상 파일 앞뒤의 링크 없는 파일도 실패합니다. 기존 worktree 검증, fast-forward 및 `RebuildRequired`는 유지합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
+
+실패 재시도에는 `--retry-failed-attachments`를 명시합니다. 변환기와 timeout, 모의 시험 명령 및 미완료 운영 전환 절차는 루트 `README.md`의 자동 첨부 준비 절을 따릅니다.
+
 ## Attachment originals (optional)
 
 ```bash

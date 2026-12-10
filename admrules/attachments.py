@@ -15,9 +15,9 @@ def attachments_for(serial: str) -> list[dict] | None:
     if raw is None:
         return None
     root, _raw = parse_xml(raw, context="admrule attachments")
-    attachments = _attachment_nodes(root)
+    attachments = _attachment_nodes(root, include_unlinked=True)
     if not _plain_text(root):
-        attachments = attachments + _source_attachment_nodes(root)
+        attachments = attachments + _source_attachment_nodes(root, include_unlinked=True)
     return attachments
 
 

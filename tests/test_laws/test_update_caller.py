@@ -7,6 +7,42 @@ import pytest
 from requests.exceptions import HTTPError
 
 
+@pytest.mark.parametrize("mode", ["fail", "dry", "filter", "older"])
+def test_attachment_preparation_precedes_publication(tmp_path, monkeypatch, sample_law_detail, mode):
+    from core.attachments import AttachmentCacheError, PreparationOptions
+    from laws import update as mod
+    from laws.import_laws import RebuildRequired
+
+    monkeypatch.setattr(mod, "LAW_API_KEY", "fixture")
+    monkeypatch.setattr(mod, "KR_DIR", tmp_path / "kr")
+    monkeypatch.setattr(mod, "get_last_update", lambda: None)
+    monkeypatch.setattr(mod, "search_laws", lambda **kwargs: {"laws": [{"법령일련번호": "253527"}], "totalCnt": 1})
+    monkeypatch.setattr(mod, "get_law_detail", lambda mst: sample_law_detail)
+    monkeypatch.setattr(mod, "_commit_exists_for_mst", lambda mst: False)
+    monkeypatch.setattr(mod, "_find_existing_path_for_law_id", lambda *args: "kr/old.md" if mode == "older" else None)
+    if mode == "older":
+        monkeypatch.setattr(mod, "require_monotonic_revision", lambda *args: (_ for _ in ()).throw(RebuildRequired("older")))
+    events = []
+
+    def prepare(*args):
+        events.append("prepare")
+        raise AttachmentCacheError("incomplete")
+
+    monkeypatch.setattr(mod, "prepare_attachments", prepare)
+    monkeypatch.setattr(mod, "commit_law", lambda *args, **kwargs: pytest.fail("publication"))
+    monkeypatch.setattr(mod, "mark_processed", lambda *args: pytest.fail("success checkpoint"))
+    monkeypatch.setattr(mod, "set_last_update", lambda *args: events.append("cursor"))
+    kwargs = dict(augment_history=False, dry_run=mode == "dry", attachment_preparation=PreparationOptions(),
+                  law_type_filter="다른종류" if mode == "filter" else None)
+    if mode in {"fail", "older"}:
+        with pytest.raises(AttachmentCacheError if mode == "fail" else RebuildRequired):
+            mod.update(**kwargs)
+        assert events == (["prepare"] if mode == "fail" else [])
+    else:
+        mod.update(**kwargs)
+        assert "prepare" not in events
+
+
 def test_find_existing_path_for_law_id(tmp_path, monkeypatch):
     """Existing on-disk file with matching 법령ID is reused as the write path.
 

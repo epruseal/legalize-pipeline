@@ -74,11 +74,36 @@ def test_command_lists_current_and_history_ids(tmp_path, monkeypatch, attachment
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(cache, "HISTORY_DIR", tmp_path / "cache" / "history")
     cache.put_detail("123", XML.encode("utf-8"))
-    cache.put_detail("456", XML.replace("flSeq=166940347", "flSeq=5").encode("utf-8"), historical=True)
+    cache.put_detail("456", XML.replace("flSeq=166940347", "flSeq=5").replace("<자치법규일련번호>12345<", "<자치법규일련번호>456<").encode("utf-8"), historical=True)
     assert cache.list_cached_ids() == ["123", "history/456"]
     assert [attachments.attachment_key(a) for a in ordinance_attachments.attachments_for("history/456")] == ["5"]
     assert ordinance_attachments.main(["status", "--id", "history/456", "--id", "123"]) == 0
     assert capsys.readouterr().out.startswith("documents=2 keys=2 link_errors=0\n")
+
+
+def test_source_link_filter_preserves_rendering_contract(tmp_path, monkeypatch):
+    from core.xml import parse_xml
+
+    raw = XML.replace("http://www.law.go.kr/flDownload.do?gubun=ELIS&flSeq=166940347&flNm=test", "")
+    root, _ = parse_xml(raw, context="test")
+    assert converter._attachment_nodes(root) == []
+    assert len(converter._attachment_nodes(root, include_unlinked=True)) == 1
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(cache, "HISTORY_DIR", tmp_path / "cache" / "history")
+    cache.put_detail("12345", raw.encode(), historical=True)
+    with pytest.raises(attachments.AttachmentCacheError):
+        attachments.prepare_attachments(ordinance_attachments.CORPUS, ["history/12345"], attachments.PreparationOptions())
+
+
+def test_history_preparation_matches_import_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(cache, "HISTORY_DIR", tmp_path / "cache" / "history")
+    cache.put_detail("12345", XML.encode())
+    assert ordinance_attachments.attachments_for("history/12345")
+    cache.put_detail("12345", XML.replace("flSeq=166940347", "flSeq=5").encode(), historical=True)
+    assert attachments.attachment_key(ordinance_attachments.attachments_for("history/12345")[0]) == "5"
+    cache.put_detail("999", XML.encode())
+    assert ordinance_attachments.attachments_for("history/999") is None
 
 
 @pytest.mark.parametrize("damage", ["array", "not_a_directory"])

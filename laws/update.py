@@ -17,7 +17,8 @@ from datetime import datetime, timedelta
 
 import yaml
 
-from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
+from core.attachments import AttachmentCacheError, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, prepare_attachments
+from .attachments import CORPUS as ATTACHMENT_CORPUS
 from .api_client import get_law_detail, get_law_history, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
 from .checkpoint import get_last_update, get_processed_msts, mark_processed, set_last_update
@@ -204,6 +205,7 @@ def update(
     backfill_discovered_history: bool = True,
     backfill_missing_from_cache: bool = False,
     cache_backfill_recent_days: int = DEFAULT_RECENT_DAYS,
+    attachment_preparation: PreparationOptions | None = None,
 ) -> int:
     """Query API for recently amended laws and import their latest versions."""
     if not LAW_API_KEY:
@@ -358,6 +360,8 @@ def update(
                 existing = _find_existing_path_for_law_id(fetched_name, law_type, law_id)
                 if existing:
                     require_monotonic_revision(existing, meta, mst)
+            if attachment_preparation is not None and not dry_run:
+                prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation)
             file_path, extra_commit_paths = _resolve_write_path_for_law(
                 fetched_name,
                 law_type,
@@ -477,9 +481,9 @@ def main():
             f"(default: {DEFAULT_RECENT_DAYS})."
         ),
     )
-    add_rendering_argument(parser)
+    add_preparation_arguments(parser)
     args = parser.parse_args()
-    apply_rendering_argument(args)
+    attachment_preparation = apply_preparation_arguments(args)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -493,6 +497,7 @@ def main():
             backfill_discovered_history=not args.no_backfill_discovered_history,
             backfill_missing_from_cache=args.backfill_missing_from_cache,
             cache_backfill_recent_days=args.cache_backfill_recent_days,
+            attachment_preparation=attachment_preparation,
         )
     except RebuildRequired as exc:
         raise SystemExit(str(exc)) from exc

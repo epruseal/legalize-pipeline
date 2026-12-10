@@ -22,7 +22,7 @@ def attachments_for(mst: str) -> list[dict] | None:
         if repaired == raw:
             raise
         root = ElementTree.fromstring(repaired)
-    return _attachments_from_xml(root)
+    return _attachments_from_xml(root, include_unlinked=True)
 
 
 CORPUS = Corpus("laws", cache.list_cached_msts, attachments_for)

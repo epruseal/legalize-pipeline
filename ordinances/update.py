@@ -6,12 +6,13 @@ import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from core.attachments import add_rendering_argument, apply_rendering_argument
+from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, prepare_attachments
+from .attachments import CORPUS as ATTACHMENT_CORPUS
 from core.github_actions import report_partial_fetch
 
 from . import cache, deferred_revisions
 from .config import CONCURRENT_WORKERS, ORDINANCE_REPO
-from .converter import parse_ordinance_xml
+from .converter import UnsupportedOrdinanceType, parse_ordinance_xml, require_storage_type
 from .fetch_cache import fetch_all_current, fetch_details, fetch_history_for_entries
 from .import_ordinances import import_from_cache
 from .git_engine import committed_metadata as _committed_metadata
@@ -110,6 +111,7 @@ def run(
     org: str = "",
     sborg: str = "",
     days: int = 14,
+    attachment_preparation: PreparationOptions | None = None,
 ) -> dict[str, int]:
     date_range = _date_range(days)
     logger.info("searching ordinances in date range %s", date_range)
@@ -135,11 +137,24 @@ def run(
     fetch_counter = fetch_details(fetch_entries, workers=workers, refresh_cached=commit)
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     deferred = _deferred_serials(import_serials) if commit and not fetch_errors else set()
+    unavailable = {serial for serial in import_serial_set & cache.load_no_result_serials()
+                   if cache.get_detail(serial, historical=True) is None}
+    selected_serials = [serial for serial in import_serials if serial not in deferred | unavailable] if not fetch_errors else []
+    storage_excluded = set()
+    if attachment_preparation is not None:
+        for serial in selected_serials:
+            raw = cache.get_detail(serial, historical=True)
+            if raw:
+                try:
+                    require_storage_type(parse_ordinance_xml(raw)["metadata"])
+                except UnsupportedOrdinanceType:
+                    storage_excluded.add(serial)
+        prepare_attachments(ATTACHMENT_CORPUS, [f"history/{serial}" for serial in selected_serials if serial not in storage_excluded], attachment_preparation)
     import_stats = import_from_cache(
         repo,
         limit=None,
         commit=commit,
-        serials=[serial for serial in import_serials if serial not in deferred] if not fetch_errors else [],
+        serials=selected_serials,
         skip_dedup=False,
     )
     stats = {
@@ -153,7 +168,7 @@ def run(
         committed_serials, _ = _committed_metadata(repo)
         unavailable = {serial for serial in import_serial_set & cache.load_no_result_serials()
                        if cache.get_detail(serial, historical=True) is None}
-        missing = import_serial_set - committed_serials - unavailable - deferred
+        missing = import_serial_set - committed_serials - unavailable - deferred - storage_excluded
         stats["missing"] = len(missing)
         if missing:
             logger.error("Selected ordinance revisions are missing from HEAD: %s", ", ".join(sorted(missing)))
@@ -171,9 +186,9 @@ def main() -> None:
     parser.add_argument("--org", default="", help="Optional law.go.kr 광역 org code")
     parser.add_argument("--sborg", default="", help="Optional law.go.kr 기초 sborg code")
     parser.add_argument("--days", type=int, default=14, help="Look back this many days for daily updates")
-    add_rendering_argument(parser)
+    add_preparation_arguments(parser)
     args = parser.parse_args()
-    apply_rendering_argument(args)
+    attachment_preparation = apply_preparation_arguments(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     stats = run(
         repo=args.repo,
@@ -184,6 +199,7 @@ def main() -> None:
         org=args.org,
         sborg=args.sborg,
         days=args.days,
+        attachment_preparation=attachment_preparation,
     )
     report_partial_fetch("Ordinances", stats)
     if stats["errors"] or stats["fetch_errors"] or stats.get("missing", 0):

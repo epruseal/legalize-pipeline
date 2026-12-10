@@ -27,6 +27,49 @@ ATTACHMENT_ONLY = """<AdmRulService><행정규칙ID>9</행정규칙ID><행정규
 <첨부파일링크>/LSW/flDownload.do?flSeq=88</첨부파일링크></첨부파일></AdmRulService>"""
 
 
+@pytest.mark.parametrize("case", ["only", "first", "last", "empty", "nameless", "two", "none"])
+def test_source_bundle_publication(case, tmp_path, monkeypatch, attachment_store):
+    import re
+    from admrules import converter
+    from core.counter import Counter
+    from core.xml import parse_xml
+
+    linked = "<첨부파일명>첫째.pdf</첨부파일명><첨부파일링크>/LSW/flDownload.do?flSeq=7</첨부파일링크>"
+    unlinked = "<첨부파일명>누락.pdf</첨부파일명>"
+    second = linked.replace("첫째", "둘째").replace("flSeq=7", "flSeq=8")
+    children = {"only": unlinked, "first": unlinked + linked, "last": linked + unlinked,
+                "empty": unlinked + "<첨부파일링크/>",
+                "nameless": "<첨부파일링크>/LSW/flDownload.do?flSeq=7</첨부파일링크>",
+                "two": linked + second, "none": ""}[case]
+    raw = re.sub(r"<첨부파일>.*?</첨부파일>", "<첨부파일>" + children + "</첨부파일>" if case != "none" else "", ATTACHMENT_ONLY, flags=re.DOTALL)
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "source")
+    cache.put_detail("9", raw.encode())
+    for key in ("7", "8"):
+        attachment_store.converted(key, f"첨부 본문 {key}\n")
+    monkeypatch.setattr(attachments.Fetcher, "download", lambda *args: pytest.fail("external fetch"))
+    monkeypatch.setattr(attachments, "_run_kordoc", lambda *args: pytest.fail("unexpected conversion"))
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [{"행정규칙일련번호": "9"}])
+    monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "initial"], check=True, capture_output=True)
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
+    root, _ = parse_xml(raw)
+    default = converter._source_attachment_nodes(root)
+    assert all(item.get("파일링크") for item in default)
+    if case not in {"two", "none"}:
+        with pytest.raises(attachments.AttachmentCacheError):
+            update.run(repo=repo, limit=1, commit=True, attachment_preparation=attachments.PreparationOptions())
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]) == head
+        assert not list(repo.rglob("본문.md"))
+    else:
+        stats = update.run(repo=repo, limit=1, commit=True, attachment_preparation=attachments.PreparationOptions())
+        assert stats["errors"] == 0 and stats["committed"] == 1
+        if case == "two":
+            body = next(repo.rglob("본문.md")).read_text()
+            assert "첨부 본문 7" in body and "첨부 본문 8" in body
+
+
 def test_default_off_output_ignores_cache(attachment_store):
     attachment_store.converted("77", "수수료 표\n")
     default = xml_to_markdown(XML)

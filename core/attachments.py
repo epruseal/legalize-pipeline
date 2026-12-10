@@ -920,6 +920,93 @@ class Corpus:
     attachments_for: Callable[[str], list[dict] | None]
 
 
+@dataclass(frozen=True)
+class PreparationOptions:
+    retry_failed: bool = False
+    kordoc: str | None = None
+    timeout: float = DEFAULT_CONVERT_TIMEOUT
+
+
+def add_preparation_arguments(parser: argparse.ArgumentParser) -> None:
+    add_rendering_argument(parser)
+    parser.add_argument("--prepare-attachments", action="store_true",
+                        help="Fetch and convert selected attachments before publication. This option enables attachment rendering.")
+    parser.add_argument("--retry-failed-attachments", action="store_true",
+                        help="Retry failed attachments with --prepare-attachments.")
+    parser.add_argument("--kordoc", help="kordoc executable (default: KORDOC_BIN or kordoc)")
+    parser.add_argument("--attachment-timeout", type=float, default=DEFAULT_CONVERT_TIMEOUT)
+
+
+def apply_preparation_arguments(args: argparse.Namespace) -> PreparationOptions | None:
+    if args.retry_failed_attachments and not args.prepare_attachments:
+        raise SystemExit("--retry-failed-attachments requires --prepare-attachments")
+    if not math.isfinite(args.attachment_timeout) or args.attachment_timeout <= 0:
+        raise SystemExit("--attachment-timeout must be positive and finite")
+    if args.prepare_attachments:
+        if not getattr(args, "dry_run", False):
+            root = default_cache_root()
+            root.mkdir(parents=True, exist_ok=True)
+            configure_rendering(root)
+        return PreparationOptions(args.retry_failed_attachments, args.kordoc, args.attachment_timeout)
+    apply_rendering_argument(args)
+    return None
+
+
+def prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOptions) -> None:
+    """Prepare every selected attachment before the caller renders or publishes documents."""
+    try:
+        _prepare_attachments(corpus, ids, options)
+    except OSError as exc:
+        raise AttachmentCacheError(f"{corpus.name}: attachment cache I/O failed") from exc
+
+
+def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOptions) -> None:
+    root = default_cache_root()
+    errors: list[str] = []
+    keys, link_errors = _collect(corpus, ids, errors)
+    if errors or link_errors:
+        raise AttachmentCacheError(f"{corpus.name}: attachment selection failed: documents={len(errors)} link_errors={link_errors}")
+    root.mkdir(parents=True, exist_ok=True)
+    # Reject damaged success records before fetch or convert can replace their evidence.
+    for key in keys:
+        directory = key_dir(root, key)
+        meta = read_meta(directory, key)
+        if meta is not None and meta["status"] == "ok":
+            if not _file_matches(directory / "file.bin", meta["sha256"], meta["size"]):
+                raise AttachmentCacheError(f"{key}: file.bin differs from meta.json")
+        _count_status(directory, key, Counter(), Counter())
+    fetcher = Fetcher()
+    kordoc = resolve_kordoc(options.kordoc)
+    converter = None
+    try:
+        for key in keys:
+            fetch_key(fetcher, root, key, retry_failed=options.retry_failed)
+            counts: Counter = Counter()
+            _count_status(key_dir(root, key), key, counts, Counter())
+            if not counts["수집됨"]:
+                raise AttachmentCacheError(f"{key}: attachment fetch incomplete")
+            if not counts["변환됨"]:
+                record = read_convert(key_dir(root, key))
+                meta = read_meta(key_dir(root, key), key)
+                if (record and record["status"] == "failed" and meta
+                        and record["source_sha256"] == meta["sha256"] and not options.retry_failed):
+                    raise AttachmentCacheError(f"{key}: attachment conversion failed; explicit retry required")
+                if converter is None:
+                    version = kordoc_version(kordoc)
+                    if version is None:
+                        raise AttachmentCacheError("kordoc version check failed")
+                    converter = f"kordoc {version}"
+                convert_key(root, key, kordoc=kordoc, converter=converter,
+                            retry_failed=options.retry_failed, timeout=options.timeout)
+            counts = Counter()
+            _count_status(key_dir(root, key), key, counts, Counter())
+            if not counts["변환됨"]:
+                raise AttachmentCacheError(f"{key}: attachment conversion incomplete")
+    finally:
+        fetcher.session.close()
+    configure_rendering(root)
+
+
 def _build_parser(corpus: Corpus) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=f"python -m {corpus.name}.attachments",

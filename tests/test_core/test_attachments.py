@@ -21,6 +21,72 @@ from core import attachments as att
 # 1. Link keys. The compiler tests use the same vectors.
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("state", ["fresh", "cached", "fetch_failed", "convert_failed", "damaged", "bad_link", "missing"])
+def test_automatic_preparation(state, monkeypatch, attachment_store):
+    store = attachment_store
+    corpus = att.Corpus("test", lambda: [], lambda _: [{"파일링크": att.download_url("7")}])
+    if state == "cached":
+        store.converted("7", "본문\n")
+    elif state == "fetch_failed":
+        store.fetch_failed("7")
+    elif state == "convert_failed":
+        store.convert_failed("7")
+    elif state == "damaged":
+        store.converted("7", "본문\n")
+        store.write("7", "converted.md", "broken")
+    elif state == "bad_link":
+        corpus.attachments_for = lambda _: [{}]
+    elif state == "missing":
+        corpus.attachments_for = lambda _: None
+    calls = []
+    monkeypatch.setattr(att.Fetcher, "download", lambda self, url: calls.append("fetch") or att.FetchResult("ok", 1, b"%PDF test", "pdf"))
+    monkeypatch.setattr(att, "kordoc_version", lambda executable: "test")
+    monkeypatch.setattr(att, "_run_kordoc", lambda *args: calls.append("convert") or ("ok", "본문\n"))
+    if state in {"fresh", "cached"}:
+        att.prepare_attachments(corpus, ["1"], att.PreparationOptions())
+        assert calls == (["fetch", "convert"] if state == "fresh" else [])
+        assert att.rendering_root() == store.root
+    else:
+        with pytest.raises(att.AttachmentCacheError):
+            att.prepare_attachments(corpus, ["1"], att.PreparationOptions())
+        assert calls == []
+
+
+@pytest.mark.parametrize("failure", ["fetch", "convert"])
+def test_automatic_preparation_explicit_retry(failure, monkeypatch, attachment_store):
+    if failure == "fetch":
+        attachment_store.fetch_failed("7")
+    else:
+        attachment_store.convert_failed("7")
+    corpus = att.Corpus("test", lambda: [], lambda _: [{"파일링크": att.download_url("7")}])
+    monkeypatch.setattr(att.Fetcher, "download", lambda self, url: att.FetchResult("ok", 1, b"%PDF test", "pdf"))
+    monkeypatch.setattr(att, "kordoc_version", lambda executable: "test")
+    monkeypatch.setattr(att, "_run_kordoc", lambda *args: ("ok", "성공\n"))
+    att.prepare_attachments(corpus, ["1"], att.PreparationOptions(retry_failed=True))
+    assert (attachment_store.dir("7") / "converted.md").read_text() == "성공\n"
+
+
+@pytest.mark.parametrize("mode", ["off", "render", "prepare", "dry"])
+def test_preparation_cli_contract(mode, tmp_path, monkeypatch):
+    import argparse
+
+    root = tmp_path / "new-cache"
+    monkeypatch.setenv("LEGALIZE_ATTACHMENT_CACHE_DIR", str(root))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true")
+    att.add_preparation_arguments(parser)
+    argv = {"off": [], "render": ["--attachments"], "prepare": ["--prepare-attachments"],
+            "dry": ["--prepare-attachments", "--dry-run"]}[mode]
+    if mode == "render":
+        root.mkdir()
+    options = att.apply_preparation_arguments(parser.parse_args(argv))
+    assert (options is not None) == (mode in {"prepare", "dry"})
+    assert root.exists() == (mode in {"render", "prepare"})
+    assert (att.rendering_root() is not None) == (mode in {"render", "prepare"})
+    with pytest.raises(SystemExit):
+        att.apply_preparation_arguments(parser.parse_args(["--retry-failed-attachments"]))
+
+
 LINK_VECTORS = [
     ("https://www.law.go.kr/LSW/flDownload.do?flSeq=157579739", "157579739"),
     ("http://www.law.go.kr/flDownload.do?gubun=ELIS&flSeq=166940347&flNm=%5B%EB%B3%84%ED%91%9C%5D", "166940347"),
