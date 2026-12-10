@@ -29,6 +29,14 @@ def pending(repo: Path) -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.get("schema") != 1 or not isinstance(data.get("revisions"), dict):
             raise ValueError("invalid recovery ledger")
+        for key, record in data["revisions"].items():
+            if not isinstance(key, str) or not isinstance(record, dict) or not isinstance(record.get("metadata"), dict):
+                raise ValueError("invalid pending revision")
+            if any(not isinstance(record.get(field), str) for field in ("corpus", "serial", "reason")):
+                raise ValueError("invalid pending fields")
+            if any(field in record["metadata"] and not isinstance(record["metadata"][field], (str, int))
+                   for field in ("법령ID", "자치법규ID", "행정규칙ID", "path")):
+                raise ValueError("invalid pending metadata")
         return data["revisions"]
     except (OSError, ValueError) as exc:
         raise RecoveryStateError(f"Cannot read recovery ledger: {path}") from exc

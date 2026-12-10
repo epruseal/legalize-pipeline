@@ -65,7 +65,12 @@ def _occupied_paths() -> dict[str, str]:
     from core.publication import document_fields
     occupied = {}
     for path in KR_DIR.rglob("*.md") if KR_DIR.exists() else []:
-        identity = str(document_fields(path.read_bytes()).get("법령ID") or "")
+        try:
+            raw = path.read_bytes()
+            raw.decode("utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise PublicationReadError("Cannot read occupied law document") from exc
+        identity = str(document_fields(raw).get("법령ID") or "")
         if identity:
             occupied[str(path.relative_to(KR_DIR.parent))] = identity
     return occupied
@@ -145,6 +150,29 @@ def _published_or_exact(mst, metadata, file_path=None, content=None):
         snapshot = head_law_snapshot(file_path)
         return snapshot is not None and snapshot[1] == content
     return False
+
+
+def prepare_revision(mst, metadata, file_path, selected, render):
+    """Read candidate evidence before callers change publication state."""
+    from core.recovery import pending
+    pending(KR_DIR.parent)
+    require_clean_documents()
+    occupied = _occupied_paths()
+    if selected:
+        require_path_identity(file_path, str(metadata.get("법령ID") or ""), occupied)
+        defer_revision(KR_DIR.parent, "laws", mst, {**metadata, "path": file_path}, check_only=True)
+    if _published_or_exact(mst, metadata):
+        return True, None
+    try:
+        content = render()
+    except ValueError:
+        content = None
+    if content is not None and _published_or_exact(mst, metadata, file_path, content):
+        return True, content
+    if not selected:
+        return False, None
+    require_monotonic_revision(file_path, metadata, mst)
+    return False, content
 
 
 def require_monotonic_revision(file_path: str, metadata: dict, mst: str) -> None:
@@ -311,18 +339,8 @@ def import_law_with_history(
             if key in written:
                 continue
             selected = not law_type_filter or law_type_filter == law_type_name
-            if selected:
-                require_clean_documents()
-                require_path_identity(file_path, law_id, _occupied_paths())
-                defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": file_path}, check_only=True)
-            complete = _published_or_exact(mst, meta)
-            try:
-                content = law_to_markdown(detail) if not complete else ""
-            except ValueError:
-                if not selected:
-                    continue
-                raise
-            if complete or _published_or_exact(mst, meta, file_path, content):
+            complete, content = prepare_revision(mst, meta, file_path, selected, lambda: law_to_markdown(detail))
+            if complete:
                 written.add(key)
                 if not dry_run:
                     require_clean_documents()
@@ -330,7 +348,8 @@ def import_law_with_history(
                 continue
             if not selected:
                 continue
-            require_monotonic_revision(file_path, meta, mst)
+            if content is None:
+                content = law_to_markdown(detail)
             written.add(key)
             if dry_run:
                 if law_id and revision_value(mst):
@@ -537,31 +556,19 @@ def import_from_cache(
     planned_paths = plan_current_law_paths(entries, occupied=_occupied_paths())
     from core.publication import published
     require_clean_documents()
+    from core.publication import source_tip
+    prepared = {}
+    prepared_tip = source_tip(KR_DIR.parent)
+    for mst, detail in entries:
+        meta = detail["metadata"]
+        selected = mst in selected_msts and (not law_type_filter or meta.get("법령구분") == law_type_filter)
+        try:
+            prepared[mst] = prepare_revision(mst, meta, planned_paths[mst], selected, lambda detail=detail: law_to_markdown(detail))
+        except OlderRevision:
+            prepared[mst] = None
     if not dry_run:
         from . import failures
         strict_ledgers()
-        publication_evidence = {}
-        for mst, detail in entries:
-            meta = detail["metadata"]
-            complete = _published_or_exact(mst, meta)
-            if not complete and not (meta.get("법령ID") and revision_value(mst)):
-                if head_law_version(planned_paths[mst]) is not None:
-                    try:
-                        complete = _published_or_exact(mst, meta, planned_paths[mst], law_to_markdown(detail))
-                    except ValueError:
-                        complete = False
-            publication_evidence[mst] = complete
-        for mst, detail in entries:
-            meta = detail["metadata"]
-            if mst not in selected_msts or (law_type_filter and meta.get("법령구분") != law_type_filter):
-                continue
-            require_path_identity(planned_paths[mst], meta.get("법령ID", ""), _occupied_paths())
-            defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": planned_paths[mst]}, check_only=True)
-            if not publication_evidence[mst]:
-                try:
-                    require_monotonic_revision(planned_paths[mst], meta, mst)
-                except OlderRevision:
-                    continue
         for mst, exc in parse_failures:
             failures.log_failure("import_from_cache.parse", str(mst), "", exc)
             failures.mark_failed(mst=str(mst), reason=failures.classify(exc), detail=str(exc),
@@ -572,7 +579,7 @@ def import_from_cache(
             else:
                 failures.mark_failed(key, **values)
         for mst, detail in entries:
-            if publication_evidence[mst]:
+            if prepared[mst] is not None and prepared[mst][0]:
                 finalize_revision(mst, detail["metadata"])
     entries = [(mst, detail) for mst, detail in entries
                if mst in selected_msts and (not law_type_filter or detail["metadata"].get("법령구분") == law_type_filter)]
@@ -600,18 +607,17 @@ def import_from_cache(
             key = (str(law_id or ""), str(revision_value(mst)), file_path)
             if key in written:
                 continue
-            if _published_or_exact(mst, meta):
+            result = prepared[mst] if source_tip(KR_DIR.parent) == prepared_tip else None
+            if result is None:
+                result = prepare_revision(mst, meta, file_path, True, lambda: law_to_markdown(detail))
+            complete, content = result
+            if complete:
                 written.add(key)
                 if not dry_run:
                     finalize_revision(mst, meta)
                 continue
-            content = law_to_markdown(detail)
-            if _published_or_exact(mst, meta, file_path, content):
-                written.add(key)
-                if not dry_run:
-                    finalize_revision(mst, meta)
-                continue
-            require_monotonic_revision(file_path, meta, mst)
+            if content is None:
+                content = law_to_markdown(detail)
             if dry_run:
                 written.add(key)
                 if law_id and revision_value(mst):
@@ -782,25 +788,22 @@ def import_from_csv(
     planned_paths = plan_current_law_paths(path_entries, occupied=_occupied_paths())
     from core.publication import published
     require_clean_documents()
+    from core.publication import source_tip
+    prepared_tip = source_tip(KR_DIR.parent)
+    prepared = {}
+    for law in laws:
+        mst = law["법령MST"]
+        selected = not law_type_filter or law["법령구분명"] == law_type_filter
+        try:
+            prepared[id(law)] = prepare_revision(law["_original_mst"], law, planned_paths[mst], selected, lambda law=law: build_csv_markdown(law))
+        except OlderRevision:
+            prepared[id(law)] = None
     if not dry_run:
         strict_ledgers()
         for law in laws:
-            if law_type_filter and law["법령구분명"] != law_type_filter:
-                continue
-            mst = law["법령MST"]
-            require_path_identity(planned_paths[mst], law.get("법령ID", ""), _occupied_paths())
-            defer_revision(KR_DIR.parent, "laws", mst, {**law, "path": planned_paths[mst]}, check_only=True)
-            try:
-                require_monotonic_revision(planned_paths[mst], law, mst)
-            except OlderRevision:
-                continue
-        for law in laws:
-            mst = law["법령MST"]
-            if _published_or_exact(mst, law):
+            result = prepared[id(law)]
+            if result is not None and result[0]:
                 finalize_revision(law["_original_mst"], law)
-            elif not (law.get("법령ID") and revision_value(mst)) and head_law_version(planned_paths[mst]) is not None:
-                if _published_or_exact(mst, law, planned_paths[mst], build_csv_markdown(law)):
-                    finalize_revision(law["_original_mst"], law)
     laws = [law for law in laws if not law_type_filter or law["법령구분명"] == law_type_filter]
     committed = 0
     previewed, written = set(), set()
@@ -819,18 +822,17 @@ def import_from_csv(
             key = (str(law.get("법령ID") or ""), mst, file_path)
             if key in written:
                 continue
-            if _published_or_exact(mst, law):
+            result = prepared[id(law)] if source_tip(KR_DIR.parent) == prepared_tip else None
+            if result is None:
+                result = prepare_revision(law["_original_mst"], law, file_path, True, lambda: build_csv_markdown(law))
+            complete, content = result
+            if complete:
                 written.add(key)
                 if not dry_run:
                     finalize_revision(law["_original_mst"], law)
                 continue
-            require_monotonic_revision(file_path, law, mst)
-            content = build_csv_markdown(law)
-            if _published_or_exact(mst, law, file_path, content):
-                written.add(key)
-                if not dry_run:
-                    finalize_revision(law["_original_mst"], law)
-                continue
+            if content is None:
+                content = build_csv_markdown(law)
             written.add(key)
             if dry_run:
                 if law.get("법령ID") and revision_value(mst):

@@ -44,8 +44,8 @@ logger = logging.getLogger(__name__)
 def _markdown_frontmatter(md_file) -> dict | None:
     try:
         text = md_file.read_text(encoding="utf-8")
-    except OSError:
-        return None
+    except (OSError, UnicodeError) as exc:
+        raise PublicationReadError("Cannot read law path owner") from exc
     if not text.startswith("---"):
         return None
     try:
@@ -369,35 +369,24 @@ def update(
             file_path = (_current_law_path(fetched_name, law_type, law_id) if law_id
                          else get_law_path(fetched_name, law_type, law_id))
             selected_type = not law_type_filter or law_type_filter == law_type
-            if not selected_type:
-                complete = _published_or_exact(mst, meta)
-                if not complete:
-                    try:
-                        complete = _published_or_exact(mst, meta, file_path, law_to_markdown(detail))
-                    except ValueError:
-                        complete = False
-                if complete and not dry_run:
-                    require_clean_documents()
-                    finalize_revision(mst, meta)
-                continue
-            selected_candidates = True
-            require_clean_documents()
-            from .converter import require_path_identity
-            from .import_laws import _occupied_paths
-            require_path_identity(file_path, law_id, _occupied_paths())
-            defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": file_path}, check_only=True)
-            if _published_or_exact(mst, meta):
+            from .import_laws import prepare_revision
+            complete, content = prepare_revision(mst, meta, file_path, selected_type, lambda: law_to_markdown(detail))
+            if complete:
                 if not dry_run:
                     finalize_revision(mst, meta)
+                selected_candidates |= selected_type
                 continue
-            require_monotonic_revision(file_path, meta, mst)
+            if not selected_type:
+                continue
+            selected_candidates = True
             if attachment_preparation is not None and not dry_run:
                 prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation)
-            content = law_to_markdown(detail)
-            if not dry_run and _published_or_exact(mst, meta, file_path, content):
-                from .import_laws import finalize_revision
-                finalize_revision(mst, meta)
-                continue
+                complete, content = prepare_revision(mst, meta, file_path, True, lambda: law_to_markdown(detail))
+                if complete:
+                    finalize_revision(mst, meta)
+                    continue
+            if content is None:
+                content = law_to_markdown(detail)
             file_path, extra_commit_paths = _resolve_write_path_for_law(
                 fetched_name,
                 law_type,

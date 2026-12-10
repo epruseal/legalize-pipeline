@@ -21,7 +21,7 @@ def test_attachment_preparation_precedes_publication(tmp_path, monkeypatch, samp
     monkeypatch.setattr(mod, "_commit_exists_for_mst", lambda mst: False)
     monkeypatch.setattr(mod, "_find_existing_path_for_law_id", lambda *args: "kr/old.md" if mode == "older" else None)
     if mode == "older":
-        monkeypatch.setattr(mod, "require_monotonic_revision", lambda *args: (_ for _ in ()).throw(RebuildRequired("older")))
+        monkeypatch.setattr("laws.import_laws.require_monotonic_revision", lambda *args: (_ for _ in ()).throw(RebuildRequired("older")))
     events = []
 
     def prepare(*args):
