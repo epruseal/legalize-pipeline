@@ -322,6 +322,7 @@ def get_law_detail(
     *,
     max_retries: int = MAX_RETRIES,
     cache_only: bool = False,
+    write_cache: bool = True,
 ) -> dict:
     """Fetch full law text and metadata by MST ID.
 
@@ -414,7 +415,7 @@ def get_law_detail(
 
     attachments = _attachments_from_xml(root)
     # Publish validated parser input only after all extraction succeeds.
-    if cached != raw and not cache_only:
+    if cached != raw and not cache_only and write_cache:
         cache.put_detail(str(mst_id), raw)
     if reference_repaired:
         logger.warning("Repaired malformed XML for MST %s (unclosed 조문참고자료)", mst_id)
@@ -541,7 +542,7 @@ def _fetch_history_query(query: str, normalized_law_name: str) -> tuple[list[dic
     return entries, candidate_names
 
 
-def get_law_history(law_name: str, refresh: bool = False) -> list[dict]:
+def get_law_history(law_name: str, refresh: bool = False, *, write_cache: bool = True) -> list[dict]:
     """Fetch amendment history for a law via lsHistory HTML endpoint.
 
     Args:
@@ -626,5 +627,6 @@ def get_law_history(law_name: str, refresh: bool = False) -> list[dict]:
             len(preserved_msts),
             sorted(preserved_msts)[:5],
         )
-    cache.put_history(law_name, all_entries)
+    if write_cache:
+        cache.put_history(law_name, all_entries)
     return all_entries

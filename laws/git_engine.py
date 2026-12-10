@@ -78,7 +78,13 @@ def commit_law(
     skip_dedup: bool = False,
     extra_paths: list[str] | None = None,
 ) -> bool:
-    key = None if skip_dedup else f"법령MST: {mst}"
+    key = None
+    if not skip_dedup:
+        from core.publication import document_fields, published
+        target = LAW_REPO / file_path
+        fields = document_fields(target.read_bytes()) if target.is_file() else {}
+        if published(LAW_REPO, "laws", str(fields.get("법령ID") or ""), mst):
+            return False
     paths = [Path(file_path), *[Path(path) for path in (extra_paths or [])]]
     return commit_with_historical_date(
         LAW_REPO,

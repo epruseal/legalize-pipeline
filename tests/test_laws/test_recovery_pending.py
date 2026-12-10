@@ -167,7 +167,7 @@ def test_update_continues_newer_and_retains_pending(tmp_path, monkeypatch, sampl
     monkeypatch.setattr(update, "KR_DIR", repo / "kr")
     monkeypatch.setattr(update, "LAW_API_KEY", "fixture")
     monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
-    monkeypatch.setattr(update, "_commit_exists_for_mst", lambda mst: mst == "30" and "30" in checkpoint.get_processed_msts())
+    monkeypatch.setattr(update, "_published_candidate", lambda mst, name: mst == "30" and "30" in checkpoint.get_processed_msts())
     monkeypatch.setattr(update, "_find_existing_path_for_law_id", lambda *args: "kr/law.md")
     monkeypatch.setattr(import_laws, "head_law_version", lambda path: ("20240102", "2", "20"))
     monkeypatch.setattr(update, "_resolve_write_path_for_law", lambda *args, **kwargs: ("kr/law.md", []))

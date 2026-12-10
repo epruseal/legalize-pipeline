@@ -94,3 +94,15 @@ def test_unsupported_commands_fail(command):
               b"\ncommitter A <a@example.invalid> 1700000000 +0000\ndata 2\nx\n" + command + b"\n")
     with pytest.raises(RecoveryInputError):
         rewrite(io.BytesIO(record), io.BytesIO(), [], "refs/heads/recovered")
+
+
+def test_expected_ancestry_rejects_missing_empty_commit():
+    root = b"1" * 40
+    tip = b"3" * 40
+    def record(oid, mark, parent=b""):
+        return (b"commit refs/heads/recovered\nmark :" + str(mark).encode() +
+                b"\noriginal-oid " + oid + b"\ncommitter A <a@example.invalid> 1700000000 +0000\ndata 2\nx\n" + parent + b"\n")
+    stream = record(root, 1) + record(tip, 2, b"from :1\n")
+    expected = [(root.decode(), []), ("2" * 40, [root.decode()]), (tip.decode(), ["2" * 40])]
+    with pytest.raises(RecoveryInputError, match="complete fixed ancestry"):
+        rewrite(io.BytesIO(stream), io.BytesIO(), [], "refs/heads/recovered", expected)

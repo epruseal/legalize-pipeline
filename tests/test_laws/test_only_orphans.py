@@ -37,7 +37,7 @@ def test_orphans_excludes_on_disk(monkeypatch):
     assert {"2", "3"}.issubset(called_msts | set())  # parse loop will attempt 2 and 3
 
 
-def test_orphans_excludes_processed(monkeypatch):
+def test_orphans_does_not_trust_processed_without_publication(monkeypatch):
     monkeypatch.setattr("laws.import_laws.cache.list_cached_msts", lambda: ["1", "2"])
     monkeypatch.setattr("laws.generate_metadata.generate", lambda: _make_metadata([]))
     monkeypatch.setattr("laws.import_laws.get_processed_msts", lambda: {"1"})
@@ -47,8 +47,7 @@ def test_orphans_excludes_processed(monkeypatch):
         import_from_cache(only_orphans=True, dry_run=True)
 
     called_msts = {call.args[0] for call in detail_mock.call_args_list}
-    assert "1" not in called_msts
-    assert "2" in called_msts
+    assert called_msts == {"1", "2"}
 
 
 def test_orphans_excludes_failed_msts(monkeypatch, tmp_path):
@@ -77,7 +76,7 @@ def test_orphans_excludes_all_three_sets(monkeypatch, tmp_path):
         import_from_cache(only_orphans=True, dry_run=True)
 
     called_msts = {call.args[0] for call in detail_mock.call_args_list}
-    assert called_msts == {"4"}
+    assert called_msts == {"2", "4"}
 
 
 def test_msts_filter_limits_cache_import(monkeypatch):

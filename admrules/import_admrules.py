@@ -63,6 +63,8 @@ def build_commit_msg(metadata: dict) -> str:
         "",
         f"행정규칙일련번호: {serial}",
         f"행정규칙ID: {metadata.get('행정규칙ID', '')}",
+        f"제개정구분: {metadata.get('제개정구분', '')}",
+        f"제개정구분코드: {metadata.get('제개정구분코드', '')}",
     ])
 
 
@@ -155,16 +157,22 @@ def import_from_cache(
 
     entries = sorted(entries, key=_sort_key)
 
-    latest_paths: dict[str, str] = _current_paths_by_identity(repo_dir) if commit else {}
+    latest_paths: dict[str, str] = _current_paths_by_identity(repo_dir)
     for entry in entries:
         try:
             metadata = entry["metadata"]
             rel_path = entry["rel_path"]
             previous_path = latest_paths.get(entry["identity"])
+            from core.publication import published
+            if published(repo_dir, "admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]):
+                counters["skipped"] += 1
+                continue
             if previous_path:
                 previous = _frontmatter_from_markdown(repo_dir / previous_path)
                 if _sort_key({"metadata": previous, "rel_path": previous_path})[:2] > _sort_key(entry)[:2]:
-                    defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
+                    from core.publication import published
+                    if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):
+                        defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                     continue
             if entry["repeal"]:
                 previous_path = latest_paths.pop(entry["identity"], None)

@@ -92,7 +92,7 @@ cached, fetched, errors = counter.snapshot()  # 스냅샷
 
 ## 사용 예시
 
-이 패키지는 라이브러리로만 사용되며, CLI는 제공하지 않습니다.
+공통 모듈은 라이브러리로 사용합니다. `python -m core.history_recovery`는 승인된 별도 복구 stream을 준비하는 CLI입니다. 이 CLI는 고정 source tip과 전량 원본 ancestry를 대조하며 실제 복구 실행과 운영 전환을 수행하지 않습니다.
 
 ```bash
 # 파이썬 코드에서만 import

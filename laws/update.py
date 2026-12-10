@@ -170,6 +170,14 @@ def _commit_exists_for_mst(mst: str) -> bool:
     return commit_exists(KR_DIR.parent, f"법령MST: {mst}")
 
 
+def _published_candidate(mst: str, name: str, *, dry_run: bool = False) -> bool:
+    from core.publication import published, source_tip
+    if not source_tip(KR_DIR.parent):
+        return False
+    detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
+    return published(KR_DIR.parent, "laws", str(detail["metadata"].get("법령ID") or ""), mst)
+
+
 def _append_missing_cache_history_msts(
     all_laws: list[dict],
     seen_msts: set[str],
@@ -265,7 +273,7 @@ def update(
                     history_errors,
                 )
             try:
-                history = get_law_history(name, refresh=True)
+                history = get_law_history(name, refresh=True, write_cache=False) if dry_run else get_law_history(name, refresh=True)
             except Exception as e:
                 logger.warning(f"lsHistory refresh failed for {name}: {e}")
                 history_errors += 1
@@ -279,7 +287,7 @@ def update(
                 backfill_missing = (
                     backfill_discovered_history
                     and not in_window
-                    and not _commit_exists_for_mst(mst)
+                    and not _published_candidate(mst, name, dry_run=dry_run)
                 )
                 if not in_window and not backfill_missing:
                     continue
@@ -337,7 +345,7 @@ def update(
             # A matching MST commit is immutable. Check before resolving paths or
             # rewriting Markdown so duplicate search results cannot leave dirty,
             # uncommitted files behind when commit_law's defensive dedup skips.
-            if not dry_run and _commit_exists_for_mst(mst):
+            if not dry_run and _published_candidate(mst, name):
                 clear_failed(mst)
                 logger.info(
                     "  [%s/%s] Commit already exists for MST=%s, skipping",
@@ -347,7 +355,7 @@ def update(
                 )
                 continue
 
-            detail = get_law_detail(mst)
+            detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
             meta = detail["metadata"]
             law_type = meta.get("법령구분", "")
 
@@ -359,10 +367,11 @@ def update(
             meta["제개정구분"] = law.get("제개정구분명", meta.get("제개정구분", ""))
             if not meta.get("공포번호"):
                 meta["공포번호"] = law.get("공포번호", "")
-            if not dry_run and law_id:
+            if not dry_run:
+                destination = _current_law_path(fetched_name, law_type, law_id)
                 existing = _find_existing_path_for_law_id(fetched_name, law_type, law_id)
-                if existing:
-                    require_monotonic_revision(existing, meta, mst)
+                for protected in dict.fromkeys([destination, *([existing] if existing else [])]):
+                    require_monotonic_revision(protected, meta, mst)
             if attachment_preparation is not None and not dry_run:
                 prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation)
             file_path, extra_commit_paths = _resolve_write_path_for_law(
@@ -404,12 +413,17 @@ def update(
                 logger.info(f"  [{i}/{len(new_laws)}] Committed MST={mst} {prom_date} {fetched_name}")
 
         except OlderRevision:
-            defer_revision(KR_DIR.parent, "laws", mst, meta)
+            from core.publication import published
+            if not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
+                defer_revision(KR_DIR.parent, "laws", mst, meta)
             continue
         except (RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
+            if dry_run:
+                logger.warning("Dry-run validation failed for MST %s", mst)
+                continue
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine
             log_failure("update", str(mst), name, e)
             if file_path is not None:
@@ -423,6 +437,9 @@ def update(
                             step="update", law_name=name)
             errors += 1
         except Exception as e:  # all other failures (P3)
+            if dry_run:
+                logger.warning("Dry-run update failed for MST %s", mst)
+                continue
             from .failures import log_failure, classify, mark_failed
             log_failure("update", str(mst), name, e)
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),

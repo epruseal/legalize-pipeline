@@ -228,7 +228,7 @@ def test_empty_body_in_update_quarantines_existing_markdown(tmp_path, monkeypatc
     # Prevent the augment_history path from writing `foo법.json` (empty) into
     # the shared .cache/history/ on disk and also from hitting the real API.
     monkeypatch.setattr(law_cache, "CACHE_DIR", tmp_path / ".cache")
-    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [])
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False, **kwargs: [])
 
     # Seed existing stale markdown file
     law_dir = kr_dir / "foo법"
@@ -317,7 +317,7 @@ def test_update_skips_existing_git_commit_before_rewriting_file(tmp_path, monkey
         "laws": [{"법령일련번호": "123", "법령명한글": "foo법", "공포일자": "20240101"}],
         "totalCnt": 1,
     })
-    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [])
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False, **kwargs: [])
     monkeypatch.setattr(
         update_mod,
         "get_law_detail",
@@ -330,7 +330,7 @@ def test_update_skips_existing_git_commit_before_rewriting_file(tmp_path, monkey
     monkeypatch.setattr(update_mod, "get_processed_msts", lambda: {"123"})
     monkeypatch.setattr(update_mod, "mark_processed", lambda mst: None)
     monkeypatch.setattr(update_mod, "set_last_update", lambda d: None)
-    monkeypatch.setattr(update_mod, "_commit_exists_for_mst", lambda mst: mst == "123")
+    monkeypatch.setattr(update_mod, "_published_candidate", lambda mst, name: mst == "123")
 
     calls = []
 
@@ -367,7 +367,7 @@ def test_update_records_http_error_then_clears_it_after_successful_retry(
         "laws": [{"법령일련번호": "123", "법령명한글": "foo법", "공포일자": "20240101"}],
         "totalCnt": 1,
     })
-    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [])
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False, **kwargs: [])
     detail = {
         "metadata": {
             "법령명한글": "foo법",
@@ -422,7 +422,7 @@ def test_update_backfills_older_history_discovered_from_current_law(tmp_path, mo
         }],
         "totalCnt": 1,
     })
-    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False, **kwargs: [
         {
             "법령일련번호": "244531",
             "법령명한글": name,
@@ -442,7 +442,7 @@ def test_update_backfills_older_history_discovered_from_current_law(tmp_path, mo
     ])
     detail_calls = []
 
-    def detail_stub(mst):
+    def detail_stub(mst, **kwargs):
         detail_calls.append(mst)
         return {
             "metadata": {
@@ -491,7 +491,7 @@ def test_update_backfills_valid_cache_missing_msts_outside_search_window(
         "laws": [],
         "totalCnt": 0,
     })
-    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [])
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False, **kwargs: [])
 
     missing = [
         MissingHistoryMst(
@@ -527,7 +527,7 @@ def test_update_backfills_valid_cache_missing_msts_outside_search_window(
 
     detail_calls = []
 
-    def detail_stub(mst):
+    def detail_stub(mst, **kwargs):
         detail_calls.append(mst)
         return {
             "metadata": {

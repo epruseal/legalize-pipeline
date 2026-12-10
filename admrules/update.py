@@ -85,7 +85,7 @@ def run(
     current = fetch_all_current(history=False) if full_run else []
     current_serials = _current_serials(entries + current, limit)
     committed_serials = _committed_serials(repo) if commit else set()
-    import_serials = [serial for serial in current_serials if serial not in committed_serials] if commit else current_serials
+    import_serials = current_serials
     fetch_counter = fetch_details(entries + current, workers=workers, limit=limit, **({"refresh_current": True} if full_run else {}))
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     if full_run and fetch_errors:

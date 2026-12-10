@@ -18,7 +18,7 @@ def test_commit_law_delegates_to_core(tmp_path: Path, monkeypatch):
         "msg",
         "2024-01-01",
         author="legalize-kr-bot <bot@legalize.kr>",
-        dedup_grep_key="법령MST: 253527",
+        dedup_grep_key=None,
     )
 
 

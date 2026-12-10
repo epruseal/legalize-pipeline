@@ -150,18 +150,19 @@ def test_import_law_with_history_dry_run(tmp_path: Path):
     assert count == 0
 
 
-def test_import_law_with_history_skips_processed(tmp_path: Path):
+def test_import_law_with_history_checks_publication_after_checkpoint(tmp_path: Path):
     history = [
         {"법령일련번호": "100001", "법령명한글": "민법", "제개정구분명": "제정", "공포일자": "19580222"},
     ]
 
     with patch("laws.import_laws.get_law_history", return_value=history), \
          patch("laws.import_laws.get_processed_msts", return_value={"100001"}), \
-         patch("laws.import_laws.get_law_detail") as mock_detail, \
+         patch("laws.import_laws.get_law_detail", return_value={"metadata": {"법령ID": "A", "법령구분": "법률", "법령명한글": "민법"}}) as mock_detail, \
+         patch("core.publication.published", return_value=True), \
          patch("laws.import_laws.commit_law") as mock_commit:
         count = import_laws.import_law_with_history("민법")
 
-    mock_detail.assert_not_called()
+    mock_detail.assert_called_once_with("100001")
     mock_commit.assert_not_called()
     assert count == 0
 

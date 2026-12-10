@@ -247,9 +247,9 @@ WORKSPACE_ROOT/
 
 같은 법령의 중복 처리를 방지합니다:
 
-- **Git grep**: `git log --grep=법령MST:{id}` 검사
-- **Checkpoint**: `.cache/.checkpoint.json`의 `processed_msts` set 추적
-- **Update 모드**: checkpoint만 사용 (skip_dedup=True)
+- Git 메시지의 MST는 게시 후보를 찾는 힌트입니다. 실제 게시 여부는 현재 HEAD 이력의 문서 blob identity와 MST로 확인합니다.
+- `.cache/.checkpoint.json`의 `processed_msts`는 재개 힌트입니다. checkpoint만으로 현재 branch의 게시를 증명하지 않습니다.
+- Update도 실제 게시와 쓰기 전 최신판 보호를 적용합니다. 다른 ref의 게시만으로 현재 branch의 처리를 생략하지 않습니다.
 
 ## HEAD 역행 방지와 복구 대기
 

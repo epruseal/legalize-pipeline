@@ -57,6 +57,21 @@ class OlderRevision(RebuildRequired):
 
 
 def require_monotonic_revision(file_path: str, metadata: dict, mst: str) -> None:
+    identity = str(metadata.get("법령ID") or "")
+    paths = {file_path}
+    if identity and KR_DIR.exists():
+        from core.publication import document_fields
+        for document in KR_DIR.rglob("*.md"):
+            fields = document_fields(document.read_bytes())
+            if str(fields.get("법령ID") or "") == identity:
+                paths.add(str(document.relative_to(KR_DIR.parent)))
+    versions = [(path, head_law_version(path)) for path in paths]
+    for path, version in versions:
+        if version is not None:
+            candidate = (str(metadata.get("공포일자") or "").replace("-", ""),
+                         _as_int(metadata.get("공포번호")), _as_int(mst))
+            if candidate < (version[0], _as_int(version[1]), _as_int(version[2])):
+                raise OlderRevision(f"Law rebuild required: MST {mst} predates published MST {version[2]} at {path}")
     head = head_law_version(file_path)
     if head is None:
         return
@@ -155,7 +170,7 @@ def import_law_with_history(
     Returns count of committed versions.
     """
     logger.info(f"Fetching history for: {law_name}")
-    history = get_law_history(law_name)
+    history = get_law_history(law_name, write_cache=False) if dry_run else get_law_history(law_name)
     if not history:
         logger.warning(f"No history found for: {law_name}")
         if not dry_run and check_recovery:
@@ -170,13 +185,11 @@ def import_law_with_history(
 
     for i, entry in enumerate(history, 1):
         mst = entry["법령일련번호"]
-        if mst in processed:
-            logger.info(f"  [{i}/{len(history)}] MST {mst} already processed, skipping")
-            continue
+        # The checkpoint is a hint. The document publication proves completion.
 
         file_path = None
         try:
-            detail = get_law_detail(mst)
+            detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
             meta = detail["metadata"]
             law_type_name = meta.get("법령구분", "")
 
@@ -200,6 +213,9 @@ def import_law_with_history(
                 logger.info(f"  [{i}/{len(history)}] [DRY-RUN] MST={mst} {prom_date} {amendment} -> {file_path}")
                 continue
 
+            from core.publication import published
+            if published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
+                continue
             require_monotonic_revision(file_path, meta, mst)
             content = law_to_markdown(detail)
             abs_path.parent.mkdir(parents=True, exist_ok=True)
@@ -219,12 +235,17 @@ def import_law_with_history(
                 logger.info(f"  [{i}/{len(history)}] Committed MST={mst} {prom_date} {amendment}")
 
         except OlderRevision:
-            defer_revision(KR_DIR.parent, "laws", mst, meta)
+            from core.publication import published
+            if not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
+                defer_revision(KR_DIR.parent, "laws", mst, meta)
             continue
         except (RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
+            if dry_run:
+                logger.warning("Dry-run validation failed for MST %s", mst)
+                continue
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine
             log_failure("import_law_with_history", str(mst), law_name, e)
             if file_path is not None:
@@ -238,6 +259,9 @@ def import_law_with_history(
                             step="import_law_with_history", law_name=law_name)
             errors += 1
         except Exception as e:  # all other failures (P3)
+            if dry_run:
+                logger.warning("Dry-run import failed for MST %s", mst)
+                continue
             from .failures import log_failure, classify, mark_failed
             log_failure("import_law_with_history", str(mst), law_name, e)
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
@@ -348,14 +372,14 @@ def import_from_cache(
         processed = get_processed_msts()
         failed = set(get_failed_msts().keys())
         before = len(msts)
-        msts = sorted(set(msts) - on_disk - processed - failed)
+        msts = sorted(set(msts) - on_disk - failed)
         logger.info(
             f"only_orphans: {before} cached -> {len(msts)} orphans "
             f"(on_disk={len(on_disk)} processed={len(processed)} failed={len(failed)})"
         )
     else:
         processed = get_processed_msts()
-        msts = [m for m in msts if m not in processed]
+        # Actual publication checks follow metadata extraction.
         logger.info(f"After filtering processed: {len(msts)} remaining")
 
     # Parse metadata from each cached XML to sort by date
@@ -369,6 +393,9 @@ def import_from_cache(
                 continue
             entries.append((mst, detail))
         except Exception as e:
+            if dry_run:
+                logger.warning("Dry-run cache parse failed for MST %s", mst)
+                continue
             from .failures import log_failure, classify, mark_failed
             log_failure("import_from_cache.parse", str(mst), "", e)
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
@@ -407,6 +434,9 @@ def import_from_cache(
                 logger.info(f"  [{i}/{len(entries)}] [DRY-RUN] MST={mst} {prom_date} {law_name} -> {file_path}")
                 continue
 
+            from core.publication import published
+            if published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
+                continue
             require_monotonic_revision(file_path, meta, mst)
             content = law_to_markdown(detail)
             abs_path.parent.mkdir(parents=True, exist_ok=True)
@@ -425,12 +455,17 @@ def import_from_cache(
                 logger.info(f"  [{i}/{len(entries)}] Committed MST={mst} {prom_date} {law_name}")
 
         except OlderRevision:
-            defer_revision(KR_DIR.parent, "laws", mst, meta)
+            from core.publication import published
+            if not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
+                defer_revision(KR_DIR.parent, "laws", mst, meta)
             continue
         except (RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
+            if dry_run:
+                logger.warning("Dry-run validation failed for MST %s", mst)
+                continue
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine
             log_failure("import_from_cache", str(mst), law_name, e)
             if file_path is not None:
@@ -444,6 +479,9 @@ def import_from_cache(
                             step="import_from_cache", law_name=law_name)
             errors += 1
         except Exception as e:  # all other failures (P3)
+            if dry_run:
+                logger.warning("Dry-run import failed for MST %s", mst)
+                continue
             from .failures import log_failure, classify, mark_failed
             log_failure("import_from_cache", str(mst), law_name, e)
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
@@ -553,7 +591,7 @@ def import_from_csv(
         logger.info(f"Filtered to {len(laws)} ({law_type_filter})")
 
     processed = get_processed_msts()
-    laws = [l for l in laws if l["법령MST"] not in processed]
+    # The checkpoint does not prove that a document exists in this branch.
     laws.sort(key=lambda x: entry_sort_key(
         x.get("공포일자", ""),
         x.get("법령명", ""),
@@ -594,11 +632,16 @@ def import_from_csv(
                 clear_failed(mst)
                 committed += 1
         except OlderRevision:
-            defer_revision(KR_DIR.parent, "laws", mst, law)
+            from core.publication import published
+            if not published(KR_DIR.parent, "laws", str(law.get("법령ID") or ""), mst):
+                defer_revision(KR_DIR.parent, "laws", mst, law)
             continue
         except (RebuildRequired, RecoveryStateError):
             raise
         except ValueError as e:  # empty body (P1)
+            if dry_run:
+                logger.warning("Dry-run validation failed for MST %s", mst)
+                continue
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine
             log_failure("import_from_csv", str(mst), name, e)
             if file_path is not None:
@@ -611,6 +654,9 @@ def import_from_csv(
                 mark_failed(mst=str(mst), reason="empty_body", detail=str(e),
                             step="import_from_csv", law_name=name)
         except Exception as e:  # all other failures (P3)
+            if dry_run:
+                logger.warning("Dry-run import failed for MST %s", mst)
+                continue
             from .failures import log_failure, classify, mark_failed
             log_failure("import_from_csv", str(mst), name, e)
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
@@ -629,10 +675,13 @@ def import_from_csv(
 # Search API recovery helper (BLOCK-5)
 # ---------------------------------------------------------------------------
 
-def _run_search_api_recovery(list_path: Path | None) -> None:
+def _run_search_api_recovery(list_path: Path | None, *, dry_run: bool = False) -> None:
     """BLOCK-5: operator-supplied list; no-op if absent."""
     from . import failures
     from .reverse_index import resolve_canonical_mst
+    if dry_run:
+        logger.info("Dry-run skips search recovery cache publication")
+        return
     if not list_path:
         logger.warning("search_api_noop_no_list: pass --missing-laws-list <path>")
         return
@@ -692,7 +741,7 @@ def main():
     try:
         if args.from_cache:
             if args.search_api:
-                _run_search_api_recovery(args.missing_laws_list)
+                _run_search_api_recovery(args.missing_laws_list, dry_run=args.dry_run)
             msts_filter = None
             if args.msts_list:
                 msts_filter = _read_msts_filter(args.msts_list)
@@ -714,10 +763,10 @@ def main():
             from .generate_metadata import save_if_published
             save_if_published(KR_DIR.parent)
         raise
-    if not args.dry_run and committed > 0:
+    if not args.dry_run:
         logger.info("Generating metadata.json...")
-        from .generate_metadata import save as save_metadata
-        save_metadata()
+        from .generate_metadata import save_if_published
+        save_if_published(KR_DIR.parent)
 
     logger.info(f"Total committed: {committed}")
 
