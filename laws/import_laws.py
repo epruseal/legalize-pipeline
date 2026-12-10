@@ -116,10 +116,8 @@ def require_clean_documents() -> None:
     from core.publication import source_tip
     if not source_tip(KR_DIR.parent):
         return
-    result = subprocess.run(["git", "-C", str(KR_DIR.parent), "status", "--porcelain", "--untracked-files=no", "--", "kr"],
-                            capture_output=True, check=True)
-    if result.stdout:
-        raise PathCollision("Law documents differ from the publication HEAD")
+    from .generate_metadata import _require_metadata_source
+    _require_metadata_source(KR_DIR.parent)
 
 
 def _commit_revision(file_path, message, date, mst, metadata):
@@ -133,7 +131,7 @@ def _commit_revision(file_path, message, date, mst, metadata):
         changed = source_tip(KR_DIR.parent) != previous
         raise PublicationWriteError(f"Publication commit failed; HEAD changed={changed}") from exc
     if result:
-        finalize_revision(mst, metadata)
+        finalize_revision(metadata.get("_original_mst", mst), metadata)
     return result
 
 
@@ -349,7 +347,7 @@ def import_law_with_history(
         except OlderRevision:
             from core.publication import published
             if not dry_run and not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
-                defer_revision(KR_DIR.parent, "laws", mst, meta)
+                defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": file_path})
             continue
         except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
@@ -491,7 +489,7 @@ def import_from_cache(
         from .generate_metadata import generate as _gen_metadata
         from .failures import get_failed_msts
         # generate() is keyed by MST, so keys ARE the on-disk MSTs
-        on_disk = set(_gen_metadata().keys())
+        on_disk = set(_gen_metadata(strict=True).keys())
         processed = get_processed_msts()
         failed = set(get_failed_msts(strict=True).keys())
         before = len(msts)
@@ -544,6 +542,14 @@ def import_from_cache(
                 if head_law_version(planned_paths[mst]) is not None:
                     complete = _published_or_exact(mst, meta, planned_paths[mst], law_to_markdown(detail))
             publication_evidence[mst] = complete
+        for mst, detail in entries:
+            meta = detail["metadata"]
+            if publication_evidence[mst]:
+                continue
+            try:
+                require_monotonic_revision(planned_paths[mst], meta, mst)
+            except OlderRevision:
+                continue
         for mst, exc in parse_failures:
             failures.log_failure("import_from_cache.parse", str(mst), "", exc)
             failures.mark_failed(mst=str(mst), reason=failures.classify(exc), detail=str(exc),
@@ -616,7 +622,7 @@ def import_from_cache(
         except OlderRevision:
             from core.publication import published
             if not dry_run and not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
-                defer_revision(KR_DIR.parent, "laws", mst, meta)
+                defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": file_path})
             continue
         except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
@@ -767,6 +773,11 @@ def import_from_csv(
     if not dry_run:
         strict_ledgers()
         for law in laws:
+            try:
+                require_monotonic_revision(planned_paths[law["법령MST"]], law, law["법령MST"])
+            except OlderRevision:
+                continue
+        for law in laws:
             mst = law["법령MST"]
             if _published_or_exact(mst, law):
                 finalize_revision(law["_original_mst"], law)
@@ -824,7 +835,7 @@ def import_from_csv(
         except OlderRevision:
             from core.publication import published
             if not dry_run and not published(KR_DIR.parent, "laws", str(law.get("법령ID") or ""), mst):
-                defer_revision(KR_DIR.parent, "laws", mst, law)
+                defer_revision(KR_DIR.parent, "laws", mst, {**law, "path": file_path})
             continue
         except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, RecoveryStateError):
             raise
@@ -932,6 +943,8 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+    from core.publication import source_tip
+    initial_tip = source_tip(KR_DIR.parent)
     try:
         if args.from_cache:
             search_diagnostics = []
@@ -956,8 +969,13 @@ def main():
             sys.exit(1)
     except PublicationReadError:
         raise
-    except (RecoveryPending, PathCollision, PublicationWriteError):
+    except RecoveryPending:
         if not args.dry_run:
+            from .generate_metadata import save_if_published
+            save_if_published(KR_DIR.parent)
+        raise
+    except (PathCollision, PublicationWriteError):
+        if not args.dry_run and source_tip(KR_DIR.parent) != initial_tip:
             from .generate_metadata import save_if_published
             save_if_published(KR_DIR.parent)
         raise

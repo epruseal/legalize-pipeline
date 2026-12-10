@@ -43,7 +43,7 @@ def defer_revision(repo: Path, corpus: str, serial: str, metadata: dict) -> None
             existing = revisions.get(f"{corpus}:{serial}")
             if existing:
                 previous = existing.get("metadata", {})
-                identity_fields = ("법령ID", "자치법규ID", "행정규칙ID", "path", "법령명한글", "법령명", "법령구분")
+                identity_fields = ("법령ID", "자치법규ID", "행정규칙ID", "path", "법령명한글", "법령명", "법령구분", "법령구분명")
                 if any(str(previous.get(key) or "") != str(metadata.get(key) or "") for key in identity_fields):
                     raise RecoveryStateError(f"Conflicting pending revision: {corpus}/{serial}")
             revisions[f"{corpus}:{serial}"] = {

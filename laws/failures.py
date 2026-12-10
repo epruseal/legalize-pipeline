@@ -26,7 +26,6 @@ LOCK_FILE = CACHE_ROOT / ".failed_msts.lock"
 
 _LOCK = threading.Lock()
 
-# Retain the key cache for callers. Writers always read the ledger inside the lock.
 _FAILED_KEYS: set[str] | None = None
 _FAILED_STAMP: tuple[int, int] | None = None
 

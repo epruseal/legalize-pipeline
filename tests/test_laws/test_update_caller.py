@@ -321,7 +321,7 @@ def test_update_skips_existing_git_commit_before_rewriting_file(tmp_path, monkey
     monkeypatch.setattr(
         update_mod,
         "get_law_detail",
-        lambda mst: (_ for _ in ()).throw(AssertionError("detail must not be fetched")),
+        lambda mst: {"metadata": {"법령ID": "A", "법령명한글": "foo법", "법령구분": "법률"}},
     )
     monkeypatch.setattr(update_mod, "law_to_markdown", lambda detail: "# foo")
     monkeypatch.setattr(update_mod, "get_law_path", lambda name, law_type, law_id="": f"kr/{name}/법률.md")
@@ -330,7 +330,7 @@ def test_update_skips_existing_git_commit_before_rewriting_file(tmp_path, monkey
     monkeypatch.setattr(update_mod, "get_processed_msts", lambda: {"123"})
     monkeypatch.setattr(update_mod, "mark_processed", lambda mst: None)
     monkeypatch.setattr(update_mod, "set_last_update", lambda d: None)
-    monkeypatch.setattr(update_mod, "_published_candidate", lambda mst, name: mst == "123")
+    monkeypatch.setattr("laws.import_laws._published_or_exact", lambda mst, metadata, *args: mst == "123")
 
     calls = []
 

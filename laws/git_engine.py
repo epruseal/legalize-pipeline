@@ -42,7 +42,6 @@ def head_law_snapshot(file_path: str) -> tuple[tuple[str, str, str], str] | None
             ["git", "show", f"HEAD:{file_path}"],
             cwd=LAW_REPO,
             capture_output=True,
-            text=True,
         )
     except OSError as exc:
         from core.publication import PublicationReadError
@@ -59,7 +58,11 @@ def head_law_snapshot(file_path: str) -> tuple[tuple[str, str, str], str] | None
         if not tree.stdout:
             return None
         raise PublicationReadError("Cannot read law HEAD blob")
-    blob = result.stdout
+    try:
+        blob = result.stdout.decode("utf-8")
+    except UnicodeError as exc:
+        from core.publication import PublicationReadError
+        raise PublicationReadError("Cannot decode law HEAD blob") from exc
     prom = _frontmatter_value(blob, "공포일자")
     mst = _frontmatter_value(blob, "법령MST")
     if prom is None or mst is None:

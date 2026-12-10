@@ -58,10 +58,10 @@ def classify_directories() -> dict:
     }
 
 
-def parse_frontmatter(file_path: Path, *, strict: bool = False) -> dict | None:
+def parse_frontmatter(file_path: Path, *, strict: bool = False, raw: bytes | None = None) -> dict | None:
     """Extract YAML frontmatter from a Markdown file."""
     try:
-        text = file_path.read_text(encoding="utf-8")
+        text = (file_path.read_bytes() if raw is None else raw).decode("utf-8")
     except (OSError, UnicodeError) as e:
         if strict:
             from core.publication import PublicationReadError
@@ -92,7 +92,7 @@ def parse_frontmatter(file_path: Path, *, strict: bool = False) -> dict | None:
         return None
 
 
-def generate(*, strict: bool = False) -> dict:
+def generate(*, strict: bool = False, documents: dict | None = None) -> dict:
     """Scan all law files and generate metadata index.
 
     Returns dict keyed by 법령MST with metadata for each law.
@@ -108,8 +108,10 @@ def generate(*, strict: bool = False) -> dict:
     metadata = {}
     seen_paths: dict[str, str] = {}
 
-    for md_file in sorted(KR_DIR.rglob("*.md")):
-        fm = parse_frontmatter(md_file, strict=strict)
+    paths = documents if documents is not None else KR_DIR.rglob("*.md")
+    for md_file in sorted(paths):
+        fm = parse_frontmatter(md_file, strict=strict,
+                               raw=documents[md_file] if documents is not None else None)
         if fm is None:
             continue
 
@@ -144,7 +146,7 @@ def generate(*, strict: bool = False) -> dict:
     return metadata
 
 
-def count_law_commits() -> int:
+def count_law_commits(*, strict: bool = False) -> int:
     """Count total law-related git commits (commits touching kr/ directory)."""
     try:
         result = subprocess.run(
@@ -153,8 +155,14 @@ def count_law_commits() -> int:
         )
         if result.returncode == 0:
             return len(result.stdout.strip().splitlines())
-    except FileNotFoundError:
+    except OSError as exc:
+        if strict:
+            from core.publication import PublicationReadError
+            raise PublicationReadError("Cannot read law commit statistics") from exc
         logger.warning("git not found, skipping commit count")
+    if strict:
+        from core.publication import PublicationReadError
+        raise PublicationReadError("Cannot read law commit statistics")
     return 0
 
 
@@ -203,7 +211,7 @@ def build_stats(metadata: dict, *, ledgers: dict | None = None) -> dict:
 
     return {
         "total": len(metadata),
-        "amendments": count_law_commits(),
+        "amendments": count_law_commits(strict=ledgers is not None and (LAW_REPO / ".git").exists()),
         "types": dict(type_counts),
         "classifications": {
             "child_only_count": len(dirs["child_only_dirs"]),
@@ -223,19 +231,17 @@ def save_if_published(repo: Path) -> None:
     """Retry metadata finalization when the publication repository has a HEAD."""
     if not (repo / ".git").exists():
         return
-    result = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
-                            capture_output=True, check=False)
-    if result.returncode == 0:
-        _require_metadata_source(repo)
+    from core.publication import source_tip
+    if source_tip(repo):
         save()
 
 
-def _require_metadata_source(repo: Path) -> None:
+def _require_metadata_source(repo: Path) -> dict | None:
     from .import_laws import strict_ledgers, PathCollision
+    from core.publication import source_tip
     strict_ledgers()
     if (repo / ".git").exists():
-        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], capture_output=True)
-        if head.returncode == 0:
+        if source_tip(repo):
             from core.publication import PublicationReadError
             try:
                 listing = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", "HEAD", "--", "kr"], capture_output=True, check=True)
@@ -250,25 +256,29 @@ def _require_metadata_source(repo: Path) -> None:
                 actual = {str(path.relative_to(repo)): path for path in (repo / "kr").rglob("*.md")}
                 if set(actual) != set(tracked):
                     raise PathCollision("Metadata document paths differ from HEAD")
+                documents = {}
                 for relative, path in actual.items():
                     blob = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", tracked[relative]], capture_output=True, check=True)
-                    if path.read_bytes() != blob.stdout:
+                    raw = path.read_bytes()
+                    if raw != blob.stdout:
                         raise PathCollision("Metadata document bytes differ from HEAD")
-                changed = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--name-only", "HEAD", "--", "kr"], capture_output=True, check=True)
-                if any(path.endswith(b".md") for path in changed.stdout.splitlines()):
+                    documents[path] = raw
+                changed = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--name-only", "-z", "HEAD", "--", "kr"], capture_output=True, check=True)
+                if any(path.endswith(b".md") for path in changed.stdout.split(b"\0")):
                     raise PathCollision("Metadata document index differs from HEAD")
+                return documents
             except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
                 raise PublicationReadError("Cannot verify metadata source") from exc
 
 
 def save(metadata: dict | None = None) -> int:
     """Generate and save metadata.json, stats.json, and anomalies.json. Returns count of entries."""
-    _require_metadata_source(LAW_REPO)
+    documents = _require_metadata_source(LAW_REPO)
     from .failures import _load
 
     ledgers = _load(strict=True)
     if metadata is None:
-        metadata = generate(strict=True)
+        metadata = generate(strict=True, documents=documents)
     stats = build_stats(metadata, ledgers=ledgers)
     dirs = classify_directories()
     anomalies = {

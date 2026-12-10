@@ -25,7 +25,7 @@ def _make_metadata(mst_keys: list[str]) -> dict:
 def test_orphans_excludes_on_disk(monkeypatch):
     monkeypatch.setattr("laws.cache.list_cached_msts", lambda: ["1", "2", "3"])
     monkeypatch.setattr("laws.import_laws.cache.list_cached_msts", lambda: ["1", "2", "3"])
-    monkeypatch.setattr("laws.generate_metadata.generate", lambda: _make_metadata(["1"]))
+    monkeypatch.setattr("laws.generate_metadata.generate", lambda **kwargs: _make_metadata(["1"]))
     monkeypatch.setattr("laws.import_laws.get_processed_msts", lambda: set())
 
     detail_mock = MagicMock(side_effect=Exception("no detail"))
@@ -38,7 +38,7 @@ def test_orphans_excludes_on_disk(monkeypatch):
 
 def test_orphans_does_not_trust_processed_without_publication(monkeypatch):
     monkeypatch.setattr("laws.import_laws.cache.list_cached_msts", lambda: ["1", "2"])
-    monkeypatch.setattr("laws.generate_metadata.generate", lambda: _make_metadata([]))
+    monkeypatch.setattr("laws.generate_metadata.generate", lambda **kwargs: _make_metadata([]))
     monkeypatch.setattr("laws.import_laws.get_processed_msts", lambda: {"1"})
 
     detail_mock = MagicMock(side_effect=Exception("no detail"))
@@ -51,7 +51,7 @@ def test_orphans_does_not_trust_processed_without_publication(monkeypatch):
 
 def test_orphans_excludes_failed_msts(monkeypatch, tmp_path):
     monkeypatch.setattr("laws.import_laws.cache.list_cached_msts", lambda: ["1", "2"])
-    monkeypatch.setattr("laws.generate_metadata.generate", lambda: _make_metadata([]))
+    monkeypatch.setattr("laws.generate_metadata.generate", lambda **kwargs: _make_metadata([]))
     monkeypatch.setattr("laws.checkpoint.get_processed_msts", lambda: set())
     failures.mark_failed("2", reason="empty_body", detail="", step="test")
 
@@ -66,7 +66,7 @@ def test_orphans_excludes_failed_msts(monkeypatch, tmp_path):
 
 def test_orphans_excludes_all_three_sets(monkeypatch, tmp_path):
     monkeypatch.setattr("laws.import_laws.cache.list_cached_msts", lambda: ["1", "2", "3", "4"])
-    monkeypatch.setattr("laws.generate_metadata.generate", lambda: _make_metadata(["1"]))
+    monkeypatch.setattr("laws.generate_metadata.generate", lambda **kwargs: _make_metadata(["1"]))
     monkeypatch.setattr("laws.import_laws.get_processed_msts", lambda: {"2"})
     failures.mark_failed("3", reason="api_error", detail="", step="test")
 

@@ -38,7 +38,18 @@ def source_tip(repo: Path) -> str:
     if result.returncode == 0:
         return result.stdout.decode().strip()
     if result.returncode == 1:
-        return ""
+        try:
+            symbolic = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "-q", "HEAD"], capture_output=True, check=True)
+            reference = symbolic.stdout.decode("utf-8").strip()
+            refs = subprocess.run(["git", "-C", str(repo), "for-each-ref", "--format=%(refname)", reference], capture_output=True, check=True)
+            location = subprocess.run(["git", "-C", str(repo), "rev-parse", "--git-path", reference], capture_output=True, check=True)
+            ref_path = Path(location.stdout.decode("utf-8").strip())
+            if not ref_path.is_absolute():
+                ref_path = Path(repo) / ref_path
+            if not refs.stdout and not ref_path.exists() and not refs.stderr:
+                return ""
+        except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+            raise PublicationReadError("Cannot inspect publication reference") from exc
     raise PublicationReadError("Cannot resolve publication HEAD")
 
 

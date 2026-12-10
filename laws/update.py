@@ -354,11 +354,13 @@ def update(
             # A matching MST commit is immutable. Check before resolving paths or
             # rewriting Markdown so duplicate search results cannot leave dirty,
             # uncommitted files behind when commit_law's defensive dedup skips.
-            if not dry_run and _published_candidate(mst, name):
-                from .import_laws import finalize_revision
-                from .import_laws import require_clean_documents
+            detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
+            meta = detail["metadata"]
+            from .import_laws import _published_or_exact
+            if not dry_run and _published_or_exact(mst, meta):
+                from .import_laws import finalize_revision, require_clean_documents
                 require_clean_documents()
-                finalize_revision(mst, law)
+                finalize_revision(mst, meta)
                 logger.info(
                     "  [%s/%s] Commit already exists for MST=%s, skipping",
                     i,
@@ -367,15 +369,24 @@ def update(
                 )
                 continue
 
-            detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
-            meta = detail["metadata"]
             law_type = meta.get("법령구분", "")
-
-            if law_type_filter and law_type_filter != law_type:
-                continue
 
             fetched_name = meta.get("법령명한글", name)
             law_id = meta.get("법령ID", "")
+            file_path = (_current_law_path(fetched_name, law_type, law_id) if law_id
+                         else get_law_path(fetched_name, law_type, law_id))
+            from .converter import revision_value
+            if not dry_run and not (meta.get("법령ID") and revision_value(mst)):
+                exact_path = get_law_path(meta.get("법령명한글", name), law_type, meta.get("법령ID", ""))
+                exact_content = law_to_markdown(detail)
+                if _published_or_exact(mst, meta, exact_path, exact_content):
+                    from .import_laws import finalize_revision, require_clean_documents
+                    require_clean_documents()
+                    finalize_revision(mst, meta)
+                    continue
+            if law_type_filter and law_type_filter != law_type:
+                continue
+
             meta["제개정구분"] = law.get("제개정구분명", meta.get("제개정구분", ""))
             if not meta.get("공포번호"):
                 meta["공포번호"] = law.get("공포번호", "")
@@ -422,7 +433,7 @@ def update(
         except OlderRevision:
             from core.publication import published
             if not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
-                defer_revision(KR_DIR.parent, "laws", mst, meta)
+                defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": file_path})
             continue
         except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
@@ -523,6 +534,8 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+    from core.publication import source_tip
+    initial_tip = source_tip(KR_DIR.parent)
     try:
         committed = update(
             days=args.days,
@@ -537,8 +550,13 @@ def main():
         )
     except PublicationReadError:
         raise
-    except (RecoveryPending, PathCollision, PublicationWriteError):
+    except RecoveryPending:
         if not args.dry_run:
+            from .generate_metadata import save_if_published
+            save_if_published(KR_DIR.parent)
+        raise
+    except (PathCollision, PublicationWriteError):
+        if not args.dry_run and source_tip(KR_DIR.parent) != initial_tip:
             from .generate_metadata import save_if_published
             save_if_published(KR_DIR.parent)
         raise
