@@ -120,17 +120,16 @@ def test_search_api_noop_without_list(monkeypatch):
     search_mock.assert_not_called()
 
 
-def test_search_api_writes_search_miss_on_empty_hits(tmp_path, monkeypatch):
+def test_search_api_defers_search_miss_on_empty_hits(tmp_path, monkeypatch):
     list_file = tmp_path / "names.txt"
     list_file.write_text("민법\n", encoding="utf-8")
 
     search_mock = MagicMock(return_value={"laws": []})
     with patch("laws.import_laws.search_laws", search_mock):
-        _run_search_api_recovery(list_file)
+        diagnostics = _run_search_api_recovery(list_file)
 
-    misses = failures.get_search_misses()
-    assert "민법" in misses
-    assert misses["민법"]["reason"] == "no_hits"
+    assert diagnostics == [("search_misses", "민법", {"reason": "no_hits", "detail": ""})]
+    assert failures.get_search_misses() == {}
     assert failures.get_failed_msts() == {}
 
 
@@ -159,7 +158,8 @@ def test_search_miss_never_lands_in_failed_msts_section(tmp_path, monkeypatch):
 
     search_mock = MagicMock(return_value={"laws": []})
     with patch("laws.import_laws.search_laws", search_mock):
-        _run_search_api_recovery(list_file)
+        diagnostics = _run_search_api_recovery(list_file)
 
+    assert diagnostics[0][0] == "search_misses"
     assert failures.get_failed_msts() == {}
-    assert "민법" in failures.get_search_misses()
+    assert failures.get_search_misses() == {}

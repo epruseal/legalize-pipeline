@@ -19,6 +19,7 @@ import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
+from core.publication import PublicationReadError
 from . import cache
 from .api_client import get_cached_law_detail, get_law_detail, get_law_history, search_laws
 from .checkpoint import get_processed_msts, mark_processed
@@ -81,10 +82,10 @@ def strict_ledgers() -> None:
         load(strict=True)
         _load(strict=True)
     except Exception as exc:
-        raise PublicationWriteError("Cannot read publication ledgers") from exc
+        raise PublicationReadError("Cannot read publication ledgers") from exc
 
 
-def finalize_revision(mst: str) -> None:
+def finalize_revision(mst: str, metadata: dict | None = None) -> None:
     from .failures import clear_failed
     try:
         strict_ledgers()
@@ -99,7 +100,14 @@ def finalize_revision(mst: str) -> None:
             except ValueError:
                 continue
         for key in dict.fromkeys([mst, *aliases]):
-            clear_failed(key, strict=True)
+            evidence = {"law_id": str((metadata or {}).get("법령ID") or ""),
+                        "law_name": (metadata or {}).get("법령명한글") or (metadata or {}).get("법령명") or "",
+                        "alias": str(key) != str(mst)}
+            removed = clear_failed(key, strict=True, evidence=evidence)
+            if key in aliases and not removed:
+                logger.warning("Preserved unverified failure key %s", key)
+    except PublicationReadError:
+        raise
     except Exception as exc:
         raise PublicationWriteError("Cannot finalize published revision") from exc
 
@@ -114,16 +122,18 @@ def require_clean_documents() -> None:
         raise PathCollision("Law documents differ from the publication HEAD")
 
 
-def _commit_revision(file_path, message, date, mst):
+def _commit_revision(file_path, message, date, mst, metadata):
     from core.publication import source_tip
     previous = source_tip(KR_DIR.parent)
     try:
         result = commit_law(file_path, message, date, mst)
+    except PublicationReadError:
+        raise
     except Exception as exc:
         changed = source_tip(KR_DIR.parent) != previous
         raise PublicationWriteError(f"Publication commit failed; HEAD changed={changed}") from exc
     if result:
-        finalize_revision(mst)
+        finalize_revision(mst, metadata)
     return result
 
 
@@ -133,15 +143,15 @@ def _published_or_exact(mst, metadata, file_path=None, content=None):
     if published(KR_DIR.parent, "laws", str(metadata.get("법령ID") or ""), key):
         return True
     if file_path is not None and content is not None:
-        result = subprocess.run(["git", "-C", str(KR_DIR.parent), "show", f"HEAD:{file_path}"], capture_output=True)
-        return result.returncode == 0 and result.stdout == content.encode("utf-8")
+        from .git_engine import head_law_snapshot
+        snapshot = head_law_snapshot(file_path)
+        return snapshot is not None and snapshot[1] == content
     return False
 
 
 def require_monotonic_revision(file_path: str, metadata: dict, mst: str) -> None:
     identity = str(metadata.get("법령ID") or "")
     require_clean_documents()
-    require_path_identity(file_path, identity, _occupied_paths())
     paths = {file_path}
     if identity and KR_DIR.exists():
         from core.publication import document_fields
@@ -156,6 +166,7 @@ def require_monotonic_revision(file_path: str, metadata: dict, mst: str) -> None
                          _as_int(metadata.get("공포번호")), _as_int(mst))
             if candidate < (version[0], _as_int(version[1]), _as_int(version[2])):
                 raise OlderRevision(f"Law rebuild required: MST {mst} predates published MST {version[2]} at {path}")
+    require_path_identity(file_path, identity, _occupied_paths())
     head = head_law_version(file_path)
     if head is None:
         return
@@ -287,11 +298,9 @@ def import_law_with_history(
 
             if _published_or_exact(mst, meta):
                 if not dry_run:
-                    finalize_revision(mst)
+                    require_clean_documents()
+                    finalize_revision(mst, meta)
                 continue
-            if law_type_filter and law_type_filter != law_type_name:
-                continue
-
             fetched_name = meta.get("법령명한글", law_name)
             law_id = meta.get("법령ID", "")
             file_path = get_law_path(fetched_name, law_type_name, law_id)
@@ -308,12 +317,16 @@ def import_law_with_history(
             key = (str(law_id or ""), str(revision_value(mst)), file_path)
             if key in written:
                 continue
-            require_monotonic_revision(file_path, meta, mst)
             content = law_to_markdown(detail)
             if _published_or_exact(mst, meta, file_path, content):
+                written.add(key)
                 if not dry_run:
-                    finalize_revision(mst)
+                    require_clean_documents()
+                    finalize_revision(mst, meta)
                 continue
+            if law_type_filter and law_type_filter != law_type_name:
+                continue
+            require_monotonic_revision(file_path, meta, mst)
             written.add(key)
             if dry_run:
                 if law_id and revision_value(mst):
@@ -328,7 +341,7 @@ def import_law_with_history(
             if not prom_date or len(prom_date) != 10:
                 prom_date = "2000-01-01"
 
-            result = _commit_revision(file_path, commit_msg, prom_date, mst)
+            result = _commit_revision(file_path, commit_msg, prom_date, mst, meta)
             if result:
                 committed += 1
                 logger.info(f"  [{i}/{len(history)}] Committed MST={mst} {prom_date} {amendment}")
@@ -338,7 +351,7 @@ def import_law_with_history(
             if not dry_run and not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
                 defer_revision(KR_DIR.parent, "laws", mst, meta)
             continue
-        except (PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
+        except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
@@ -427,7 +440,7 @@ def import_from_api(
                 successful_names += 1
         except RecoveryPending:
             continue
-        except (PathCollision, PublicationWriteError, AttachmentCacheError, RecoveryStateError):
+        except (PublicationReadError, PathCollision, PublicationWriteError, AttachmentCacheError, RecoveryStateError):
             raise
         except Exception as e:
             logger.error(f"Failed history import for {name}: {e}")
@@ -452,6 +465,7 @@ def import_from_cache(
     dry_run: bool = False,
     only_orphans: bool = False,
     msts_filter: set[str] | None = None,
+    search_diagnostics: list | None = None,
 ) -> int:
     """Import laws from cached raw XML files (no API calls).
 
@@ -464,9 +478,6 @@ def import_from_cache(
 
     if not msts:
         logger.warning("No cached data found. Run fetch_cache.py first.")
-        if not dry_run:
-            require_resolved(KR_DIR.parent)
-        return 0
 
     if not dry_run:
         strict_ledgers()
@@ -482,7 +493,7 @@ def import_from_cache(
         # generate() is keyed by MST, so keys ARE the on-disk MSTs
         on_disk = set(_gen_metadata().keys())
         processed = get_processed_msts()
-        failed = set(get_failed_msts().keys())
+        failed = set(get_failed_msts(strict=True).keys())
         before = len(msts)
         msts = sorted(set(msts) - on_disk - failed)
         logger.info(
@@ -496,6 +507,7 @@ def import_from_cache(
 
     # Parse metadata from each cached XML to sort by date
     entries: list[tuple[str, dict]] = []
+    parse_failures = []
     selected_msts = set(msts)
     if not dry_run:
         strict_ledgers()
@@ -508,11 +520,7 @@ def import_from_cache(
             if dry_run or mst not in selected_msts:
                 logger.warning("Cache planning parse failed for MST %s", mst)
                 continue
-            strict_ledgers()
-            from .failures import log_failure, classify, mark_failed
-            log_failure("import_from_cache.parse", str(mst), "", e)
-            mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
-                        step="import_from_cache.parse", law_name="")
+            parse_failures.append((mst, e))
 
     # Sort by (공포일자, 법령명, 공포번호, MST) to match compiler canonical ordering.
     entries.sort(key=lambda x: entry_sort_key(
@@ -524,14 +532,30 @@ def import_from_cache(
 
     planned_paths = plan_current_law_paths(entries, occupied=_occupied_paths())
     from core.publication import published
+    require_clean_documents()
     if not dry_run:
+        from . import failures
+        strict_ledgers()
+        publication_evidence = {}
         for mst, detail in entries:
             meta = detail["metadata"]
-            if _published_or_exact(mst, meta):
-                finalize_revision(mst)
-            elif not (meta.get("법령ID") and revision_value(mst)) and head_law_version(planned_paths[mst]) is not None:
-                if _published_or_exact(mst, meta, planned_paths[mst], law_to_markdown(detail)):
-                    finalize_revision(mst)
+            complete = _published_or_exact(mst, meta)
+            if not complete and not (meta.get("법령ID") and revision_value(mst)):
+                if head_law_version(planned_paths[mst]) is not None:
+                    complete = _published_or_exact(mst, meta, planned_paths[mst], law_to_markdown(detail))
+            publication_evidence[mst] = complete
+        for mst, exc in parse_failures:
+            failures.log_failure("import_from_cache.parse", str(mst), "", exc)
+            failures.mark_failed(mst=str(mst), reason=failures.classify(exc), detail=str(exc),
+                                 step="import_from_cache.parse", law_name="")
+        for section, key, values in search_diagnostics or []:
+            if section == "search_misses":
+                failures.mark_search_miss(key, **values)
+            else:
+                failures.mark_failed(key, **values)
+        for mst, detail in entries:
+            if publication_evidence[mst]:
+                finalize_revision(mst, detail["metadata"])
     entries = [(mst, detail) for mst, detail in entries
                if mst in selected_msts and (not law_type_filter or detail["metadata"].get("법령구분") == law_type_filter)]
     logger.info(f"Importing {len(entries)} laws from cache")
@@ -555,19 +579,21 @@ def import_from_cache(
             abs_path = KR_DIR.parent / file_path
             prom_date = format_date(meta.get("공포일자", ""))
 
-            key = (str(law_id or ""), mst, file_path)
+            key = (str(law_id or ""), str(revision_value(mst)), file_path)
             if key in written:
                 continue
             if _published_or_exact(mst, meta):
+                written.add(key)
                 if not dry_run:
-                    finalize_revision(mst)
+                    finalize_revision(mst, meta)
                 continue
-            require_monotonic_revision(file_path, meta, mst)
             content = law_to_markdown(detail)
             if _published_or_exact(mst, meta, file_path, content):
+                written.add(key)
                 if not dry_run:
-                    finalize_revision(mst)
+                    finalize_revision(mst, meta)
                 continue
+            require_monotonic_revision(file_path, meta, mst)
             if dry_run:
                 written.add(key)
                 if law_id and revision_value(mst):
@@ -582,7 +608,7 @@ def import_from_cache(
             if not prom_date or len(prom_date) != 10:
                 prom_date = "2000-01-01"
 
-            result = _commit_revision(file_path, commit_msg, prom_date, mst)
+            result = _commit_revision(file_path, commit_msg, prom_date, mst, meta)
             if result:
                 committed += 1
                 logger.info(f"  [{i}/{len(entries)}] Committed MST={mst} {prom_date} {law_name}")
@@ -592,7 +618,7 @@ def import_from_cache(
             if not dry_run and not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
                 defer_revision(KR_DIR.parent, "laws", mst, meta)
             continue
-        except (PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
+        except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
@@ -737,15 +763,16 @@ def import_from_csv(
     path_entries = [(law["법령MST"], {"metadata": {**law, "법령명한글": law["법령명"], "법령구분": law["법령구분명"]}}) for law in laws]
     planned_paths = plan_current_law_paths(path_entries, occupied=_occupied_paths())
     from core.publication import published
+    require_clean_documents()
     if not dry_run:
         strict_ledgers()
         for law in laws:
             mst = law["법령MST"]
             if _published_or_exact(mst, law):
-                finalize_revision(law["_original_mst"])
+                finalize_revision(law["_original_mst"], law)
             elif not (law.get("법령ID") and revision_value(mst)) and head_law_version(planned_paths[mst]) is not None:
                 if _published_or_exact(mst, law, planned_paths[mst], build_csv_markdown(law)):
-                    finalize_revision(law["_original_mst"])
+                    finalize_revision(law["_original_mst"], law)
     laws = [law for law in laws if not law_type_filter or law["법령구분명"] == law_type_filter]
     committed = 0
     previewed, written = set(), set()
@@ -765,14 +792,16 @@ def import_from_csv(
             if key in written:
                 continue
             if _published_or_exact(mst, law):
+                written.add(key)
                 if not dry_run:
-                    finalize_revision(law["_original_mst"])
+                    finalize_revision(law["_original_mst"], law)
                 continue
             require_monotonic_revision(file_path, law, mst)
             content = build_csv_markdown(law)
             if _published_or_exact(mst, law, file_path, content):
+                written.add(key)
                 if not dry_run:
-                    finalize_revision(law["_original_mst"])
+                    finalize_revision(law["_original_mst"], law)
                 continue
             written.add(key)
             if dry_run:
@@ -788,16 +817,16 @@ def import_from_csv(
             if not date or len(date) != 10:
                 date = "2000-01-01"
 
-            if _commit_revision(file_path, commit_msg, date, mst):
+            if _commit_revision(file_path, commit_msg, date, mst, law):
                 committed += 1
                 if law["_original_mst"] != mst:
-                    finalize_revision(law["_original_mst"])
+                    finalize_revision(law["_original_mst"], law)
         except OlderRevision:
             from core.publication import published
             if not dry_run and not published(KR_DIR.parent, "laws", str(law.get("법령ID") or ""), mst):
                 defer_revision(KR_DIR.parent, "laws", mst, law)
             continue
-        except (PathCollision, PublicationWriteError, RebuildRequired, RecoveryStateError):
+        except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, RecoveryStateError):
             raise
         except ValueError as e:  # empty body (P1)
             if dry_run:
@@ -838,16 +867,17 @@ def import_from_csv(
 # Search API recovery helper (BLOCK-5)
 # ---------------------------------------------------------------------------
 
-def _run_search_api_recovery(list_path: Path | None, *, dry_run: bool = False) -> None:
+def _run_search_api_recovery(list_path: Path | None, *, dry_run: bool = False) -> list:
     """BLOCK-5: operator-supplied list; no-op if absent."""
     from . import failures
     from .reverse_index import resolve_canonical_mst
+    diagnostics = []
     if dry_run:
         logger.info("Dry-run skips search recovery cache publication")
-        return
+        return diagnostics
     if not list_path:
         logger.warning("search_api_noop_no_list: pass --missing-laws-list <path>")
-        return
+        return diagnostics
     names = [line.strip() for line in list_path.read_text(encoding="utf-8").splitlines()
              if line.strip() and not line.startswith("#")]
     logger.info(f"search_api_recovery: {len(names)} names to resolve")
@@ -855,25 +885,25 @@ def _run_search_api_recovery(list_path: Path | None, *, dry_run: bool = False) -
         try:
             hits = search_laws(query=name)["laws"]
         except Exception as e:
-            failures.mark_search_miss(name, reason="search_error", detail=str(e))
+            diagnostics.append(("search_misses", name, {"reason": "search_error", "detail": str(e)}))
             continue
         if not hits:
-            failures.mark_search_miss(name, reason="no_hits", detail="")
+            diagnostics.append(("search_misses", name, {"reason": "no_hits", "detail": ""}))
             continue
         mst = resolve_canonical_mst(name, hits)
         if not mst:
-            failures.mark_search_miss(name, reason="unresolved_canonical",
-                                      detail=f"candidates={len(hits)}")
+            diagnostics.append(("search_misses", name, {"reason": "unresolved_canonical",
+                                                       "detail": f"candidates={len(hits)}"}))
             continue
         try:
             get_law_detail(mst)  # write-through to cache via api_client
             logger.info(f"search_api_recovery: cached {name} -> MST {mst}")
         except Exception as e:
-            strict_ledgers()
-            from .failures import log_failure, classify, mark_failed
-            log_failure("search_api_recovery", mst, name, e)
-            mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
-                        step="search_api_recovery", law_name=name)
+            diagnostics.append(("failed_msts", str(mst), {
+                "reason": failures.classify(e), "detail": str(e),
+                "step": "search_api_recovery", "law_name": name,
+            }))
+    return diagnostics
 
 
 # ---------------------------------------------------------------------------
@@ -904,14 +934,16 @@ def main():
 
     try:
         if args.from_cache:
+            search_diagnostics = []
             if args.search_api:
-                _run_search_api_recovery(args.missing_laws_list, dry_run=args.dry_run)
+                search_diagnostics = _run_search_api_recovery(args.missing_laws_list, dry_run=args.dry_run)
             msts_filter = None
             if args.msts_list:
                 msts_filter = _read_msts_filter(args.msts_list)
             committed = import_from_cache(args.law_type, args.limit, args.dry_run,
                                           only_orphans=args.only_orphans,
-                                          msts_filter=msts_filter)
+                                          msts_filter=msts_filter,
+                                          search_diagnostics=search_diagnostics)
         elif args.csv:
             committed = import_from_csv(args.csv, args.law_type, args.limit, args.dry_run)
         elif args.law_name:
@@ -922,6 +954,8 @@ def main():
         else:
             logger.error("No API key (LAW_OC) set and no --csv provided. Cannot import.")
             sys.exit(1)
+    except PublicationReadError:
+        raise
     except (RecoveryPending, PathCollision, PublicationWriteError):
         if not args.dry_run:
             from .generate_metadata import save_if_published

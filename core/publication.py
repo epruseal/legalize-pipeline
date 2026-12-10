@@ -7,6 +7,10 @@ import subprocess
 
 import yaml
 
+class PublicationReadError(RuntimeError):
+    """Publication evidence cannot be read safely."""
+
+
 _ZERO = b"0" * 40
 _KEYS = {"laws": ("법령ID", "법령MST"), "admrules": ("행정규칙ID", "행정규칙일련번호")}
 
@@ -27,8 +31,15 @@ def document_fields(raw: bytes) -> dict:
 def source_tip(repo: Path) -> str:
     if not (Path(repo) / ".git").exists():
         return ""
-    result = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], capture_output=True)
-    return result.stdout.decode().strip() if result.returncode == 0 else ""
+    try:
+        result = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "HEAD"], capture_output=True)
+    except OSError as exc:
+        raise PublicationReadError("Cannot read publication HEAD") from exc
+    if result.returncode == 0:
+        return result.stdout.decode().strip()
+    if result.returncode == 1:
+        return ""
+    raise PublicationReadError("Cannot resolve publication HEAD")
 
 
 def _corpus(path: bytes) -> str | None:
@@ -281,6 +292,9 @@ def published(repo: Path, corpus: str, identity: str, revision: str) -> bool:
     tip = source_tip(repo)
     state = _SESSION_RECORDS.get(key)
     if state is None or state.tip != tip:
-        state = _publications(key, tip)
+        try:
+            state = _publications(key, tip)
+        except Exception as exc:
+            raise PublicationReadError("Cannot read publication evidence") from exc
         _SESSION_RECORDS[key] = state
     return (corpus, str(identity), str(revision)) in state.records

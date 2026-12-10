@@ -40,6 +40,12 @@ def defer_revision(repo: Path, corpus: str, serial: str, metadata: dict) -> None
         with path.with_suffix(path.suffix + ".lock").open("a") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             revisions = pending(repo)
+            existing = revisions.get(f"{corpus}:{serial}")
+            if existing:
+                previous = existing.get("metadata", {})
+                identity_fields = ("법령ID", "자치법규ID", "행정규칙ID", "path", "법령명한글", "법령명", "법령구분")
+                if any(str(previous.get(key) or "") != str(metadata.get(key) or "") for key in identity_fields):
+                    raise RecoveryStateError(f"Conflicting pending revision: {corpus}/{serial}")
             revisions[f"{corpus}:{serial}"] = {
                 "corpus": corpus, "serial": str(serial), "reason": "older_revision",
                 "metadata": metadata,

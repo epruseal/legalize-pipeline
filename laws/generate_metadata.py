@@ -58,11 +58,14 @@ def classify_directories() -> dict:
     }
 
 
-def parse_frontmatter(file_path: Path) -> dict | None:
+def parse_frontmatter(file_path: Path, *, strict: bool = False) -> dict | None:
     """Extract YAML frontmatter from a Markdown file."""
     try:
         text = file_path.read_text(encoding="utf-8")
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
+        if strict:
+            from core.publication import PublicationReadError
+            raise PublicationReadError("Cannot read metadata document") from e
         logger.warning(f"Cannot read {file_path}: {e}")
         return None
 
@@ -71,16 +74,25 @@ def parse_frontmatter(file_path: Path) -> dict | None:
 
     try:
         yaml_str, _body = text.removeprefix("---\n").split("\n---\n", 1)
-    except ValueError:
+    except ValueError as exc:
+        if strict:
+            from core.publication import PublicationReadError
+            raise PublicationReadError("Invalid metadata frontmatter") from exc
         return None
     try:
-        return yaml.safe_load(yaml_str)
+        value = yaml.safe_load(yaml_str)
+        if value is not None and not isinstance(value, dict):
+            raise yaml.YAMLError("Frontmatter must contain an object")
+        return value
     except yaml.YAMLError as e:
+        if strict:
+            from core.publication import PublicationReadError
+            raise PublicationReadError("Invalid metadata YAML") from e
         logger.warning(f"Invalid YAML in {file_path}: {e}")
         return None
 
 
-def generate() -> dict:
+def generate(*, strict: bool = False) -> dict:
     """Scan all law files and generate metadata index.
 
     Returns dict keyed by 법령MST with metadata for each law.
@@ -97,7 +109,7 @@ def generate() -> dict:
     seen_paths: dict[str, str] = {}
 
     for md_file in sorted(KR_DIR.rglob("*.md")):
-        fm = parse_frontmatter(md_file)
+        fm = parse_frontmatter(md_file, strict=strict)
         if fm is None:
             continue
 
@@ -176,7 +188,7 @@ def _count_missing_parent_with_child(child_only_dirs: list[str]) -> int:
     return missing
 
 
-def build_stats(metadata: dict) -> dict:
+def build_stats(metadata: dict, *, ledgers: dict | None = None) -> dict:
     """Build summary statistics from metadata."""
     from collections import Counter
 
@@ -184,8 +196,8 @@ def build_stats(metadata: dict) -> dict:
 
     type_counts = Counter(m.get("법령구분", "") for m in metadata.values())
     dirs = classify_directories()
-    failed = get_failed_msts()
-    misses = get_search_misses()
+    failed = ledgers["failed_msts"] if ledgers is not None else get_failed_msts()
+    misses = ledgers["search_misses"] if ledgers is not None else get_search_misses()
     empty_history_accepted, empty_body_accepted = _count_recovery_classifications(failed)
     missing_parent_with_child = _count_missing_parent_with_child(dirs["child_only_dirs"])
 
@@ -224,44 +236,56 @@ def _require_metadata_source(repo: Path) -> None:
     if (repo / ".git").exists():
         head = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], capture_output=True)
         if head.returncode == 0:
-            status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all", "--", "kr"],
-                                    capture_output=True, check=True)
-            if status.stdout:
-                raise PathCollision("Metadata documents differ from the publication HEAD")
+            from core.publication import PublicationReadError
+            try:
+                listing = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", "HEAD", "--", "kr"], capture_output=True, check=True)
+                tracked = {}
+                for record in listing.stdout.split(b"\0"):
+                    if not record:
+                        continue
+                    header, name = record.split(b"\t", 1)
+                    relative = name.decode("utf-8")
+                    if relative.endswith(".md"):
+                        tracked[relative] = header.split()[2].decode()
+                actual = {str(path.relative_to(repo)): path for path in (repo / "kr").rglob("*.md")}
+                if set(actual) != set(tracked):
+                    raise PathCollision("Metadata document paths differ from HEAD")
+                for relative, path in actual.items():
+                    blob = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", tracked[relative]], capture_output=True, check=True)
+                    if path.read_bytes() != blob.stdout:
+                        raise PathCollision("Metadata document bytes differ from HEAD")
+                changed = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--name-only", "HEAD", "--", "kr"], capture_output=True, check=True)
+                if any(path.endswith(b".md") for path in changed.stdout.splitlines()):
+                    raise PathCollision("Metadata document index differs from HEAD")
+            except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+                raise PublicationReadError("Cannot verify metadata source") from exc
 
 
 def save(metadata: dict | None = None) -> int:
     """Generate and save metadata.json, stats.json, and anomalies.json. Returns count of entries."""
     _require_metadata_source(LAW_REPO)
+    from .failures import _load
+
+    ledgers = _load(strict=True)
     if metadata is None:
-        metadata = generate()
-
-    METADATA_FILE.write_text(
-        json.dumps(metadata, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-    stats = build_stats(metadata)
-    STATS_FILE.write_text(
-        json.dumps(stats, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-    from .failures import get_failed_msts, get_search_misses
-
+        metadata = generate(strict=True)
+    stats = build_stats(metadata, ledgers=ledgers)
     dirs = classify_directories()
     anomalies = {
         "schema_version": 1,
         "child_only_dirs": dirs["child_only_dirs"],
-        "failed_msts": [{"mst": k, **v} for k, v in get_failed_msts().items()],
-        "search_misses": [{"name": k, **v} for k, v in get_search_misses().items()],
+        "failed_msts": [{"mst": k, **v} for k, v in ledgers["failed_msts"].items()],
+        "search_misses": [{"name": k, **v} for k, v in ledgers["search_misses"].items()],
         "quarantined_stale": dirs["quarantined_stale"],
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
-    ANOMALIES_FILE.write_text(
-        json.dumps(anomalies, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    outputs = [
+        (METADATA_FILE, json.dumps(metadata, ensure_ascii=False, indent=2)),
+        (STATS_FILE, json.dumps(stats, ensure_ascii=False, indent=2)),
+        (ANOMALIES_FILE, json.dumps(anomalies, ensure_ascii=False, indent=2)),
+    ]
+    for path, content in outputs:
+        path.write_text(content, encoding="utf-8")
 
     logger.info(f"Generated metadata.json with {len(metadata)} entries")
     logger.info(f"Generated stats.json: {stats}")

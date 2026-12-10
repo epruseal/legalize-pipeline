@@ -35,6 +35,8 @@ def head_law_snapshot(file_path: str) -> tuple[tuple[str, str, str], str] | None
     ones, and a stray quote sorts below every digit — which would silently
     park the HEAD baseline at the bottom and defeat the regression guard.
     """
+    if not (LAW_REPO / ".git").exists():
+        return None
     try:
         result = subprocess.run(
             ["git", "show", f"HEAD:{file_path}"],
@@ -42,11 +44,21 @@ def head_law_snapshot(file_path: str) -> tuple[tuple[str, str, str], str] | None
             capture_output=True,
             text=True,
         )
-    except OSError:
-        # Tests and first-run imports may not have a materialized law repo yet.
-        return None
+    except OSError as exc:
+        from core.publication import PublicationReadError
+        raise PublicationReadError("Cannot read law HEAD") from exc
     if result.returncode != 0:
-        return None
+        from core.publication import PublicationReadError, source_tip
+        if not source_tip(LAW_REPO):
+            return None
+        try:
+            tree = subprocess.run(["git", "ls-tree", "-z", "HEAD", "--", file_path],
+                                  cwd=LAW_REPO, capture_output=True, check=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise PublicationReadError("Cannot inspect law HEAD tree") from exc
+        if not tree.stdout:
+            return None
+        raise PublicationReadError("Cannot read law HEAD blob")
     blob = result.stdout
     prom = _frontmatter_value(blob, "공포일자")
     mst = _frontmatter_value(blob, "법령MST")

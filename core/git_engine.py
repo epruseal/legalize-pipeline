@@ -155,7 +155,11 @@ def commit_with_historical_date(
             env=env,
         )
         logger.info("Committed empty revision date=%s", env["GIT_AUTHOR_DATE"])
-        remember_commit(repo_dir, previous_tip, rel_paths, message)
+        try:
+            remember_commit(repo_dir, previous_tip, rel_paths, message)
+        except Exception as exc:
+            from .publication import PublicationReadError
+            raise PublicationReadError("Cannot read evidence after publication") from exc
         return True
 
     if existing_paths:
@@ -180,5 +184,9 @@ def commit_with_historical_date(
         env=env,
     )
     logger.info("Committed %s date=%s", ", ".join(str(p) for p in rel_paths), env["GIT_AUTHOR_DATE"])
-    remember_commit(repo_dir, previous_tip, rel_paths, message)
+    try:
+        remember_commit(repo_dir, previous_tip, rel_paths, message)
+    except Exception as exc:
+        from .publication import PublicationReadError
+        raise PublicationReadError("Cannot read evidence after publication") from exc
     return True

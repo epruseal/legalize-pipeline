@@ -121,12 +121,12 @@ _by_id: dict[str, str] = {}
 
 
 class PathCollision(RuntimeError):
-    """The selected path belongs to another law."""
+    """The selected document state prevents a safe write."""
 
 
 def require_path_identity(path: str, identity: str, occupied: dict[str, str]) -> None:
     existing = occupied.get(path)
-    if existing and identity and existing != str(identity):
+    if existing and existing != str(identity):
         raise PathCollision(f"Law path collision: {path}")
 
 
@@ -170,6 +170,8 @@ def get_law_path(law_name: str, law_type: str, law_id: str = "") -> str:
             _by_id[law_id] = path
         return path
 
+    if not law_id:
+        return path
     # Genuine collision: a *different* law already holds this canonical path.
     qualified = f"kr/{group}/{filename}({law_type}).md"
     require_path_identity(qualified, law_id, _assigned_paths)

@@ -3,6 +3,7 @@
 import json
 import logging
 import threading
+from core.publication import PublicationReadError
 
 from .config import CACHE_ROOT
 
@@ -19,14 +20,15 @@ def load(*, strict: bool = False) -> dict:
     try:
         data = json.loads(CHECKPOINT_FILE.read_text(encoding="utf-8"))
         if strict and (not isinstance(data, dict) or not isinstance(data.get("processed_msts", []), list)
-                       or any(not isinstance(item, str) for item in data.get("processed_msts", []))):
+                       or any(not isinstance(item, str) for item in data.get("processed_msts", []))
+                       or not isinstance(data.get("last_update", ""), str)):
             raise ValueError("Invalid checkpoint structure")
         return data
     except FileNotFoundError:
         return {}
-    except (json.JSONDecodeError, OSError) as e:
+    except (ValueError, UnicodeError, OSError) as e:
         if strict:
-            raise
+            raise PublicationReadError("Cannot read checkpoint") from e
         logger.warning(f"Failed to load checkpoint: {e}")
         return {}
 
@@ -43,19 +45,20 @@ def _write(data: dict) -> None:
 def save(data: dict) -> None:
     """Save checkpoint data."""
     with _LOCK:
+        load(strict=True)
         _write(data)
 
 
 def get_processed_msts() -> set[str]:
     """Get set of already-processed 법령MST values."""
-    data = load()
+    data = load(strict=True)
     return set(data.get("processed_msts", []))
 
 
 def mark_processed(mst: str, *, strict: bool = False) -> None:
     """Mark a 법령MST as processed."""
     with _LOCK:
-        data = load(strict=strict)
+        data = load(strict=True)
         processed = set(data.get("processed_msts", []))
         processed.add(str(mst))
         data["processed_msts"] = sorted(processed)
@@ -65,11 +68,11 @@ def mark_processed(mst: str, *, strict: bool = False) -> None:
 def set_last_update(date: str) -> None:
     """Set the last update date for incremental updates."""
     with _LOCK:
-        data = load()
+        data = load(strict=True)
         data["last_update"] = date
         _write(data)
 
 
 def get_last_update() -> str:
     """Get the last update date. Returns empty string if not set."""
-    return load().get("last_update", "")
+    return load(strict=True).get("last_update", "")

@@ -36,6 +36,7 @@ from .git_engine import commit_law
 from core.git_engine import commit_exists
 from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, require_monotonic_revision
 from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
+from core.publication import PublicationReadError
 
 logger = logging.getLogger(__name__)
 
@@ -355,7 +356,9 @@ def update(
             # uncommitted files behind when commit_law's defensive dedup skips.
             if not dry_run and _published_candidate(mst, name):
                 from .import_laws import finalize_revision
-                finalize_revision(mst)
+                from .import_laws import require_clean_documents
+                require_clean_documents()
+                finalize_revision(mst, law)
                 logger.info(
                     "  [%s/%s] Commit already exists for MST=%s, skipping",
                     i,
@@ -406,11 +409,13 @@ def update(
                     file_path, commit_msg, prom_date, mst,
                     skip_dedup=False, extra_paths=extra_commit_paths,
                 )
+            except PublicationReadError:
+                raise
             except Exception as exc:
                 raise PublicationWriteError("Publication commit failed") from exc
             if result:
                 from .import_laws import finalize_revision
-                finalize_revision(mst)
+                finalize_revision(mst, meta)
                 committed += 1
                 logger.info(f"  [{i}/{len(new_laws)}] Committed MST={mst} {prom_date} {fetched_name}")
 
@@ -419,7 +424,7 @@ def update(
             if not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
                 defer_revision(KR_DIR.parent, "laws", mst, meta)
             continue
-        except (PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
+        except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
@@ -530,6 +535,8 @@ def main():
             cache_backfill_recent_days=args.cache_backfill_recent_days,
             attachment_preparation=attachment_preparation,
         )
+    except PublicationReadError:
+        raise
     except (RecoveryPending, PathCollision, PublicationWriteError):
         if not args.dry_run:
             from .generate_metadata import save_if_published
