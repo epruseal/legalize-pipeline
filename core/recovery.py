@@ -34,9 +34,13 @@ def pending(repo: Path) -> dict:
                 raise ValueError("invalid pending revision")
             if any(not isinstance(record.get(field), str) for field in ("corpus", "serial", "reason")):
                 raise ValueError("invalid pending fields")
-            if any(field in record["metadata"] and not isinstance(record["metadata"][field], (str, int))
-                   for field in ("법령ID", "자치법규ID", "행정규칙ID", "path")):
-                raise ValueError("invalid pending metadata")
+            metadata = record["metadata"]
+            if any(field in metadata and not isinstance(metadata[field], str)
+                   for field in ("path", "법령명한글", "법령명", "법령구분", "법령구분명")):
+                raise ValueError("invalid pending text")
+            if any(field in metadata and type(metadata[field]) not in (str, int)
+                   for field in ("법령ID", "자치법규ID", "행정규칙ID")):
+                raise ValueError("invalid pending identity")
         return data["revisions"]
     except (OSError, ValueError) as exc:
         raise RecoveryStateError(f"Cannot read recovery ledger: {path}") from exc

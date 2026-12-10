@@ -224,6 +224,8 @@ def update(
     attachment_preparation: PreparationOptions | None = None,
 ) -> int:
     """Query API for recently amended laws and import their latest versions."""
+    from core.recovery import pending
+    pending(KR_DIR.parent)
     if not LAW_API_KEY:
         logger.error("No API key (LAW_OC) configured. Cannot update.")
         if not dry_run:

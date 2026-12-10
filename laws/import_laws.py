@@ -18,7 +18,7 @@ from pathlib import Path
 import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
-from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
+from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, pending, require_resolved
 from core.publication import PublicationReadError
 from . import cache
 from .api_client import get_cached_law_detail, get_law_detail, get_law_history, search_laws
@@ -154,7 +154,6 @@ def _published_or_exact(mst, metadata, file_path=None, content=None):
 
 def prepare_revision(mst, metadata, file_path, selected, render):
     """Read candidate evidence before callers change publication state."""
-    from core.recovery import pending
     pending(KR_DIR.parent)
     require_clean_documents()
     occupied = _occupied_paths()
@@ -292,6 +291,7 @@ def import_law_with_history(
 
     Returns count of committed versions.
     """
+    pending(KR_DIR.parent)
     if not dry_run:
         strict_ledgers()
     from .converter import _assigned_paths
@@ -495,6 +495,7 @@ def import_from_cache(
     Reads all cached detail XMLs from .cache/detail/, parses them,
     converts to Markdown, and commits with historical dates.
     """
+    pending(KR_DIR.parent)
     reset_path_registry()
     msts = cache.list_cached_msts()
     logger.info(f"Found {len(msts)} cached detail files")
@@ -556,9 +557,7 @@ def import_from_cache(
     planned_paths = plan_current_law_paths(entries, occupied=_occupied_paths())
     from core.publication import published
     require_clean_documents()
-    from core.publication import source_tip
     prepared = {}
-    prepared_tip = source_tip(KR_DIR.parent)
     for mst, detail in entries:
         meta = detail["metadata"]
         selected = mst in selected_msts and (not law_type_filter or meta.get("법령구분") == law_type_filter)
@@ -607,10 +606,7 @@ def import_from_cache(
             key = (str(law_id or ""), str(revision_value(mst)), file_path)
             if key in written:
                 continue
-            result = prepared[mst] if source_tip(KR_DIR.parent) == prepared_tip else None
-            if result is None:
-                result = prepare_revision(mst, meta, file_path, True, lambda: law_to_markdown(detail))
-            complete, content = result
+            complete, content = prepare_revision(mst, meta, file_path, True, lambda: law_to_markdown(detail))
             if complete:
                 written.add(key)
                 if not dry_run:
@@ -767,6 +763,7 @@ def import_from_csv(
     dry_run: bool = False,
 ) -> int:
     """Import from CSV fallback. Returns committed count."""
+    pending(KR_DIR.parent)
     reset_path_registry()
     laws = parse_csv(csv_path)
     logger.info(f"Loaded {len(laws)} laws from CSV")
@@ -788,8 +785,6 @@ def import_from_csv(
     planned_paths = plan_current_law_paths(path_entries, occupied=_occupied_paths())
     from core.publication import published
     require_clean_documents()
-    from core.publication import source_tip
-    prepared_tip = source_tip(KR_DIR.parent)
     prepared = {}
     for law in laws:
         mst = law["법령MST"]
@@ -822,10 +817,7 @@ def import_from_csv(
             key = (str(law.get("법령ID") or ""), mst, file_path)
             if key in written:
                 continue
-            result = prepared[id(law)] if source_tip(KR_DIR.parent) == prepared_tip else None
-            if result is None:
-                result = prepare_revision(law["_original_mst"], law, file_path, True, lambda: build_csv_markdown(law))
-            complete, content = result
+            complete, content = prepare_revision(law["_original_mst"], law, file_path, True, lambda: build_csv_markdown(law))
             if complete:
                 written.add(key)
                 if not dry_run:
