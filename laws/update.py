@@ -127,6 +127,7 @@ def _resolve_write_path_for_law(
     metadata: dict | None = None,
     mst: str = "",
     attachment_preparation: PreparationOptions | None = None,
+    selected_path: str | None = None,
 ) -> tuple[str, list[str]]:
     """Return write path and extra paths needed to commit path migration.
 
@@ -137,7 +138,7 @@ def _resolve_write_path_for_law(
     """
 
     existing_path = _find_existing_path_for_law_id(law_name, law_type, law_id) if law_id else None
-    current_path = _current_law_path(law_name, law_type, law_id) if law_id else get_law_path(law_name, law_type, law_id)
+    current_path = selected_path or (_current_law_path(law_name, law_type, law_id) if law_id else get_law_path(law_name, law_type, law_id))
     if metadata is not None and not dry_run:
         for protected in dict.fromkeys([current_path, *([existing_path] if existing_path else [])]):
             require_monotonic_revision(protected, metadata, mst)
@@ -333,7 +334,7 @@ def update(
     # Checkpoints are only a cursor for the search window. Commit existence
     # must come from Git so a freshly cloned/generated result repo converges
     # even if the local checkpoint is stale or ahead.
-    new_laws = [law for law in all_laws if law["법령일련번호"]]
+    new_laws = list(all_laws)
     new_laws.sort(key=lambda x: entry_sort_key(
         x.get("공포일자", ""),
         x.get("법령명한글", ""),
@@ -373,23 +374,23 @@ def update(
 
             fetched_name = meta.get("법령명한글", name)
             law_id = meta.get("법령ID", "")
-            file_path = (_current_law_path(fetched_name, law_type, law_id) if law_id
-                         else get_law_path(fetched_name, law_type, law_id))
-            from .converter import revision_value
-            if not dry_run and not (meta.get("법령ID") and revision_value(mst)):
-                exact_path = get_law_path(meta.get("법령명한글", name), law_type, meta.get("법령ID", ""))
-                exact_content = law_to_markdown(detail)
-                if _published_or_exact(mst, meta, exact_path, exact_content):
-                    from .import_laws import finalize_revision, require_clean_documents
-                    require_clean_documents()
-                    finalize_revision(mst, meta)
-                    continue
-            if law_type_filter and law_type_filter != law_type:
-                continue
-
             meta["제개정구분"] = law.get("제개정구분명", meta.get("제개정구분", ""))
             if not meta.get("공포번호"):
                 meta["공포번호"] = law.get("공포번호", "")
+            file_path = (_current_law_path(fetched_name, law_type, law_id) if law_id
+                         else get_law_path(fetched_name, law_type, law_id))
+            require_monotonic_revision(file_path, meta, mst)
+            selected_type = not law_type_filter or law_type_filter == law_type
+            if selected_type and attachment_preparation is not None and not dry_run:
+                prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation)
+            content = law_to_markdown(detail)
+            if not dry_run and _published_or_exact(mst, meta, file_path, content):
+                from .import_laws import finalize_revision
+                finalize_revision(mst, meta)
+                continue
+            if law_type_filter and law_type_filter != law_type:
+                continue
+
             file_path, extra_commit_paths = _resolve_write_path_for_law(
                 fetched_name,
                 law_type,
@@ -397,7 +398,8 @@ def update(
                 dry_run=dry_run,
                 metadata=meta,
                 mst=mst,
-                attachment_preparation=attachment_preparation,
+                attachment_preparation=None,
+                selected_path=file_path,
             )
             abs_path = KR_DIR.parent / file_path
 
@@ -407,7 +409,6 @@ def update(
                 logger.info(f"  [{i}/{len(new_laws)}] [DRY-RUN] MST={mst} {prom_date} {fetched_name} -> {file_path}")
                 continue
 
-            content = law_to_markdown(detail)
             abs_path.parent.mkdir(parents=True, exist_ok=True)
             abs_path.write_text(content, encoding="utf-8")
 

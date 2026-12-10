@@ -33,7 +33,7 @@ def pending(repo: Path) -> dict:
         raise RecoveryStateError(f"Cannot read recovery ledger: {path}") from exc
 
 
-def defer_revision(repo: Path, corpus: str, serial: str, metadata: dict) -> None:
+def defer_revision(repo: Path, corpus: str, serial: str, metadata: dict, *, check_only: bool = False) -> None:
     path = ledger_path(repo)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,6 +46,8 @@ def defer_revision(repo: Path, corpus: str, serial: str, metadata: dict) -> None
                 identity_fields = ("법령ID", "자치법규ID", "행정규칙ID", "path", "법령명한글", "법령명", "법령구분", "법령구분명")
                 if any(str(previous.get(key) or "") != str(metadata.get(key) or "") for key in identity_fields):
                     raise RecoveryStateError(f"Conflicting pending revision: {corpus}/{serial}")
+            if check_only:
+                return
             revisions[f"{corpus}:{serial}"] = {
                 "corpus": corpus, "serial": str(serial), "reason": "older_revision",
                 "metadata": metadata,

@@ -549,7 +549,7 @@ def import_from_cache(
             try:
                 require_monotonic_revision(planned_paths[mst], meta, mst)
             except OlderRevision:
-                continue
+                defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": planned_paths[mst]}, check_only=True)
         for mst, exc in parse_failures:
             failures.log_failure("import_from_cache.parse", str(mst), "", exc)
             failures.mark_failed(mst=str(mst), reason=failures.classify(exc), detail=str(exc),

@@ -16,6 +16,7 @@ _KEYS = {"laws": ("법령ID", "법령MST"), "admrules": ("행정규칙ID", "행�
 
 
 def document_fields(raw: bytes) -> dict:
+    raw = raw.replace(b"\r\n", b"\n")
     if not raw.startswith(b"---\n"):
         return {}
     front, separator, _ = raw[4:].partition(b"\n---\n")
@@ -36,7 +37,13 @@ def source_tip(repo: Path) -> str:
     except OSError as exc:
         raise PublicationReadError("Cannot read publication HEAD") from exc
     if result.returncode == 0:
-        return result.stdout.decode().strip()
+        try:
+            tip = result.stdout.decode("ascii").strip()
+            subprocess.run(["git", "-C", str(repo), "cat-file", "-e", tip + "^{commit}"],
+                           capture_output=True, check=True)
+            return tip
+        except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+            raise PublicationReadError("Cannot read publication commit") from exc
     if result.returncode == 1:
         try:
             symbolic = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "-q", "HEAD"], capture_output=True, check=True)
@@ -46,7 +53,7 @@ def source_tip(repo: Path) -> str:
             ref_path = Path(location.stdout.decode("utf-8").strip())
             if not ref_path.is_absolute():
                 ref_path = Path(repo) / ref_path
-            if not refs.stdout and not ref_path.exists() and not refs.stderr:
+            if not refs.stdout and not ref_path.exists() and not ref_path.is_symlink() and not refs.stderr:
                 return ""
         except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
             raise PublicationReadError("Cannot inspect publication reference") from exc

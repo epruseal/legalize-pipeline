@@ -73,7 +73,7 @@ def parse_frontmatter(file_path: Path, *, strict: bool = False, raw: bytes | Non
         return None
 
     try:
-        yaml_str, _body = text.removeprefix("---\n").split("\n---\n", 1)
+        yaml_str, _body = text.replace("\r\n", "\n").removeprefix("---\n").split("\n---\n", 1)
     except ValueError as exc:
         if strict:
             from core.publication import PublicationReadError
@@ -263,7 +263,7 @@ def _require_metadata_source(repo: Path) -> dict | None:
                     if raw != blob.stdout:
                         raise PathCollision("Metadata document bytes differ from HEAD")
                     documents[path] = raw
-                changed = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--name-only", "-z", "HEAD", "--", "kr"], capture_output=True, check=True)
+                changed = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD", "--", "kr"], capture_output=True, check=True)
                 if any(path.endswith(b".md") for path in changed.stdout.split(b"\0")):
                     raise PathCollision("Metadata document index differs from HEAD")
                 return documents
