@@ -259,11 +259,11 @@ cache와 CSV는 전체 입력과 기존 출력의 점유로 경로를 배정한 
 
 metadata 생성은 원장 검사와 실제 Markdown 경로 및 raw bytes의 HEAD 대조를 통과해야 합니다. ignored 미추적 Markdown과 assume-unchanged 본문도 실제로 읽으며 index는 NUL 구분 경로로 검사합니다. 비Markdown 설정 파일은 제외합니다. 파서는 대조를 통과한 동일 bytes를 소비하며 CRLF 줄 구분을 지원합니다. 소유자 판독도 CRLF를 지원하되 exact 비교의 raw bytes는 바꾸지 않습니다. 통계의 Git 읽기 실패는 0으로 숨기지 않습니다. 실제 입력 읽기와 계산을 마친 뒤 산출물을 순서대로 씁니다. 다중 파일 transaction은 제공하지 않습니다.
 
-게시 정리는 검색 행이 아닌 실제 상세의 identity와 후보 원문 키를 사용합니다. 정확한 본문 재개는 CRLF를 LF로 바꾸지 않고 HEAD raw bytes를 비교합니다. 입력 충돌이나 점유 거부가 게시 전에 나면 CLI는 metadata를 재시도하지 않습니다. 실제 부분 게시와 정상 pending의 후처리는 신뢰 검사를 통과한 경우에만 유지합니다. update는 원문 키가 빈 후보도 처리하며 정상 게시와 같은 공포번호 보충 및 최종 경로로 exact 재개를 확인합니다. 렌더 실패를 기록하거나 기존 본문을 격리하기 전에 최종 점유를 검사합니다. cache는 보류 진단을 기록하기 전에 기존 pending의 신원과 최종 경로 상충도 검사합니다.
+게시 정리는 검색 행이 아닌 실제 상세의 identity와 후보 원문 키를 사용합니다. 정확한 본문 재개는 CRLF를 LF로 바꾸지 않고 HEAD raw bytes를 비교합니다. 입력 충돌이나 점유 거부가 게시 전에 나면 CLI는 metadata를 재시도하지 않습니다. 실제 부분 게시와 정상 pending의 후처리는 신뢰 검사를 통과한 경우에만 유지합니다. update는 원문 키가 빈 후보도 처리하며 정상 게시와 같은 공포번호 보충 및 최종 경로로 exact 재개를 확인합니다. 렌더 실패를 기록하거나 기존 본문을 격리하기 전에 최종 점유를 검사합니다. cache는 선택된 신규, 기게시 및 과거 후보의 기존 pending 신원과 최종 경로를 진단 기록 전에 검사합니다. 같은 판의 CSV 원문 키와 상세 키 및 필드 별칭은 같은 identity와 경로로 대조합니다. 선택 밖 신규 후보는 원장을 바꾸지 않으며 정확한 기게시 증거가 있을 때만 후처리를 재개합니다. 선택된 후보도 없고 재개한 후보도 없으면 update는 cursor와 checkpoint를 바꾸지 않습니다. 선택 밖 exact 재개는 처리 키와 실패 기록만 정리하고 cursor를 전진하지 않습니다. dry-run은 과거판 pending과 검사 잠금 파일도 새로 쓰지 않습니다.
 
 ## HEAD 역행 방지와 복구 대기
 
-`require_monotonic_revision`은 게시된 frontmatter와 후보를 `(공포일자, 공포번호, MST)` 순으로 비교합니다. 과거 후보는 본문을 쓰기 전에 `OlderRevision`으로 구분합니다. 호출자는 후보를 복구 원장에 보존하고 다음 후보를 처리합니다. 최신본을 뒤에 재커밋하는 VersionTracker 경로는 사용하지 않습니다.
+`require_monotonic_revision`은 게시된 frontmatter와 후보를 `(공포일자, 공포번호, MST)` 순으로 비교합니다. 실제 목적 경로를 다른 identity가 점유하면 과거판 판정보다 먼저 충돌로 중단합니다. 선택된 과거 후보는 본문을 쓰기 전에 `OlderRevision`으로 구분합니다. 호출자는 후보를 복구 원장에 보존하고 다음 후보를 처리합니다. 최신본을 뒤에 재커밋하는 VersionTracker 경로는 사용하지 않습니다.
 
 정렬에는 기존 `converter.entry_sort_key`의 `(공포일자, 법령명, 공포번호, MST)`를 사용합니다. update와 import CLI는 최신 커밋의 metadata 생성을 마친 뒤 복구 대기로 비영 종료합니다. metadata 저장이 실패한 뒤 재실행하면 현재 커밋 수가 없어도 게시 HEAD가 존재하는 저장소의 metadata를 다시 생성합니다. HEAD 없는 빈 저장소와 dry-run은 이 후처리 쓰기를 하지 않습니다. 저장 오류는 그대로 전파합니다. 캐시 import와 rebuild는 공유 cache-only 상세 읽기를 사용하므로 빈 파일, 누락 파일과 손상 원문에서 API로 대체하지 않습니다. API/history import의 네트워크 계약은 유지합니다.
 

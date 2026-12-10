@@ -346,6 +346,7 @@ def update(
 
     committed = 0
     errors = 0
+    selected_candidates = False
     for i, law in enumerate(new_laws, 1):
         mst = law["법령일련번호"]
         name = law.get("법령명한글", "")
@@ -357,19 +358,7 @@ def update(
             # uncommitted files behind when commit_law's defensive dedup skips.
             detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
             meta = detail["metadata"]
-            from .import_laws import _published_or_exact
-            if not dry_run and _published_or_exact(mst, meta):
-                from .import_laws import finalize_revision, require_clean_documents
-                require_clean_documents()
-                finalize_revision(mst, meta)
-                logger.info(
-                    "  [%s/%s] Commit already exists for MST=%s, skipping",
-                    i,
-                    len(new_laws),
-                    mst,
-                )
-                continue
-
+            from .import_laws import _published_or_exact, finalize_revision, require_clean_documents
             law_type = meta.get("법령구분", "")
 
             fetched_name = meta.get("법령명한글", name)
@@ -379,18 +368,36 @@ def update(
                 meta["공포번호"] = law.get("공포번호", "")
             file_path = (_current_law_path(fetched_name, law_type, law_id) if law_id
                          else get_law_path(fetched_name, law_type, law_id))
-            require_monotonic_revision(file_path, meta, mst)
             selected_type = not law_type_filter or law_type_filter == law_type
-            if selected_type and attachment_preparation is not None and not dry_run:
+            if not selected_type:
+                complete = _published_or_exact(mst, meta)
+                if not complete:
+                    try:
+                        complete = _published_or_exact(mst, meta, file_path, law_to_markdown(detail))
+                    except ValueError:
+                        complete = False
+                if complete and not dry_run:
+                    require_clean_documents()
+                    finalize_revision(mst, meta)
+                continue
+            selected_candidates = True
+            require_clean_documents()
+            from .converter import require_path_identity
+            from .import_laws import _occupied_paths
+            require_path_identity(file_path, law_id, _occupied_paths())
+            defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": file_path}, check_only=True)
+            if _published_or_exact(mst, meta):
+                if not dry_run:
+                    finalize_revision(mst, meta)
+                continue
+            require_monotonic_revision(file_path, meta, mst)
+            if attachment_preparation is not None and not dry_run:
                 prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation)
             content = law_to_markdown(detail)
             if not dry_run and _published_or_exact(mst, meta, file_path, content):
                 from .import_laws import finalize_revision
                 finalize_revision(mst, meta)
                 continue
-            if law_type_filter and law_type_filter != law_type:
-                continue
-
             file_path, extra_commit_paths = _resolve_write_path_for_law(
                 fetched_name,
                 law_type,
@@ -433,7 +440,7 @@ def update(
 
         except OlderRevision:
             from core.publication import published
-            if not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
+            if not dry_run and not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
                 defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": file_path})
             continue
         except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
@@ -472,7 +479,7 @@ def update(
         if i % 50 == 0:
             logger.info(f"Progress: {i}/{len(new_laws)} (committed={committed}, errors={errors})")
 
-    if not dry_run:
+    if not dry_run and selected_candidates:
         set_last_update(format_date(today))
 
     logger.info(f"Update done: committed={committed}, errors={errors}")

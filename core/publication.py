@@ -39,8 +39,10 @@ def source_tip(repo: Path) -> str:
     if result.returncode == 0:
         try:
             tip = result.stdout.decode("ascii").strip()
-            subprocess.run(["git", "-C", str(repo), "cat-file", "-e", tip + "^{commit}"],
-                           capture_output=True, check=True)
+            kind = subprocess.run(["git", "-C", str(repo), "cat-file", "-t", tip],
+                                  capture_output=True, check=True)
+            if kind.stdout.strip() != b"commit":
+                raise PublicationReadError("Publication HEAD is not a commit")
             return tip
         except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
             raise PublicationReadError("Cannot read publication commit") from exc

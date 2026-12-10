@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
 from .atomic_io import atomic_write_text
@@ -36,16 +37,31 @@ def pending(repo: Path) -> dict:
 def defer_revision(repo: Path, corpus: str, serial: str, metadata: dict, *, check_only: bool = False) -> None:
     path = ledger_path(repo)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.with_suffix(path.suffix + ".lock").open("a") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if not check_only:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        with (nullcontext(None) if check_only else path.with_suffix(path.suffix + ".lock").open("a")) as lock:
+            if lock is not None:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             revisions = pending(repo)
-            existing = revisions.get(f"{corpus}:{serial}")
-            if existing:
+            def revision(value):
+                text = str(value)
+                return str(int(text)) if text.isdecimal() else text
+            for key, existing in revisions.items():
+                if not key.startswith(corpus + ":") or revision(key.split(":", 1)[1]) != revision(serial):
+                    continue
                 previous = existing.get("metadata", {})
-                identity_fields = ("법령ID", "자치법규ID", "행정규칙ID", "path", "법령명한글", "법령명", "법령구분", "법령구분명")
-                if any(str(previous.get(key) or "") != str(metadata.get(key) or "") for key in identity_fields):
+                identity_fields = ("법령ID", "자치법규ID", "행정규칙ID")
+                if any(str(previous.get(field) or "") != str(metadata.get(field) or "") for field in identity_fields):
                     raise RecoveryStateError(f"Conflicting pending revision: {corpus}/{serial}")
+                if previous.get("path") and previous.get("path") != metadata.get("path"):
+                    raise RecoveryStateError(f"Conflicting pending revision: {corpus}/{serial}")
+                if not previous.get("path"):
+                    previous_name = previous.get("법령명한글") or previous.get("법령명") or ""
+                    candidate_name = metadata.get("법령명한글") or metadata.get("법령명") or ""
+                    previous_type = previous.get("법령구분") or previous.get("법령구분명") or ""
+                    candidate_type = metadata.get("법령구분") or metadata.get("법령구분명") or ""
+                    if (previous_name, previous_type) != (candidate_name, candidate_type):
+                        raise RecoveryStateError(f"Conflicting pending revision: {corpus}/{serial}")
             if check_only:
                 return
             revisions[f"{corpus}:{serial}"] = {
