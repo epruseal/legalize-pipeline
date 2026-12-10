@@ -417,6 +417,7 @@ def import_from_api(
     dry_run: bool = False,
 ) -> int:
     """Import laws from API with full amendment history. Returns count of committed versions."""
+    pending(KR_DIR.parent)
     reset_path_registry()
     logger.info("Fetching law list from API...")
     all_laws = fetch_all_laws()
@@ -891,6 +892,7 @@ def import_from_csv(
 
 def _run_search_api_recovery(list_path: Path | None, *, dry_run: bool = False) -> list:
     """BLOCK-5: operator-supplied list; no-op if absent."""
+    pending(KR_DIR.parent)
     from . import failures
     from .reverse_index import resolve_canonical_mst
     diagnostics = []
@@ -950,6 +952,7 @@ def main():
                         help="Path to newline-delimited law name list for --search-api")
     add_rendering_argument(parser)
     args = parser.parse_args()
+    pending(KR_DIR.parent)
     apply_rendering_argument(args)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
