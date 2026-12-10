@@ -42,14 +42,23 @@ EXCEPTION_REASON_MAP: dict[type[BaseException], str] = {
 }
 
 
-def _load() -> dict:
-    if not FAILED_FILE.exists():
+def _load(*, strict: bool = False) -> dict:
+    if not strict and not FAILED_FILE.exists():
         return {"schema_version": 1, "failed_msts": {}, "search_misses": {}}
     try:
         data = json.loads(FAILED_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"schema_version": 1, "failed_msts": {}, "search_misses": {}}
     except (json.JSONDecodeError, OSError) as e:
+        if strict:
+            raise
         logger.warning(f"Failed to load failures file: {e}")
         return {"schema_version": 1, "failed_msts": {}, "search_misses": {}}
+    if strict and (not isinstance(data, dict)
+                   or any(not isinstance(data.get(key, {}), dict) for key in ("failed_msts", "search_misses"))
+                   or any(not isinstance(value, dict) for key in ("failed_msts", "search_misses")
+                          for value in data.get(key, {}).values())):
+        raise ValueError("Invalid failure ledger structure")
     data.setdefault("schema_version", 1)
     data.setdefault("failed_msts", {})
     data.setdefault("search_misses", {})
@@ -120,7 +129,7 @@ def mark_failed(
         _FAILED_STAMP = _stamp()
 
 
-def clear_failed(mst: str) -> bool:
+def clear_failed(mst: str, *, strict: bool = False) -> bool:
     """Drop a recorded failure once the MST imports successfully.
 
     Without this the ledger keeps a stale entry forever and the CI delta gate
@@ -134,13 +143,13 @@ def clear_failed(mst: str) -> bool:
     global _FAILED_KEYS, _FAILED_STAMP
     with _ledger_lock():
         stamp = _stamp()
-        if _FAILED_KEYS is None or _FAILED_STAMP != stamp:
-            _FAILED_KEYS = set(_load()["failed_msts"])
+        if strict or _FAILED_KEYS is None or _FAILED_STAMP != stamp:
+            _FAILED_KEYS = set(_load(strict=strict)["failed_msts"])
             _FAILED_STAMP = stamp
         if str(mst) not in _FAILED_KEYS:
             return False
 
-        data = _load()
+        data = _load(strict=strict)
         removed = data["failed_msts"].pop(str(mst), None) is not None
         if removed:
             _write(data)

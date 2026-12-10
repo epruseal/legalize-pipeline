@@ -18,11 +18,33 @@ from laws.converter import (
     parse_departments,
     plan_current_law_paths,
     reset_path_registry,
+    PathCollision,
+    revision_value,
 )
 
 
 # ---------------------------------------------------------------------------
 # Unicode normalization
+
+
+def test_qualified_collision_preserves_assignment():
+    reset_path_registry()
+    assert get_law_path("테스트법 시행규칙", "총리령", "AAA").endswith("시행규칙.md")
+    assert get_law_path("테스트법 시행규칙", "부령", "BBB").endswith("시행규칙(부령).md")
+    with pytest.raises(PathCollision):
+        get_law_path("테스트법 시행규칙", "부령", "CCC")
+    assert get_law_path("테스트법 시행규칙", "부령", "BBB").endswith("시행규칙(부령).md")
+    reset_path_registry()
+
+
+@pytest.mark.parametrize("value, expected", [("030", 30), ("٠٣٠", 30), ("abc", "abc"), ("000", 0), ("", "")])
+def test_revision_value_matches_renderer(value, expected):
+    assert revision_value(value) == expected
+
+
+def test_revision_value_preserves_conversion_failure():
+    with pytest.raises(ValueError):
+        revision_value("²")
 # ---------------------------------------------------------------------------
 
 def test_normalize_middle_dot_u00b7():

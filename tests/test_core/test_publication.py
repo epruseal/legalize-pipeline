@@ -184,3 +184,26 @@ def test_merge_same_as_one_parent_is_not_empty_repeal(tmp_path):
     git("commit", "--allow-empty", "-m", "main")
     git("merge", "--no-ff", "-s", "ours", "side", "-m", "행정규칙ID: A\n행정규칙일련번호: 10\n제개정구분: 폐지")
     assert not published(repo, "admrules_repeal", "A", "10")
+
+
+def test_merge_deletion_from_second_parent_is_publication(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL)
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("commit", "--allow-empty", "-m", "root")
+    git("checkout", "-b", "side")
+    path = repo / "A/본문.md"
+    path.parent.mkdir()
+    path.write_text("---\n행정규칙ID: A\n행정규칙일련번호: 1\n---\nbody\n")
+    git("add", ".")
+    git("commit", "-m", "body")
+    git("checkout", "main")
+    git("commit", "--allow-empty", "-m", "main")
+    git("merge", "--no-ff", "-s", "ours", "side", "-m",
+        "행정규칙ID: A\n행정규칙일련번호: 10\n제개정구분: 폐지")
+    assert b"D" in git("diff", "--name-status", "HEAD^2", "HEAD")
+    assert published(repo, "admrules_repeal", "A", "10")

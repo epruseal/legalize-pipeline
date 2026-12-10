@@ -243,9 +243,9 @@ python -m laws.migrate_ministry_paths --execute --force-merge-lossy
 
 ### 중복 방지
 
-- 커밋 메시지의 `법령MST:` 로 `git log --grep` 검사 (laws/git_engine.py)
-- `.cache/.checkpoint.json`의 `processed_msts` set (laws/checkpoint.py)
-- `laws/update.py`는 checkpoint만 사용 (skip_dedup=True)
+- `core/publication.py`는 현재 HEAD의 실제 본문 identity와 revision으로 게시 여부를 판정한다.
+- checkpoint의 `processed_msts`는 처리 힌트이며 본문 게시 증거를 대신하지 않는다.
+- 법령 import와 update는 본문을 쓰기 전에 게시 여부와 실제 목적 경로를 검사한다.
 
 ### 캐시 안전성
 

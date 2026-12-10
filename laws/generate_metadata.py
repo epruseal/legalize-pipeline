@@ -214,11 +214,25 @@ def save_if_published(repo: Path) -> None:
     result = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
                             capture_output=True, check=False)
     if result.returncode == 0:
+        _require_metadata_source(repo)
         save()
+
+
+def _require_metadata_source(repo: Path) -> None:
+    from .import_laws import strict_ledgers, PathCollision
+    strict_ledgers()
+    if (repo / ".git").exists():
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], capture_output=True)
+        if head.returncode == 0:
+            status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all", "--", "kr"],
+                                    capture_output=True, check=True)
+            if status.stdout:
+                raise PathCollision("Metadata documents differ from the publication HEAD")
 
 
 def save(metadata: dict | None = None) -> int:
     """Generate and save metadata.json, stats.json, and anomalies.json. Returns count of entries."""
+    _require_metadata_source(LAW_REPO)
     if metadata is None:
         metadata = generate()
 

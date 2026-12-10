@@ -33,8 +33,7 @@ def test_orphans_excludes_on_disk(monkeypatch):
         import_from_cache(only_orphans=True, dry_run=True)
 
     called_msts = {call.args[0] for call in detail_mock.call_args_list}
-    assert "1" not in called_msts
-    assert {"2", "3"}.issubset(called_msts | set())  # parse loop will attempt 2 and 3
+    assert called_msts == {"1", "2", "3"}  # The path plan reads the full input.
 
 
 def test_orphans_does_not_trust_processed_without_publication(monkeypatch):
@@ -61,8 +60,8 @@ def test_orphans_excludes_failed_msts(monkeypatch, tmp_path):
         import_from_cache(only_orphans=True, dry_run=True)
 
     called_msts = {call.args[0] for call in detail_mock.call_args_list}
-    assert "2" not in called_msts
-    assert "1" in called_msts
+    assert called_msts == {"1", "2"}
+    assert "2" in failures.get_failed_msts()
 
 
 def test_orphans_excludes_all_three_sets(monkeypatch, tmp_path):
@@ -76,7 +75,8 @@ def test_orphans_excludes_all_three_sets(monkeypatch, tmp_path):
         import_from_cache(only_orphans=True, dry_run=True)
 
     called_msts = {call.args[0] for call in detail_mock.call_args_list}
-    assert called_msts == {"2", "4"}
+    assert called_msts == {"1", "2", "3", "4"}
+    assert "3" in failures.get_failed_msts()
 
 
 def test_msts_filter_limits_cache_import(monkeypatch):
@@ -88,7 +88,7 @@ def test_msts_filter_limits_cache_import(monkeypatch):
         import_from_cache(msts_filter={"2"}, dry_run=True)
 
     called_msts = {call.args[0] for call in detail_mock.call_args_list}
-    assert called_msts == {"2"}
+    assert called_msts == {"1", "2", "3"}
 
 
 def test_read_msts_filter_ignores_blank_lines_and_comments(tmp_path):

@@ -34,7 +34,7 @@ from .converter import (
 from .failures import clear_failed
 from .git_engine import commit_law
 from core.git_engine import commit_exists
-from .import_laws import OlderRevision, RebuildRequired, build_commit_msg, require_monotonic_revision
+from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, require_monotonic_revision
 from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
 
 logger = logging.getLogger(__name__)
@@ -229,6 +229,9 @@ def update(
         return 0
 
     reset_path_registry()
+    if not dry_run:
+        from .import_laws import strict_ledgers
+        strict_ledgers()
 
     last = get_last_update()
     fallback_since = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
@@ -351,7 +354,8 @@ def update(
             # rewriting Markdown so duplicate search results cannot leave dirty,
             # uncommitted files behind when commit_law's defensive dedup skips.
             if not dry_run and _published_candidate(mst, name):
-                clear_failed(mst)
+                from .import_laws import finalize_revision
+                finalize_revision(mst)
                 logger.info(
                     "  [%s/%s] Commit already exists for MST=%s, skipping",
                     i,
@@ -397,19 +401,16 @@ def update(
             if not prom_date or len(prom_date) != 10:
                 prom_date = "2000-01-01"
 
-            result = commit_law(
-                file_path,
-                commit_msg,
-                prom_date,
-                mst,
-                skip_dedup=False,
-                extra_paths=extra_commit_paths,
-            )
+            try:
+                result = commit_law(
+                    file_path, commit_msg, prom_date, mst,
+                    skip_dedup=False, extra_paths=extra_commit_paths,
+                )
+            except Exception as exc:
+                raise PublicationWriteError("Publication commit failed") from exc
             if result:
-                mark_processed(mst)
-                # 해소된 MST 를 원장에 남겨두면 CI 델타 게이트가 계속 신규 실패로
-                # 보고한다. 일일 갱신이 주 경로이므로 여기서도 정리한다.
-                clear_failed(mst)
+                from .import_laws import finalize_revision
+                finalize_revision(mst)
                 committed += 1
                 logger.info(f"  [{i}/{len(new_laws)}] Committed MST={mst} {prom_date} {fetched_name}")
 
@@ -418,13 +419,15 @@ def update(
             if not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
                 defer_revision(KR_DIR.parent, "laws", mst, meta)
             continue
-        except (RebuildRequired, AttachmentCacheError, RecoveryStateError):
+        except (PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
             if dry_run:
                 logger.warning("Dry-run validation failed for MST %s", mst)
                 continue
+            from .import_laws import strict_ledgers
+            strict_ledgers()
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine
             log_failure("update", str(mst), name, e)
             if file_path is not None:
@@ -441,6 +444,8 @@ def update(
             if dry_run:
                 logger.warning("Dry-run update failed for MST %s", mst)
                 continue
+            from .import_laws import strict_ledgers
+            strict_ledgers()
             from .failures import log_failure, classify, mark_failed
             log_failure("update", str(mst), name, e)
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
@@ -525,7 +530,7 @@ def main():
             cache_backfill_recent_days=args.cache_backfill_recent_days,
             attachment_preparation=attachment_preparation,
         )
-    except RecoveryPending:
+    except (RecoveryPending, PathCollision, PublicationWriteError):
         if not args.dry_run:
             from .generate_metadata import save_if_published
             save_if_published(KR_DIR.parent)

@@ -138,13 +138,14 @@ def load_and_sort_entries() -> list[tuple[str, dict]]:
     return entries
 
 
-def rebuild_law_commits(entries: list[tuple[str, dict]], dry_run: bool = False) -> int:
+def rebuild_law_commits(entries: list[tuple[str, dict]], dry_run: bool = False, *, planned_paths: dict | None = None) -> int:
     """Create one commit per law entry, oldest first.
 
     Replay every cached version onto an orphan branch in canonical ascending
     order. Each file's newest version is committed last.
     """
-    planned_paths = plan_current_law_paths(entries)
+    if planned_paths is None:
+        planned_paths = plan_current_law_paths(entries)
     committed = 0
     errors = 0
 
@@ -254,6 +255,7 @@ def main():
         logger.error("No cached entries found. Run fetch_cache.py first.")
         return
 
+    planned_paths = plan_current_law_paths(entries)
     logger.info(f"Ready to rebuild with {len(entries)} law entries")
 
     if not args.dry_run:
@@ -265,7 +267,7 @@ def main():
 
     # Step 2: Law commits (chronological)
     logger.info("=== Step 2: Law commits ===")
-    rebuild_law_commits(entries, args.dry_run)
+    rebuild_law_commits(entries, args.dry_run, planned_paths=planned_paths)
 
     # Step 3: Metadata
     logger.info("=== Step 3: Metadata commit ===")

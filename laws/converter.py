@@ -120,6 +120,22 @@ _assigned_paths: dict[str, str] = {}
 _by_id: dict[str, str] = {}
 
 
+class PathCollision(RuntimeError):
+    """The selected path belongs to another law."""
+
+
+def require_path_identity(path: str, identity: str, occupied: dict[str, str]) -> None:
+    existing = occupied.get(path)
+    if existing and identity and existing != str(identity):
+        raise PathCollision(f"Law path collision: {path}")
+
+
+def revision_value(value: str):
+    """Use the CSV renderer's revision value."""
+    value = str(value)
+    return int(value) if value.isdigit() else value
+
+
 def reset_path_registry():
     """Clear the collision registry (call before each import run)."""
     _assigned_paths.clear()
@@ -141,6 +157,7 @@ def get_law_path(law_name: str, law_type: str, law_id: str = "") -> str:
        return the qualified ``kr/{group}/{filename}({law_type}).md``.
     """
     if law_id and law_id in _by_id:
+        require_path_identity(_by_id[law_id], law_id, _assigned_paths)
         return _by_id[law_id]
 
     group, filename = get_group_and_filename(law_name, law_type)
@@ -155,6 +172,7 @@ def get_law_path(law_name: str, law_type: str, law_id: str = "") -> str:
 
     # Genuine collision: a *different* law already holds this canonical path.
     qualified = f"kr/{group}/{filename}({law_type}).md"
+    require_path_identity(qualified, law_id, _assigned_paths)
     _assigned_paths[qualified] = law_id
     if law_id:
         _by_id[law_id] = qualified
@@ -177,6 +195,13 @@ def plan_current_law_paths(entries: list[tuple[str, dict]], *, occupied: dict[st
     paths after title renames.
     """
 
+    identities = {}
+    for mst, detail in entries:
+        key = str(revision_value(mst))
+        identity = str(detail["metadata"].get("법령ID") or "")
+        if key in identities and identities[key] != identity:
+            raise PathCollision(f"Conflicting law identities for MST {key}")
+        identities[key] = identity
     latest_by_lineage: dict[str, tuple[tuple[str, str, int, int], dict]] = {}
     lineage_order: list[str] = []
 

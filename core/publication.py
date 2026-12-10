@@ -158,7 +158,7 @@ def _apply(commit: _Commit, paths: dict, counts: Counter, fields: dict, *, rever
             counts[(corpus, identity)] += 1
 
 
-def _record(commit, fields, records, result_counts, parent_counts, parent_trees):
+def _record(commit, fields, records, result_counts, parent_counts, parent_trees, deleted_identity=None):
     for path, _, new in commit.changes:
         if new == _ZERO:
             continue
@@ -178,6 +178,8 @@ def _record(commit, fields, records, result_counts, parent_counts, parent_trees)
     deleted = any(prior) and any(old != _ZERO and new == _ZERO
                                 and str(fields[old].get("행정규칙ID") or "") == identity
                                 for path, old, new in commit.changes if _corpus(path) == "admrules")
+    if deleted_identity is not None:
+        deleted = deleted_identity
     if empty or deleted:
         records.add(("admrules_repeal", identity, serial))
         if explicit:
@@ -209,6 +211,7 @@ def _publications(repo: str, tip: str) -> _State:
             for oid in [commit.oid, *commit.parents]:
                 needed[oid].add(("admrules", repeal[0]))
     saved_counts = {}
+    parent_paths = {}
     paths, counts, records = {}, Counter(), set()
     head_paths, head_counts = {}, Counter()
     stack = [(oid, False) for oid in children[""]]
@@ -220,15 +223,34 @@ def _publications(repo: str, tip: str) -> _State:
             continue
         _apply(commit, paths, counts, fields)
         saved_counts[oid] = {key: counts[key] for key in needed.get(oid, ())}
+        parent_paths[oid] = {identity: {path for path, blob in paths.items()
+                                      if _corpus(path) == "admrules"
+                                      and str(fields[blob].get("행정규칙ID") or "") == identity}
+                             for corpus, identity in needed.get(oid, ())}
         if oid == tip:
             head_paths, head_counts = dict(paths), counts.copy()
+        stack.append((oid, True))
+        stack.extend((child, False) for child in children[oid])
+    deleted = {}
+    stack = [(oid, False) for oid in children[""]]
+    while stack:
+        oid, leave = stack.pop()
+        commit = commits[oid]
+        _apply(commit, paths, counts, fields, reverse=leave)
+        if leave:
+            continue
+        repeal = _repeal(commit)
+        if repeal:
+            identity = repeal[0]
+            deleted[oid] = any(path not in paths for parent in commit.parents
+                               for path in parent_paths[parent].get(identity, ()))
         stack.append((oid, True))
         stack.extend((child, False) for child in children[oid])
     empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     for commit in commits.values():
         _record(commit, fields, records, saved_counts[commit.oid],
                 [saved_counts[parent] for parent in commit.parents],
-                [commits[parent].tree for parent in commit.parents] or [empty_tree])
+                [commits[parent].tree for parent in commit.parents] or [empty_tree], deleted.get(commit.oid))
     return _State(tip, records, fields, head_paths, head_counts, commits[tip].tree)
 
 
