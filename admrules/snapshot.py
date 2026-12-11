@@ -376,12 +376,12 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     verified_paths = reserve_publication_paths(repo, state.originals, selection=snapshot["rules"])
     required = set(snapshot.get("required_body_ids", []))
     verified = {}
+    destinations = {}
     for identity, serial in sorted(snapshot["rules"].items(), key=lambda item: item[1]):
         raw, metadata = _selected_detail(identity, serial, body_required=identity in required)
         path = publication_path(metadata, verified_paths)
         content = xml_to_markdown(raw).encode("utf-8")
-        if path in owners and owners[path] != identity:
-            raise RebuildRequired("Administrative rule rebuild required: selected path has another owner")
+        destinations[identity] = path
         originals = state.originals.get((identity, serial), set())
         blobs = {blob for _, blob in originals}
         if len(blobs) != 1:
@@ -390,6 +390,11 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
         if result.returncode or result.stdout != content or not any(old_path.decode() == path for old_path, _ in originals):
             raise RebuildRequired("Administrative rule rebuild required: selected body differs from its original publication")
         verified[path] = content
+    for identity, path in destinations.items():
+        owner = owners.get(path)
+        if owner is not None and owner != identity and (
+                owner not in destinations or destinations[owner] == path):
+            raise RebuildRequired("Administrative rule rebuild required: selected path has another owner")
     if any(verified.get(path) != content.encode("utf-8") for path, content in writes.items()):
         raise RebuildRequired("Administrative rule rebuild required: selection changed during rendering")
     stats = reconcile_current_snapshot(repo, commit=True, snapshot=snapshot, changes=(removals, writes))

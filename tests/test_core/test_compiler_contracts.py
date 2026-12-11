@@ -771,3 +771,61 @@ def test_new_revision_uses_current_occupancy_before_later_move(tmp_path, monkeyp
     retry = update._publish_incremental(repo, ['127', '128'], selection)
     assert retry['committed'] == retry['snapshot_committed'] == 0
     assert git(repo, 'rev-parse', 'HEAD') == head
+
+
+@pytest.mark.parametrize('published_target', [False, True])
+def test_path_transition_matrix_has_joint_split_tree_equivalence(tmp_path, monkeypatch, published_target):
+    from admrules import cache, snapshot, update
+    from admrules.import_admrules import import_from_cache
+    from core.publication import publication_state
+    trees = []
+    for schedule in ['split', 'joint', 'reversed']:
+        with monkeypatch.context() as patch:
+            root = tmp_path / schedule
+            repo, store, _ = compile_baseline(root, 'admrules', {'123': rule_xml()})
+            patch.setattr(cache, 'CACHE_DIR', store)
+            if published_target:
+                cache.put_detail('124', rule_xml('124', '20240505').replace(b'ABC', b'DEF').replace('시험 지침'.encode(), '별도 지침'.encode()))
+                assert import_from_cache(repo, serials=['124'], commit=True)['committed'] == 1
+            for serial, raw in [('125', rule_xml('125', '20240601').replace('시험 지침'.encode(), '새 지침'.encode())),
+                                ('126', rule_xml('126', '20240602').replace(b'ABC', b'DEF'))]:
+                cache.put_detail(serial, raw)
+                assert import_from_cache(repo, serials=[serial], commit=True)['committed'] == 1
+            origins = publication_state(repo).originals.copy()
+            cache.put_detail('127', rule_xml('127', '20240603').replace(b'ABC', b'DEF').replace('시험 지침'.encode(), '별도 지침'.encode()))
+            cache.put_detail('128', rule_xml('128', '20240604'))
+            def select(pairs):
+                value = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': dict(pairs), 'required_body_ids': ['ABC', 'DEF']}
+                (store / snapshot.SNAPSHOT_NAME).write_text(json.dumps(value))
+                result = update._publish_incremental(repo, [serial for _, serial in pairs], value)
+                assert result['errors'] == 0
+                return result
+            target = '124' if published_target else '127'
+            if schedule == 'split':
+                select([('ABC', '125'), ('DEF', target)])
+            final = [('ABC', '123' if published_target else '128'), ('DEF', target)]
+            if schedule == 'reversed':
+                final.reverse()
+            select(final)
+            head = git(repo, 'rev-parse', 'HEAD')
+            assert select(final)['committed'] == 0
+            assert git(repo, 'rev-parse', 'HEAD') == head
+            assert all(publication_state(repo).originals[key] == blobs for key, blobs in origins.items())
+            trees.append(git(repo, 'rev-parse', 'HEAD^{tree}'))
+    assert len(set(trees)) == 1
+
+
+def test_plain_rebuild_retains_cache_order_path_blob_assignment(tmp_path, monkeypatch):
+    from admrules import cache
+    from admrules.import_admrules import import_from_cache
+    from core.publication import document_fields
+    from tests.test_admrules.test_snapshot import init_repo
+    repo = tmp_path / 'repo'
+    init_repo(repo)
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    cache.put_detail('10', rule_xml('10'))
+    cache.put_detail('2', rule_xml('2').replace(b'ABC', b'DEF'))
+    assert import_from_cache(repo, commit=True)['committed'] == 2
+    path = repo / '행정안전부/_본부/고시/시험 지침/본문.md'
+    assert document_fields(path.read_bytes())['행정규칙일련번호'] == '10'
+    assert git(repo, 'log', '--reverse', '--format=%B').decode().find('행정규칙일련번호: 2') < git(repo, 'log', '--reverse', '--format=%B').decode().find('행정규칙일련번호: 10')

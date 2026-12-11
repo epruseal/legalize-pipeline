@@ -232,7 +232,9 @@ def import_from_cache(
         try:
             metadata = metadata_from_raw(raw)
             historical = (admrule_identity(metadata), serial) in verified_paths
-            rel_path = "" if is_repeal_revision(metadata) else publication_path(metadata, verified_paths, reserve=not historical)
+            rel_path = "" if is_repeal_revision(metadata) else (
+                publication_path(metadata, verified_paths, reserve=False) if historical else
+                ("" if original_publications is not None else get_admrule_path(metadata)))
             markdown = xml_to_markdown(raw)
             from core.publication import document_fields
             rendered = document_fields(markdown.encode("utf-8"))
@@ -289,6 +291,14 @@ def import_from_cache(
                         counters["committed"] += 1
                 continue
 
+            if original_publications is not None:
+                reset_path_registry()
+                reserve_publication_paths(repo_dir, original_publications)
+                owners = {path: identity for identity, path, _ in _current_documents(repo_dir)}
+                for (identity, revision), path in verified_paths.items():
+                    if revision in (selected_serials or set()) and owners.get(path, identity) == identity:
+                        reserve_path(path, identity)
+                rel_path = publication_path(metadata, verified_paths)
             stale_paths = []
             if previous_path and previous_path != rel_path and _remove_stale_path(repo_dir, previous_path):
                 stale_paths.append(previous_path)
