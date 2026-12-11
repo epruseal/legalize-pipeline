@@ -4,6 +4,36 @@ import subprocess
 from core.publication import published
 
 
+def test_original_blobs_distinguish_publication_and_projection(tmp_path):
+    from core import publication
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args])
+    git("init", "-q")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    path = repo / "A" / "본문.md"
+    path.parent.mkdir()
+    def commit(body, message):
+        previous = publication.source_tip(repo)
+        path.write_text("---\n행정규칙ID: 'A'\n행정규칙일련번호: '10'\n---\n" + body)
+        git("add", ".")
+        git("commit", "-qm", message)
+        publication.remember_commit(repo, previous, [path])
+        incremental = publication.publication_state(repo).originals
+        fresh = publication._publications(str(repo.resolve()), publication.source_tip(repo)).originals
+        assert incremental == fresh
+        return fresh
+    assert commit("projection only", "현행 투영") == {}
+    assert published(repo, "admrules", "A", "10")
+    original = commit("original", "고시: A\n\n행정규칙ID: A\n행정규칙일련번호: 10")
+    assert len(original[("A", "10")]) == 1
+    assert commit("different projection", "현행 투영") == original
+    multiple = commit("another original", "고시: A\n\n행정규칙ID: A\n행정규칙일련번호: 10")
+    assert len({blob for _, blob in multiple[("A", "10")]}) == 2
+
+
 def test_publications_require_current_branch_body_and_identity(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()

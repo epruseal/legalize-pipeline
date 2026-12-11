@@ -56,6 +56,8 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict) -> dic
         try:
             stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo)
             if not stats["errors"]:
+                from .snapshot import reconcile_published_selection
+                stats.update(reconcile_published_selection(candidate, selection))
                 require_current_snapshot(candidate, selection)
                 if git("rev-parse", "HEAD").stdout != base.stdout:
                     raise RuntimeError("Administrative rule branch changed during update")
@@ -77,7 +79,12 @@ def run(
     org: str = "",
     days: int = 14,
     attachment_preparation: PreparationOptions | None = None,
+    compiler_manifest: Path | None = None,
+    compiler_attachments: str | None = None,
 ) -> dict[str, int]:
+    from core.compiler_handoff import require_compiler_handoff
+    require_compiler_handoff(repo, "admrules", manifest=compiler_manifest, attachments=compiler_attachments,
+                             full_commit=commit and limit is None and knd is None and not org)
     date_range = _date_range(days)
     logger.info("searching administrative rules in date range %s", date_range)
     entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit, date_range=date_range)
@@ -125,6 +132,8 @@ def main() -> None:
     parser.add_argument("--knd", action="append", help="행정규칙종류 code. Repeatable.")
     parser.add_argument("--org", default="", help="Optional law.go.kr org code filter")
     parser.add_argument("--days", type=int, default=14, help="Look back this many days for daily updates")
+    from core.compiler_handoff import add_compiler_arguments
+    add_compiler_arguments(parser)
     add_preparation_arguments(parser)
     args = parser.parse_args()
     attachment_preparation = apply_preparation_arguments(args)
@@ -139,6 +148,8 @@ def main() -> None:
             org=args.org,
             days=args.days,
             attachment_preparation=attachment_preparation,
+            compiler_manifest=args.compiler_manifest,
+            compiler_attachments=args.compiler_attachments,
         )
     except RebuildRequired as exc:
         raise SystemExit(str(exc)) from exc

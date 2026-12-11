@@ -189,7 +189,7 @@ def _apply(commit: _Commit, paths: dict, counts: Counter, fields: dict, *, rever
             counts[(corpus, identity)] += 1
 
 
-def _record(commit, fields, records, result_counts, parent_counts, parent_trees, deleted_identity=None):
+def _record(commit, fields, records, result_counts, parent_counts, parent_trees, deleted_identity=None, originals=None):
     for path, _, new in commit.changes:
         if new == _ZERO:
             continue
@@ -198,6 +198,13 @@ def _record(commit, fields, records, result_counts, parent_counts, parent_trees,
         values = fields[new]
         if values.get(identity_key) and values.get(revision_key):
             records.add((corpus, str(values[identity_key]), str(values[revision_key])))
+            if originals is not None and corpus == "admrules":
+                identity = str(values[identity_key])
+                revision = str(values[revision_key])
+                markers = [re.findall(("^" + key + r": ([^\n]*)$").encode(), commit.message, re.M)
+                           for key in (identity_key, revision_key)]
+                if markers == [[identity.encode()], [revision.encode()]]:
+                    originals.setdefault((identity, revision), set()).add((path, new))
     repeal = _repeal(commit)
     if repeal is None:
         return
@@ -225,6 +232,7 @@ class _State:
     paths: dict
     counts: Counter
     tree: str
+    originals: dict = field(default_factory=dict)
 
 
 def _publications(repo: str, tip: str) -> _State:
@@ -278,11 +286,12 @@ def _publications(repo: str, tip: str) -> _State:
         stack.append((oid, True))
         stack.extend((child, False) for child in children[oid])
     empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    originals = {}
     for commit in commits.values():
         _record(commit, fields, records, saved_counts[commit.oid],
                 [saved_counts[parent] for parent in commit.parents],
-                [commits[parent].tree for parent in commit.parents] or [empty_tree], deleted.get(commit.oid))
-    return _State(tip, records, fields, head_paths, head_counts, commits[tip].tree)
+                [commits[parent].tree for parent in commit.parents] or [empty_tree], deleted.get(commit.oid), originals)
+    return _State(tip, records, fields, head_paths, head_counts, commits[tip].tree, originals)
 
 
 _SESSION_RECORDS = {}
@@ -303,11 +312,12 @@ def remember_commit(repo: Path, previous: str, paths: list[Path], message: str =
     repeal = _repeal(commit)
     prior = {("admrules", repeal[0]): state.counts[("admrules", repeal[0])]} if repeal else {}
     _apply(commit, state.paths, state.counts, state.fields)
-    _record(commit, state.fields, state.records, state.counts, [prior] if previous else [], [state.tree])
+    _record(commit, state.fields, state.records, state.counts, [prior] if previous else [], [state.tree], originals=state.originals)
     state.tip, state.tree = tip, commit.tree
 
 
-def published(repo: Path, corpus: str, identity: str, revision: str) -> bool:
+def publication_state(repo: Path) -> _State:
+    """Return the shared publication evidence for the current HEAD."""
     key = str(Path(repo).resolve())
     tip = source_tip(repo)
     state = _SESSION_RECORDS.get(key)
@@ -317,4 +327,8 @@ def published(repo: Path, corpus: str, identity: str, revision: str) -> bool:
         except Exception as exc:
             raise PublicationReadError("Cannot read publication evidence") from exc
         _SESSION_RECORDS[key] = state
-    return (corpus, str(identity), str(revision)) in state.records
+    return state
+
+
+def published(repo: Path, corpus: str, identity: str, revision: str) -> bool:
+    return (corpus, str(identity), str(revision)) in publication_state(repo).records

@@ -222,8 +222,12 @@ def update(
     backfill_missing_from_cache: bool = False,
     cache_backfill_recent_days: int = DEFAULT_RECENT_DAYS,
     attachment_preparation: PreparationOptions | None = None,
+    compiler_manifest=None,
+    compiler_attachments: str | None = None,
 ) -> int:
     """Query API for recently amended laws and import their latest versions."""
+    from core.compiler_handoff import require_compiler_handoff
+    require_compiler_handoff(KR_DIR.parent, "laws", manifest=compiler_manifest, attachments=compiler_attachments)
     from core.recovery import pending
     pending(KR_DIR.parent)
     if not LAW_API_KEY:
@@ -527,6 +531,8 @@ def main():
             f"(default: {DEFAULT_RECENT_DAYS})."
         ),
     )
+    from core.compiler_handoff import add_compiler_arguments
+    add_compiler_arguments(parser)
     add_preparation_arguments(parser)
     args = parser.parse_args()
     attachment_preparation = apply_preparation_arguments(args)
@@ -546,6 +552,8 @@ def main():
             backfill_missing_from_cache=args.backfill_missing_from_cache,
             cache_backfill_recent_days=args.cache_backfill_recent_days,
             attachment_preparation=attachment_preparation,
+            compiler_manifest=args.compiler_manifest,
+            compiler_attachments=args.compiler_attachments,
         )
     except PublicationReadError:
         raise

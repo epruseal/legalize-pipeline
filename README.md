@@ -344,6 +344,18 @@ Markdown 변환 규칙:
   다시 실행됩니다. 이는 24시간 동안 실행 중인 작업을 유지하는 방식이 아니며,
   실제 시작 시각은 GitHub 예약 지연과 공유 캐시 작업 대기열에 따라 늦어질 수 있습니다.
 
+## compiler 기준본 인수
+
+법령과 행정규칙 update는 공포일 및 발령일 compiler 기준본만 명시적으로 인수합니다. `--compiler-manifest <파일>`과 `--compiler-attachments on|off`를 함께 전달합니다. manifest 기본 위치는 compiler 출력 경로에 `.date-index.json`을 붙인 외부 sidecar입니다. clone은 sidecar를 복사하지 않으므로 위치를 명시해야 합니다. 첨부 선언은 호출자의 입력이며 manifest가 인증하는 값이 아닙니다. ON 선언에는 실제 `--attachments` 또는 `--prepare-attachments` 렌더 모드가 필요합니다.
+
+인수는 완성 bare 출력의 바깥 및 안쪽 schema, corpus, 날짜 기준, 원천 날짜 필드와 build HEAD를 검사합니다. build HEAD는 고정 기준점이며 현재 HEAD와 같거나 조상이어야 합니다. 후속 update는 같은 manifest를 재사용하며 manifest를 수정하지 않습니다. 완전한 Git 이력이 필요합니다. shallow, graft, replace, partial 및 promisor 저장소와 빈 역사 identity는 지원하지 않습니다. 행정규칙은 필터 없는 `--commit` 호출만 지원하며 full build snapshot 정책과 applied boolean을 확인합니다. applied 값은 true와 false 모두 정상입니다.
+
+시행일 전용 경로나 확정 기록이 있는 저장소는 legacy 호출에서도 거부합니다. 일반 `시행일자` 필드는 거부 근거가 아닙니다. manifest 없는 종전 명령은 legacy로 유지하지만 검증된 compiler 인수 성공으로 세지 않습니다. 표식과 manifest를 제거한 출처 불명 clone의 날짜 모드는 판별하지 못합니다. 이 한계는 시행일 저장소 지원이나 guard 우회 권한이 아닙니다.
+
+법령 직접 함수의 반환은 처리 결과까지입니다. 쓰기 CLI는 metadata 후처리까지 마쳐야 성공하며 dry-run CLI는 metadata를 쓰지 않습니다. 행정규칙은 원 게시 bytes와 같은 선택판만 후보 worktree 안에서 현행 투영하며 원 revision event를 중복 게시하지 않습니다. 본문 교정과 검증되지 않은 identity 삭제는 rebuild를 요구합니다. 과거판 날짜순 복구 대기는 별도 과업이며 이 인수가 복구 완료를 뜻하지 않습니다.
+
+재현 검사는 기존 시험 환경에서 `python -m pytest tests/test_core/test_compiler_handoff.py tests/test_core/test_compiler_integration.py --basetemp=<새 전용 경로>`로 실행합니다. 실제 compiler 통합 검사는 worktree 내부 `.issue17-scratch/compiler-target/release`의 두 바이너리를 요구하며 없는 바이너리를 skip하지 않습니다.
+
 ## 환경 설정
 
 ```bash

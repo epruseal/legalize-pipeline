@@ -342,16 +342,64 @@ def require_current_snapshot(repo: Path, snapshot: dict) -> None:
                               f"{len(removals)} removals; sample={sample}")
 
 
-def reconcile_current_snapshot(repo: Path, *, commit: bool = False) -> dict[str, int]:
+def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
+    """Project only exact original publications into the verified current tree."""
+    from core.publication import publication_state
+    from .import_admrules import _current_documents
+
+    removals, writes = _snapshot_changes(repo, snapshot)
+    if not removals and not writes:
+        return {"snapshot_written": 0, "snapshot_deleted": 0, "snapshot_committed": 0}
+    try:
+        stored = load_current_snapshot()
+        valid = stored == snapshot and stored is not None
+    except (ValueError, TypeError, RuntimeError) as exc:
+        raise RebuildRequired("Administrative rule rebuild required: invalid current selection") from exc
+    if not valid:
+        raise RebuildRequired("Administrative rule rebuild required: current selection is not stored")
+    documents = list(_current_documents(repo))
+    owners = {path: identity for identity, path, _ in documents}
+    if {identity for identity, _, _ in documents} != set(snapshot["rules"]):
+        raise RebuildRequired("Administrative rule rebuild required: current identity set differs")
+    state = publication_state(repo)
+    reset_path_registry()
+    required = set(snapshot.get("required_body_ids", []))
+    verified = {}
+    for identity, serial in sorted(snapshot["rules"].items(), key=lambda item: item[1]):
+        raw, metadata = _selected_detail(identity, serial, body_required=identity in required)
+        path = get_admrule_path(metadata)
+        content = xml_to_markdown(raw).encode("utf-8")
+        if path in owners and owners[path] != identity:
+            raise RebuildRequired("Administrative rule rebuild required: selected path has another owner")
+        originals = state.originals.get((identity, serial), set())
+        blobs = {blob for _, blob in originals}
+        if len(blobs) != 1:
+            raise RebuildRequired("Administrative rule rebuild required: original publication is ambiguous or absent")
+        result = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", next(iter(blobs)).decode()], capture_output=True)
+        if result.returncode or result.stdout != content or not any(old_path.decode() == path for old_path, _ in originals):
+            raise RebuildRequired("Administrative rule rebuild required: selected body differs from its original publication")
+        verified[path] = content
+    if any(verified.get(path) != content.encode("utf-8") for path, content in writes.items()):
+        raise RebuildRequired("Administrative rule rebuild required: selection changed during rendering")
+    stats = reconcile_current_snapshot(repo, commit=True, snapshot=snapshot, changes=(removals, writes))
+    expected = {path: content for path, content in verified.items()}
+    actual = {path: (repo / path).read_bytes() for _, path, _ in _current_documents(repo)}
+    if actual != expected:
+        raise RebuildRequired("Administrative rule rebuild required: candidate differs from verified publication bytes")
+    return stats
+
+
+def reconcile_current_snapshot(repo: Path, *, commit: bool = False, snapshot: dict | None = None,
+                               changes: tuple[list[str], dict[str, str]] | None = None) -> dict[str, int]:
     """Materialize the verified current tree during a full rebuild."""
     from core.config import BOT_AUTHOR
     from core.git_engine import historical_commit_env
 
-    snapshot = load_current_snapshot()
+    snapshot = load_current_snapshot() if snapshot is None else snapshot
     stats = {"snapshot_written": 0, "snapshot_deleted": 0, "snapshot_committed": 0}
     if snapshot is None:
         return stats
-    removals, writes = _snapshot_changes(repo, snapshot)
+    removals, writes = _snapshot_changes(repo, snapshot) if changes is None else changes
     for path in removals:
         (repo / path).unlink()
     for path, markdown in writes.items():

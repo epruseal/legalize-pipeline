@@ -20,6 +20,12 @@
 | `generate_metadata.py` | metadata.json, stats.json 생성 |
 | `validate.py` | 유효성 검증 (frontmatter, Unicode, 정합성) |
 
+## compiler 인수와 빈 본문 재개
+
+명시 인수에는 `--compiler-manifest <파일> --compiler-attachments off`를 사용합니다. 첨부 ON 기준본은 `--compiler-attachments on --attachments`로 같은 렌더 모드를 유지합니다. 지원 모드와 sidecar 및 HEAD 수명 계약은 루트 README의 compiler 기준본 인수 절을 따릅니다.
+
+빈 새판이 기존 Git 정상판과 같은 경로를 쓰더라도 정상판과 index를 격리하지 않습니다. HEAD와 작업 본문이 다르거나 읽기가 실패하면 게시판으로 추정하지 않고 거부합니다. Git 밖 stale 파일은 기존 격리 계약을 유지합니다. 빈 XML 캐시가 남으면 같은 clone과 cache의 재실행은 계속 실패합니다. 검증한 정상 XML로 해당 MST 캐시를 교정한 뒤 재실행합니다. 자동 캐시 무효화와 재수신은 하지 않습니다.
+
 ## 누락 이력 복구 대기
 
 update와 API/캐시/CSV import는 게시판보다 과거인 후보를 덮어쓰지 않습니다. 과거 후보는 출력 저장소 옆의 `.{저장소명}.recovery-pending.json`에 원자적으로 보존하고 최신 후보를 계속 처리합니다. 과거 후보는 processed 또는 api_error로 기록하지 않습니다. 대기가 남으면 최종 실행은 비영 종료합니다. cursor가 전진하거나 다음 검색에 후보가 없어도 대기는 유지됩니다. 원장 저장 실패는 즉시 실행을 차단합니다.

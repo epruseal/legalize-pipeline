@@ -107,9 +107,10 @@ def test_future_revision_stays_in_history_and_current_body_is_restored(tmp_path,
     monkeypatch.setattr(api_client, "get_admrule_detail", lambda serial, **kwargs: cache.get_detail(serial))
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [source_row("2")] if kwargs.get("history") is False else [])
     monkeypatch.setattr(fetch_cache, "get_admrule_detail", lambda serial, **kwargs: cache.get_detail(serial))
-    with pytest.raises(snapshot.RebuildRequired, match="rebuild required"):
-        update.run(repo=repo, commit=True)
-    assert "본문 1" in files[0].read_text()
+    result = update.run(repo=repo, commit=True)
+    assert result["committed"] == 0 and result["snapshot_committed"] == 1
+    assert "본문 2" in next(repo.rglob("본문.md")).read_text()
+    assert update.run(repo=repo, commit=True)["snapshot_committed"] == 0
     rebuilt = tmp_path / "rebuilt"
     rebuild_repo(rebuilt, monkeypatch)
     files = list(rebuilt.rglob("본문.md"))
@@ -185,12 +186,17 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
         return
 
     if expected == "1":
-        with pytest.raises(snapshot.RebuildRequired, match="rebuild required"):
-            update.run(repo=repo, workers=1, commit=True)
-        assert path.read_bytes() == before
-        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]) == head
-        repo = tmp_path / "rebuilt"
-        rebuild_repo(repo, monkeypatch)
+        result = update.run(repo=repo, workers=1, commit=True)
+        assert result["committed"] == (1 if scenario == "future_effective" else 0)
+        assert result["snapshot_committed"] == 1
+        if scenario == "future_effective":
+            event = subprocess.check_output(["git", "-C", str(repo), "log", "--format=%H", "--grep=^행정규칙일련번호: 2$"], text=True).strip()
+            assert event
+            assert "본문 2" in subprocess.check_output(["git", "-C", str(repo), "show", f"{event}:{path.relative_to(repo)}"], text=True)
+        stable = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
+        again = update.run(repo=repo, workers=1, commit=True)
+        assert again["committed"] == again["snapshot_committed"] == 0
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]) == stable
         path = next(repo.rglob("본문.md"))
     else:
         update.run(repo=repo, workers=1, commit=True)
