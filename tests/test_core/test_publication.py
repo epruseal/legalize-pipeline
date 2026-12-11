@@ -1,7 +1,24 @@
 """Check actual publications instead of message-only revision markers."""
 import subprocess
 
+import pytest
+
 from core.publication import published
+
+
+@pytest.mark.parametrize('message,expected', [
+    ('행정규칙ID:\n행정규칙일련번호: 123\n', [b'']),
+    ('행정규칙ID: \t\r\n행정규칙일련번호: 123\r\n', [b'']),
+    ('고시: 시험\n\n행정규칙ID: A\n행정규칙일련번호: 123', [b'A']),
+    ('행정규칙ID: A\n행정규칙일련번호: 123', [b'A']),
+    ('설명 행정규칙ID: A\n행정규칙일련번호: 123', []),
+    ('행정규칙ID: A\n혼합 설명\n행정규칙일련번호: 123', []),
+    ('행정규칙ID: A\n\n혼합 설명\n행정규칙일련번호: 123', []),
+    ('고시: 시험\n\n행정규칙ID: A\n행정규칙ID: B', [b'A', b'B']),
+])
+def test_exact_supported_commit_marker_forms(message, expected):
+    from core.publication import _markers
+    assert _markers(message.encode(), '행정규칙ID') == expected
 
 
 def test_original_blobs_distinguish_publication_and_projection(tmp_path):

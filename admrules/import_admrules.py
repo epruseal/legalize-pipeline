@@ -121,11 +121,19 @@ def _current_paths_by_identity(repo_dir: Path) -> dict[str, str]:
     return {identity: path for identity, path, _ in _current_documents(repo_dir)}
 
 
-def verify_original(repo: Path, entry: dict, originals: dict, *, selected: bool = False) -> None:
+def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *, selected: bool = False) -> None:
     """Reject revised publication bytes except one nonselected Y/N observation."""
     serial = entry["serial"]
     matches = [(identity, blobs) for (identity, revision), blobs in originals.items() if revision == serial]
+    records = evidence.get(serial, set())
+    if records and {identity for _, identity in records} != {entry["identity"]}:
+        raise RebuildRequired("Administrative rule rebuild required: published serial identity changed")
+    was_repeal = ("admrules_repeal", entry["identity"]) in records
+    if was_repeal != entry["repeal"] and records:
+        raise RebuildRequired("Administrative rule rebuild required: published revision kind changed")
     if not matches:
+        if records and not was_repeal:
+            raise RebuildRequired("Administrative rule rebuild required: original publication is absent")
         return
     if len(matches) != 1 or matches[0][0] != entry["identity"] or len(matches[0][1]) != 1:
         raise RebuildRequired("Administrative rule rebuild required: ambiguous original publication identity")
@@ -162,6 +170,7 @@ def import_from_cache(
     recovery_repo: Path | None = None,
     original_publications: dict | None = None,
     selected_serials: set[str] | None = None,
+    publication_evidence: dict | None = None,
 ) -> dict[str, int]:
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     repo_dir.mkdir(parents=True, exist_ok=True)
@@ -173,7 +182,7 @@ def import_from_cache(
             continue
         try:
             metadata = metadata_from_raw(raw)
-            rel_path = get_admrule_path(metadata)
+            rel_path = "" if is_repeal_revision(metadata) else get_admrule_path(metadata)
             entries.append({
                 "serial": serial,
                 "identity": admrule_identity(metadata) or serial,
@@ -199,7 +208,7 @@ def import_from_cache(
             previous_path = latest_paths.get(entry["identity"])
             from core.publication import published
             if original_publications is not None:
-                verify_original(repo_dir, entry, original_publications, selected=entry["serial"] in (selected_serials or set()))
+                verify_original(repo_dir, entry, original_publications, publication_evidence or {}, selected=entry["serial"] in (selected_serials or set()))
             if published(repo_dir, "admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]):
                 counters["skipped"] += 1
                 continue

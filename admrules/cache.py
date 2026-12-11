@@ -20,7 +20,7 @@ def validate_detail(content: bytes | str, serial_no: str | None = None) -> str:
 
     root, _ = parse_xml(content, context="admrule detail identity")
     values = {value for tag in ("행정규칙일련번호", "admrulSeq", "ID")
-              if (value := root.findtext(f".//{tag}"))}
+              for node in root.iter(tag) if (value := (node.text or "").strip())}
     if len(values) != 1 or (serial_no is not None and values != {str(serial_no)}):
         raise RuntimeError(f"admrule detail serial mismatch: requested={serial_no} returned={sorted(values)}")
     return next(iter(values))

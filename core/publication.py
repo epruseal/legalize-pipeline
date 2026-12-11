@@ -170,14 +170,47 @@ def _read_fields(repo: str, commits: dict, fields: dict) -> None:
             process.wait()
 
 
+def _identity(corpus: str, values: dict) -> str:
+    identity_key, revision_key = _KEYS[corpus]
+    return str(values.get(identity_key) or (values.get(revision_key) if corpus == "admrules" else "") or "").strip()
+
+
+def revision_evidence(state) -> dict[str, set[tuple[str, str]]]:
+    """Index body and repeal evidence by administrative revision serial."""
+    result = {}
+    for corpus, identity, serial in state.records:
+        if corpus in {"admrules", "admrules_repeal"}:
+            result.setdefault(serial, set()).add((corpus, identity))
+    return result
+
+
+def _markers(message: bytes, key: str) -> list[bytes]:
+    """Read exact metadata from a titled body or a metadata-only message."""
+    message = message.replace(b"\r\n", b"\n")
+    allowed = ("행정규칙ID", "행정규칙일련번호", "제개정구분", "제개정구분코드")
+    metadata_line = re.compile(("^(?:" + "|".join(map(re.escape, allowed)) + r"):[^\n]*$").encode())
+    lines = message.splitlines()
+    if all(not line.strip() or metadata_line.fullmatch(line) for line in lines):
+        body = message
+    else:
+        title, separator, body = message.partition(b"\n\n")
+        if not separator or len(title.splitlines()) != 1 or metadata_line.fullmatch(title):
+            return []
+    return [value.strip(b" \t") for value in re.findall(
+        ("^" + re.escape(key) + r":([^\n]*)$").encode(), body, re.M)]
+
+
 def _repeal(commit: _Commit) -> tuple[str, str, bool] | None:
     values = {}
     for key in ("행정규칙ID", "행정규칙일련번호", "제개정구분", "제개정구분코드"):
-        found = re.findall(("^" + key + r": ([^\n]*)$").encode(), commit.message, re.M)
+        found = _markers(commit.message, key)
+        if len(found) > 1:
+            return None
         if len(found) == 1:
             values[key] = found[0].decode("utf-8")
-    if not values.get("행정규칙ID") or not values.get("행정규칙일련번호"):
+    if not values.get("행정규칙일련번호"):
         return None
+    values["행정규칙ID"] = _identity("admrules", values)
     code = values.get("제개정구분코드")
     explicit = code in {"200404", "200410"} if code else values.get("제개정구분") in {"폐지", "타법폐지"}
     return values["행정규칙ID"], values["행정규칙일련번호"], explicit
@@ -193,13 +226,13 @@ def _apply(commit: _Commit, paths: dict, counts: Counter, fields: dict, *, rever
         corpus = _corpus(path)
         identity_key = _KEYS[corpus][0]
         if old != _ZERO:
-            identity = str(fields[old].get(identity_key) or "")
+            identity = _identity(corpus, fields[old])
             counts[(corpus, identity)] -= 1
         if new == _ZERO:
             paths.pop(path, None)
         else:
             paths[path] = new
-            identity = str(fields[new].get(identity_key) or "")
+            identity = _identity(corpus, fields[new])
             counts[(corpus, identity)] += 1
 
 
@@ -210,14 +243,14 @@ def _record(commit, fields, records, result_counts, parent_counts, parent_trees,
         corpus = _corpus(path)
         identity_key, revision_key = _KEYS[corpus]
         values = fields[new]
-        if values.get(identity_key) and values.get(revision_key):
-            records.add((corpus, str(values[identity_key]), str(values[revision_key])))
+        identity = _identity(corpus, values)
+        if identity and values.get(revision_key):
+            records.add((corpus, identity, str(values[revision_key])))
             if originals is not None and corpus == "admrules":
-                identity = str(values[identity_key])
                 revision = str(values[revision_key])
-                markers = [re.findall(("^" + key + r": ([^\n]*)$").encode(), commit.message, re.M)
-                           for key in (identity_key, revision_key)]
-                if markers == [[identity.encode()], [revision.encode()]]:
+                markers = [_markers(commit.message, key) for key in (identity_key, revision_key)]
+                expected_identity = str(values.get(identity_key) or "").encode()
+                if markers == [[expected_identity], [revision.encode()]]:
                     originals.setdefault((identity, revision), set()).add((path, new))
     repeal = _repeal(commit)
     if repeal is None:
@@ -228,7 +261,7 @@ def _record(commit, fields, records, result_counts, parent_counts, parent_trees,
     prior = [counts.get(("admrules", identity), 0) for counts in parent_counts] or [0]
     empty = not commit.changed and all(tree == commit.tree for tree in parent_trees) and not any(prior)
     deleted = any(prior) and any(old != _ZERO and new == _ZERO
-                                and str(fields[old].get("행정규칙ID") or "") == identity
+                                and _identity("admrules", fields[old]) == identity
                                 for path, old, new in commit.changes if _corpus(path) == "admrules")
     if deleted_identity is not None:
         deleted = deleted_identity
@@ -278,7 +311,7 @@ def _publications(repo: str, tip: str) -> _State:
         saved_counts[oid] = {key: counts[key] for key in needed.get(oid, ())}
         parent_paths[oid] = {identity: {path for path, blob in paths.items()
                                       if _corpus(path) == "admrules"
-                                      and str(fields[blob].get("행정규칙ID") or "") == identity}
+                                      and _identity("admrules", fields[blob]) == identity}
                              for corpus, identity in needed.get(oid, ())}
         if oid == tip:
             head_paths, head_counts = dict(paths), counts.copy()

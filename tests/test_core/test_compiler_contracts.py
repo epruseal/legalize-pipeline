@@ -316,3 +316,130 @@ def test_hidden_untracked_blocks_even_empty_publication(tmp_path):
         update._publish_incremental(repo, [], {'rules': {}})
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert (repo / 'local-notes').read_text() == 'preserve'
+
+
+@pytest.mark.parametrize('values', [('123', '124'), ('123', '123')])
+def test_all_repeated_serial_candidates_precede_cache_replace(tmp_path, monkeypatch, values):
+    from admrules import api_client, cache
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    previous = rule_xml()
+    suffix = ''.join(f'<admrulSeq>{value}</admrulSeq>' for value in values).encode()
+    incoming = previous.replace(b'</AdmRulService>', suffix + b'</AdmRulService>')
+    cache.put_detail('123', previous)
+    monkeypatch.setattr(api_client, '_request', lambda *a: type('Response', (), {'content': incoming})())
+    if len(set(values)) > 1:
+        with pytest.raises(RuntimeError, match='serial mismatch'):
+            api_client.get_admrule_detail('123', refresh=True)
+        assert cache.get_detail('123') == previous
+    else:
+        assert api_client.get_admrule_detail('123', refresh=True) == incoming
+        assert cache.get_detail('123') == incoming
+
+
+def _review_run(tmp_path, monkeypatch, history):
+    from admrules import api_client, cache, update
+    repo, store, manifest = compile_baseline(tmp_path, 'admrules', {'123': rule_xml()})
+    monkeypatch.setattr(cache, 'CACHE_DIR', store)
+    monkeypatch.setattr(api_client, '_request', lambda *a, **kw: pytest.fail('unexpected network'))
+    current = [{'행정규칙ID': 'ABC', '행정규칙일련번호': '123', '현행연혁구분': '현행'}]
+    monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: current if kw.get('history') is False else history)
+    return repo, store, lambda: update.run(repo=repo, commit=True, compiler_manifest=manifest, compiler_attachments='off')
+
+
+@pytest.mark.parametrize('same_name', [False, True])
+def test_repeal_keeps_serial_identity_without_reserving_other_body_path(tmp_path, monkeypatch, same_name):
+    from admrules import cache, snapshot
+    history = [{'행정규칙ID': 'DEF', '행정규칙일련번호': '124', '현행연혁구분': '연혁'}]
+    repo, _, run = _review_run(tmp_path, monkeypatch, history)
+    repeal = rule_xml('124', '20240601').replace(b'ABC', b'DEF').replace('제정'.encode(), '폐지'.encode())
+    if not same_name:
+        repeal = repeal.replace('시험 지침'.encode(), '별도 고시'.encode())
+    cache.put_detail('124', repeal)
+    body = next(repo.rglob('본문.md')).read_bytes()
+    assert run()['committed'] == 1
+    head = git(repo, 'rev-parse', 'HEAD')
+    assert next(repo.rglob('본문.md')).read_bytes() == body
+    assert run()['committed'] == 0
+    assert git(repo, 'rev-parse', 'HEAD') == head
+    history[:] = [{'행정규칙ID': 'XYZ', '행정규칙일련번호': '124', '현행연혁구분': '연혁'}]
+    cache.put_detail('124', repeal.replace(b'DEF', b'XYZ'))
+    with pytest.raises(snapshot.RebuildRequired, match='identity changed'):
+        run()
+    assert git(repo, 'rev-parse', 'HEAD') == head
+    assert next(repo.rglob('본문.md')).read_bytes() == body
+
+
+@pytest.mark.parametrize('listed', [False, True])
+def test_unmarked_nonselected_publication_is_not_new(tmp_path, monkeypatch, listed):
+    from admrules import cache, snapshot
+    from admrules.converter import xml_to_markdown
+    from core.publication import publication_state
+    history = [{'행정규칙ID': 'ABC', '행정규칙일련번호': '124', '현행연혁구분': '연혁'}] if listed else []
+    repo, store, run = _review_run(tmp_path, monkeypatch, history)
+    raw = rule_xml('124', '20240601')
+    path = next(repo.rglob('본문.md'))
+    first = path.read_bytes()
+    path.write_text(xml_to_markdown(raw))
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'Maintenance import')
+    path.write_bytes(first)
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'Restore selected revision')
+    state = publication_state(repo)
+    assert ('admrules', 'ABC', '124') in state.records and ('ABC', '124') not in state.originals
+    cache.put_detail('124', raw.replace('제1조 목적'.encode(), '제1조 수정'.encode()))
+    if not listed:
+        from admrules import api_client
+        def refresh_detail(serial, *, refresh=False):
+            assert refresh is True and serial in {'123', '124'}
+            cached = cache.get_validated_detail(serial)
+            status = 'Y' if serial == '123' else 'N'
+            return cached.replace(b'</AdmRulService>', f'<현행여부>{status}</현행여부></AdmRulService>'.encode())
+        monkeypatch.setattr(api_client, 'get_admrule_detail', refresh_detail)
+        previous = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': {'ABC': '124'},
+                    'required_body_ids': ['ABC'], 'refreshed_details': 0}
+        (store / snapshot.SNAPSHOT_NAME).write_text(json.dumps(previous))
+    head = git(repo, 'rev-parse', 'HEAD')
+    with pytest.raises(snapshot.RebuildRequired, match='original publication is absent'):
+        run()
+    assert git(repo, 'rev-parse', 'HEAD') == head
+    assert path.read_bytes() == first
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_legacy_missing_id_keeps_verified_serial_fallback(tmp_path, monkeypatch, changed):
+    from admrules import api_client, cache, snapshot, update
+    from admrules.import_admrules import import_from_cache
+    from core import publication
+    from tests.test_admrules.test_snapshot import init_repo
+    raw = rule_xml().replace('<행정규칙ID>ABC</행정규칙ID>'.encode(), b'')
+    repo = tmp_path / 'repo'
+    init_repo(repo)
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    cache.put_detail('123', raw)
+    assert import_from_cache(repo, serials=['123'], commit=True)['committed'] == 1
+    state = publication.publication_state(repo)
+    assert state.originals == publication._publications(str(repo.resolve()), publication.source_tip(repo)).originals
+    assert ('123', '123') in state.originals
+    current = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': {'123': '123'},
+               'required_body_ids': ['123'], 'refreshed_details': 0}
+    (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).write_text(json.dumps(current))
+    entries = [{'행정규칙ID': '123', '행정규칙일련번호': '123', '현행연혁구분': '현행'}]
+    monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: entries)
+    class Counter:
+        def snapshot(self):
+            return 1, 0, 0
+    monkeypatch.setattr(update, 'fetch_details', lambda *a, **kw: Counter())
+    monkeypatch.setattr(api_client, 'get_admrule_detail', lambda serial, **kw: cache.get_validated_detail(serial))
+    head = git(repo, 'rev-parse', 'HEAD')
+    body = next(repo.rglob('본문.md')).read_bytes()
+    if changed:
+        cache.put_detail('123', raw.replace('제1조 목적'.encode(), '제1조 수정'.encode()))
+        with pytest.raises(snapshot.RebuildRequired):
+            update.run(repo=repo, commit=True)
+    else:
+        assert snapshot._snapshot_changes(repo, current) == ([], {})
+        result = update.run(repo=repo, commit=True)
+        assert result['committed'] == result['errors'] == result['snapshot_committed'] == 0
+    assert git(repo, 'rev-parse', 'HEAD') == head
+    assert next(repo.rglob('본문.md')).read_bytes() == body

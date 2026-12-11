@@ -48,17 +48,19 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     if base.returncode:
         raise RebuildRequired("Administrative rule rebuild required: daily updates require an existing HEAD")
     from .publication import identity, publish
-    from core.publication import publication_state
+    from core.publication import publication_state, revision_evidence
     expected = identity(repo) if expected is None else expected
     if identity(repo) != expected:
         raise RuntimeError("Administrative rule branch changed after handoff")
-    originals = publication_state(repo).originals
+    state = publication_state(repo)
+    originals = state.originals
+    evidence = revision_evidence(state)
     with TemporaryDirectory(prefix="admrule-update-") as temporary:
         candidate = Path(temporary) / "candidate"
         git("worktree", "add", "--detach", str(candidate), base.stdout.decode().strip())
         try:
             stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo,
-                                      original_publications=originals,
+                                      original_publications=originals, publication_evidence=evidence,
                                       selected_serials=set(selection["rules"].values()))
             if not stats["errors"]:
                 from .snapshot import reconcile_published_selection
@@ -109,9 +111,9 @@ def run(
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
                                            observed_serials=observed_serials)
         if commit:
-            from core.publication import publication_state
-            original_serials = {serial for _, serial in publication_state(repo).originals}
-            import_serials = list(dict.fromkeys(import_serials + sorted(observed_serials & original_serials)))
+            from core.publication import publication_state, revision_evidence
+            published_serials = set(revision_evidence(publication_state(repo)))
+            import_serials = list(dict.fromkeys(import_serials + sorted(observed_serials & published_serials)))
     if attachment_preparation is not None:
         selected = list(dict.fromkeys(import_serials + (list(selection["rules"].values()) if full_run else [])))
         prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
