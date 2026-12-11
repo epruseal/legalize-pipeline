@@ -888,17 +888,41 @@ def test_planning_registry_is_separate_and_includes_published_repeals(tmp_path, 
     monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
     cache.put_detail('123', rule_xml())
     assert import_admrules.import_from_cache(repo, serials=['123'], commit=True)['committed'] == 1
-    cache.put_detail('124', rule_xml('124').replace('일부개정'.encode(), '폐지'.encode()))
+    raw = rule_xml('124')
+    token = '<제개정구분명>제정</제개정구분명>'.encode()
+    assert raw.count(token) == 1
+    repeal = raw.replace(token, '<제개정구분명>폐지</제개정구분명>'.encode())
+    metadata = import_admrules.metadata_from_raw(repeal)
+    assert metadata['행정규칙일련번호'] == '124'
+    assert converter.is_repeal_revision(metadata)
+    cache.put_detail('124', repeal)
     calls = []
     original = converter.get_admrule_path
     def record(metadata, *, registry=None):
+        before = converter._assigned_paths.copy()
+        result = original(metadata, registry=registry)
         if registry is not None:
             calls.append((metadata['행정규칙일련번호'], id(registry)))
-        return original(metadata, registry=registry)
+            assert converter._assigned_paths == before
+        return result
     monkeypatch.setattr(import_admrules, 'get_admrule_path', record)
     from core.publication import publication_state
+    origins = publication_state(repo).originals.copy()
+    original_bytes = {oid: git(repo, 'cat-file', 'blob', oid.decode())
+                      for entries in origins.values() for _, oid in entries}
     result = import_admrules.import_from_cache(repo, serials=['123', '124'], commit=True,
-                                               original_publications=publication_state(repo).originals)
+                                               original_publications=origins)
     assert result['errors'] == 0 and result['skipped'] == 1 and result['committed'] == 1
+    assert result['deleted'] == 1 and not list(repo.rglob('본문.md'))
     assert [serial for serial, _ in calls] == ['123', '124']
     assert len({registry for _, registry in calls}) == 1
+    assert all(publication_state(repo).originals[key] == blobs for key, blobs in origins.items())
+    assert all(git(repo, 'cat-file', 'blob', oid.decode()) == body for oid, body in original_bytes.items())
+    head = git(repo, 'rev-parse', 'HEAD')
+    state = publication_state(repo)
+    from core.publication import revision_evidence
+    retry = import_admrules.import_from_cache(repo, serials=['123', '124'], commit=True,
+                                              original_publications=state.originals,
+                                              publication_evidence=revision_evidence(state))
+    assert retry['errors'] == retry['committed'] == retry['deleted'] == 0
+    assert retry['skipped'] == 2 and git(repo, 'rev-parse', 'HEAD') == head
