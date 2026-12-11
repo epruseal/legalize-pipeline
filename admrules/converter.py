@@ -14,6 +14,7 @@ from core.attachments import annotate_attachments, append_section
 from core.markdown import escape_accidental_markdown_links
 
 from .config import VALID_ADMRULE_TYPES
+from .cache import detail_serial
 
 _MAX_STEM_BYTES = 180
 _INVALID_PATH_CHARS_RE = re.compile(r"[\x00-\x1f\\/:\0\"'<>|?*]")
@@ -418,7 +419,7 @@ def _metadata_from_xml(root: ElementTree.Element) -> dict:
         org_path = ["_미분류"]
     metadata = {
         "행정규칙ID": _find_first(root, ("행정규칙ID",)),
-        "행정규칙일련번호": _find_first(root, ("행정규칙일련번호", "admrulSeq", "ID")),
+        "행정규칙일련번호": detail_serial(root),
         "행정규칙명": normalize_nfc(_find_first(root, ("행정규칙명", "행정규칙명_한글"))),
         "행정규칙종류": normalize_nfc(rule_type),
         "상위기관명": top_ministry,

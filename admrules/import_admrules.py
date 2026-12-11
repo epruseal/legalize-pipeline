@@ -183,15 +183,21 @@ def import_from_cache(
         try:
             metadata = metadata_from_raw(raw)
             rel_path = "" if is_repeal_revision(metadata) else get_admrule_path(metadata)
+            markdown = xml_to_markdown(raw)
+            from core.publication import document_fields
+            rendered = document_fields(markdown.encode("utf-8"))
+            if (admrule_identity(rendered) != admrule_identity(metadata)
+                    or str(rendered.get("행정규칙일련번호") or "") != serial):
+                raise PublicationReadError("Rendered administrative rule identity differs from requested detail")
             entries.append({
                 "serial": serial,
                 "identity": admrule_identity(metadata) or serial,
                 "metadata": metadata,
                 "rel_path": rel_path,
                 "repeal": is_repeal_revision(metadata),
-                "markdown": xml_to_markdown(raw),
+                "markdown": markdown,
             })
-        except AttachmentCacheError:
+        except (AttachmentCacheError, PublicationReadError):
             # A damaged attachment cache stops the build before any commit.
             raise
         except Exception:

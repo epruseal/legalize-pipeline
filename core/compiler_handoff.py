@@ -120,11 +120,24 @@ def require_compiler_handoff(
     for revision in revisions:
         if (not isinstance(revision, dict) or not isinstance(revision.get("identity"), str)
                 or not revision["identity"] or not isinstance(revision.get("revision"), str)
-                or not revision["revision"]
-                or (corpus, revision["identity"], revision["revision"]) not in state.records):
+                or not revision["revision"]):
             raise CompilerHandoffError("Compiler revision has no verified publication identity")
-        declared.append((corpus, revision["identity"], revision["revision"]))
+        kind = corpus
+        if corpus == "admrules":
+            if type(revision.get("repeal")) is not bool:
+                raise CompilerHandoffError("Compiler revision has no explicit repeal kind")
+            repeal = ("admrules_repeal", revision["identity"], revision["revision"]) in state.records
+            if revision["repeal"] != repeal:
+                raise CompilerHandoffError("Compiler revision repeal kind differs from publication evidence")
+            kind = "admrules_repeal" if repeal else corpus
+        record = (kind, revision["identity"], revision["revision"])
+        if record not in state.records:
+            raise CompilerHandoffError("Compiler revision has no verified publication identity")
+        declared.append(record)
     expected = {item for item in state.records if item[0] == corpus}
+    if corpus == "admrules":
+        expected = {item for item in state.records if item[0] == "admrules_repeal" or
+                    (item[0] == corpus and ("admrules_repeal", item[1], item[2]) not in state.records)}
     if len(declared) != len(set(declared)) or set(declared) != expected:
         raise CompilerHandoffError("Compiler manifest revisions differ from the complete build publications")
 

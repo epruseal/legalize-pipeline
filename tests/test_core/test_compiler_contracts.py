@@ -443,3 +443,101 @@ def test_legacy_missing_id_keeps_verified_serial_fallback(tmp_path, monkeypatch,
         assert result['committed'] == result['errors'] == result['snapshot_committed'] == 0
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert next(repo.rglob('본문.md')).read_bytes() == body
+
+
+@pytest.mark.parametrize('tag', ['행정규칙일련번호', 'admrulSeq', 'ID'])
+@pytest.mark.parametrize('prefix', ['', ' ', 'same'])
+def test_validated_serial_matches_actual_publication(tmp_path, monkeypatch, tag, prefix):
+    from admrules import api_client, cache
+    from admrules.import_admrules import import_from_cache
+    from core.publication import document_fields, publication_state
+    from tests.test_admrules.test_snapshot import init_repo
+    good = rule_xml()
+    normal = f'<{tag}>123</{tag}>'
+    replacement = normal if prefix == 'same' else f'<{tag}>{prefix}</{tag}>' + normal
+    incoming = good.replace('<행정규칙일련번호>123</행정규칙일련번호>'.encode(), replacement.encode())
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    cache.put_detail('123', good)
+    monkeypatch.setattr(api_client, '_request', lambda *a: type('Response', (), {'content': incoming})())
+    assert api_client.get_admrule_detail('123', refresh=True) == incoming
+    repo = tmp_path / 'repo'
+    init_repo(repo)
+    stats = import_from_cache(repo, serials=['123'], commit=True)
+    assert stats['committed'] == 1 and stats['errors'] == 0
+    path = next(repo.rglob('본문.md')).relative_to(repo)
+    assert document_fields(git(repo, 'show', 'HEAD:' + str(path)))['행정규칙일련번호'] == '123'
+    assert ('admrules', 'ABC', '123') in publication_state(repo).records
+
+
+@pytest.mark.parametrize('tamper', ['none', 'flip_body', 'flip_repeal', 'omit', 'duplicate', 'identity'])
+def test_actual_compiler_repeal_manifest_uses_event_kind(tmp_path, monkeypatch, tamper):
+    from admrules import cache, update
+    repeal = rule_xml('124', '20240601').replace(b'ABC', b'DEF').replace('제정'.encode(), '폐지'.encode())
+    repo, store, manifest = compile_baseline(tmp_path, 'admrules', {'123': rule_xml(), '124': repeal})
+    value = json.loads(manifest.read_text())
+    revisions = value['date_index']['revisions']
+    if tamper.startswith('flip'):
+        target = next(row for row in revisions if row['repeal'] == (tamper == 'flip_repeal'))
+        target['repeal'] = not target['repeal']
+    elif tamper == 'omit':
+        revisions.pop()
+    elif tamper == 'duplicate':
+        revisions.append(revisions[0])
+    elif tamper == 'identity':
+        next(row for row in revisions if row['repeal'])['identity'] = 'XYZ'
+    manifest.write_text(json.dumps(value))
+    head = git(repo, 'rev-parse', 'HEAD')
+    if tamper != 'none':
+        with pytest.raises(CompilerHandoffError):
+            require_compiler_handoff(repo, 'admrules', manifest=manifest, attachments='off')
+    else:
+        require_compiler_handoff(repo, 'admrules', manifest=manifest, attachments='off')
+        monkeypatch.setattr(cache, 'CACHE_DIR', store)
+        current = [{'행정규칙ID': 'ABC', '행정규칙일련번호': '123', '현행연혁구분': '현행'}]
+        monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: current)
+        class Counter:
+            def snapshot(self):
+                return 1, 0, 0
+        monkeypatch.setattr(update, 'fetch_details', lambda *a, **kw: Counter())
+        for _ in range(2):
+            stats = update.run(repo=repo, commit=True, compiler_manifest=manifest, compiler_attachments='off')
+            assert stats['committed'] == stats['errors'] == stats['snapshot_committed'] == 0
+    assert git(repo, 'rev-parse', 'HEAD') == head
+
+
+def test_failed_observation_survives_fetch_only_and_same_resource_retry(tmp_path, monkeypatch):
+    from admrules import api_client, cache, snapshot
+    from admrules.converter import xml_to_markdown
+    history = [{'행정규칙ID': 'DEF', '행정규칙일련번호': '125', '현행연혁구분': '연혁'}]
+    repo, store, run = _review_run(tmp_path, monkeypatch, history)
+    path = next(repo.rglob('본문.md'))
+    first = path.read_bytes()
+    raw = rule_xml('124', '20240601')
+    path.write_text(xml_to_markdown(raw))
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'Maintenance import')
+    path.write_bytes(first)
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'Restore selected revision')
+    changed = raw.replace('제1조 목적'.encode(), '제1조 수정'.encode())
+    cache.put_detail('124', changed)
+    cache.put_detail('125', rule_xml('125', '20240602').replace(b'ABC', b'DEF').replace('제정'.encode(), '폐지'.encode()))
+    previous = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': {'ABC': '124'}, 'required_body_ids': ['ABC']}
+    (store / snapshot.SNAPSHOT_NAME).write_text(json.dumps(previous))
+    def refresh_detail(serial, *, refresh=False):
+        assert refresh is True and serial in {'123', '124'}
+        raw = cache.get_validated_detail(serial)
+        status = 'Y' if serial == '123' else 'N'
+        return raw.replace(b'</AdmRulService>', f'<현행여부>{status}</현행여부></AdmRulService>'.encode())
+    monkeypatch.setattr(api_client, 'get_admrule_detail', refresh_detail)
+    head = git(repo, 'rev-parse', 'HEAD')
+    with pytest.raises(snapshot.RebuildRequired, match='original publication is absent'):
+        run()
+    current = [{'행정규칙ID': 'ABC', '행정규칙일련번호': '123', '현행연혁구분': '현행'}]
+    observed = snapshot.write_current_snapshot(current, history_entries=history, repo=repo)
+    assert observed['rules'] == {'ABC': '123'}
+    for _ in range(2):
+        with pytest.raises(snapshot.RebuildRequired, match='original publication is absent'):
+            run()
+        assert git(repo, 'rev-parse', 'HEAD') == head
+        assert path.read_bytes() == first

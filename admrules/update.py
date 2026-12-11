@@ -55,6 +55,11 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     state = publication_state(repo)
     originals = state.originals
     evidence = revision_evidence(state)
+    from . import cache
+    serials = list(dict.fromkeys(serials + list(selection["rules"].values()) + sorted(evidence)))
+    for serial in evidence:
+        if cache.get_validated_detail(serial) is None:
+            raise RebuildRequired("Administrative rule rebuild required: published detail input is absent")
     with TemporaryDirectory(prefix="admrule-update-") as temporary:
         candidate = Path(temporary) / "candidate"
         git("worktree", "add", "--detach", str(candidate), base.stdout.decode().strip())

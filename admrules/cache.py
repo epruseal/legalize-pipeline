@@ -19,6 +19,11 @@ def validate_detail(content: bytes | str, serial_no: str | None = None) -> str:
     from core.xml import parse_xml
 
     root, _ = parse_xml(content, context="admrule detail identity")
+    return detail_serial(root, serial_no)
+
+
+def detail_serial(root, serial_no: str | None = None) -> str:
+    """Use one serial selection rule for validation and rendering."""
     values = {value for tag in ("행정규칙일련번호", "admrulSeq", "ID")
               for node in root.iter(tag) if (value := (node.text or "").strip())}
     if len(values) != 1 or (serial_no is not None and values != {str(serial_no)}):
