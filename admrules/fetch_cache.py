@@ -91,7 +91,7 @@ def fetch_all_current(
 
 
 def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool = False) -> None:
-    cached = cache.get_detail(serial_no)
+    cached = cache.get_validated_detail(serial_no)
     refresh = False
     if cached is not None:
         if refresh_current:

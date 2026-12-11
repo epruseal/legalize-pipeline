@@ -14,6 +14,7 @@ from core.attachments import annotate_attachments, append_section
 from core.markdown import escape_accidental_markdown_links
 
 from .config import VALID_ADMRULE_TYPES
+from .cache import detail_serial
 
 _MAX_STEM_BYTES = 180
 _INVALID_PATH_CHARS_RE = re.compile(r"[\x00-\x1f\\/:\0\"'<>|?*]")
@@ -331,8 +332,16 @@ def reset_path_registry() -> None:
     _assigned_paths.clear()
 
 
-def get_admrule_path(metadata: dict) -> str:
-    """Return ``{상위기관}/{소관기관}/{종류}/{행정규칙명}/본문.md``."""
+def reserve_path(path: str, identity: str) -> None:
+    """Reserve a verified path without changing another owner's assignment."""
+    if path in _assigned_paths and _assigned_paths[path] != identity:
+        raise RuntimeError("Administrative rule path has another owner")
+    _assigned_paths[path] = identity
+
+
+def get_admrule_path(metadata: dict, *, registry: dict[str, str] | None = None) -> str:
+    """Assign a path in the supplied registry, or the current write registry."""
+    assigned = _assigned_paths if registry is None else registry
     top, agency = resolve_ministry_names(
         metadata.get("소관부처명", ""),
         metadata.get("상위기관명") or metadata.get("상위부처명", ""),
@@ -351,9 +360,9 @@ def get_admrule_path(metadata: dict) -> str:
     name = safe_path_part(metadata.get("행정규칙명", ""), suffix_on_truncate=serial)
     org_prefix = "/".join(org_parts)
     base = f"{org_prefix}/{rule_type}/{name}/본문.md"
-    existing = _assigned_paths.get(base)
+    existing = assigned.get(base)
     if existing is None or existing == identity:
-        _assigned_paths[base] = identity
+        assigned[base] = identity
         return base
 
     issue_no = str(metadata.get("발령번호", ""))
@@ -364,17 +373,17 @@ def get_admrule_path(metadata: dict) -> str:
         safe_path_part(f"{issue_no}_{serial}"),
     ):
         path = f"{org_prefix}/{rule_type}/{name}_{suffix}/본문.md"
-        existing = _assigned_paths.get(path)
+        existing = assigned.get(path)
         if existing is None or existing == identity:
-            _assigned_paths[path] = identity
+            assigned[path] = identity
             return path
 
     idx = 2
     while True:
         path = f"{org_prefix}/{rule_type}/{name}_{safe_path_part(serial)}_{idx}/본문.md"
-        existing = _assigned_paths.get(path)
+        existing = assigned.get(path)
         if existing is None or existing == identity:
-            _assigned_paths[path] = identity
+            assigned[path] = identity
             return path
         idx += 1
 
@@ -418,7 +427,7 @@ def _metadata_from_xml(root: ElementTree.Element) -> dict:
         org_path = ["_미분류"]
     metadata = {
         "행정규칙ID": _find_first(root, ("행정규칙ID",)),
-        "행정규칙일련번호": _find_first(root, ("행정규칙일련번호", "admrulSeq", "ID")),
+        "행정규칙일련번호": detail_serial(root),
         "행정규칙명": normalize_nfc(_find_first(root, ("행정규칙명", "행정규칙명_한글"))),
         "행정규칙종류": normalize_nfc(rule_type),
         "상위기관명": top_ministry,

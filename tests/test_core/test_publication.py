@@ -1,7 +1,54 @@
 """Check actual publications instead of message-only revision markers."""
 import subprocess
 
+import pytest
+
 from core.publication import published
+
+
+@pytest.mark.parametrize('message,expected', [
+    ('행정규칙ID:\n행정규칙일련번호: 123\n', [b'']),
+    ('행정규칙ID: \t\r\n행정규칙일련번호: 123\r\n', [b'']),
+    ('고시: 시험\n\n행정규칙ID: A\n행정규칙일련번호: 123', [b'A']),
+    ('행정규칙ID: A\n행정규칙일련번호: 123', [b'A']),
+    ('설명 행정규칙ID: A\n행정규칙일련번호: 123', []),
+    ('행정규칙ID: A\n혼합 설명\n행정규칙일련번호: 123', []),
+    ('행정규칙ID: A\n\n혼합 설명\n행정규칙일련번호: 123', []),
+    ('고시: 시험\n\n행정규칙ID: A\n행정규칙ID: B', [b'A', b'B']),
+])
+def test_exact_supported_commit_marker_forms(message, expected):
+    from core.publication import _markers
+    assert _markers(message.encode(), '행정규칙ID') == expected
+
+
+def test_original_blobs_distinguish_publication_and_projection(tmp_path):
+    from core import publication
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args])
+    git("init", "-q")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    path = repo / "A" / "본문.md"
+    path.parent.mkdir()
+    def commit(body, message):
+        previous = publication.source_tip(repo)
+        path.write_text("---\n행정규칙ID: 'A'\n행정규칙일련번호: '10'\n---\n" + body)
+        git("add", ".")
+        git("commit", "-qm", message)
+        publication.remember_commit(repo, previous, [path])
+        incremental = publication.publication_state(repo).originals
+        fresh = publication._publications(str(repo.resolve()), publication.source_tip(repo)).originals
+        assert incremental == fresh
+        return fresh
+    assert commit("projection only", "현행 투영") == {}
+    assert published(repo, "admrules", "A", "10")
+    original = commit("original", "고시: A\n\n행정규칙ID: A\n행정규칙일련번호: 10")
+    assert len(original[("A", "10")]) == 1
+    assert commit("different projection", "현행 투영") == original
+    multiple = commit("another original", "고시: A\n\n행정규칙ID: A\n행정규칙일련번호: 10")
+    assert len({blob for _, blob in multiple[("A", "10")]}) == 2
 
 
 def test_publications_require_current_branch_body_and_identity(tmp_path):

@@ -63,7 +63,8 @@ def test_import_from_cache_commits_in_date_order(tmp_path, monkeypatch):
 def test_import_from_cache_removes_stale_path_when_rule_name_changes(tmp_path, monkeypatch):
     old_xml = """
     <AdmRulService>
-      <행정규칙일련번호>123</행정규칙일련번호>
+      <행정규칙ID>123</행정규칙ID>
+      <행정규칙일련번호>111</행정규칙일련번호>
       <행정규칙명>이전 고시</행정규칙명>
       <행정규칙종류>고시</행정규칙종류>
       <소관부처명>행정안전부</소관부처명>
@@ -73,7 +74,8 @@ def test_import_from_cache_removes_stale_path_when_rule_name_changes(tmp_path, m
     """.encode("utf-8")
     new_xml = """
     <AdmRulService>
-      <행정규칙일련번호>123</행정규칙일련번호>
+      <행정규칙ID>123</행정규칙ID>
+      <행정규칙일련번호>222</행정규칙일련번호>
       <행정규칙명>새 고시</행정규칙명>
       <행정규칙종류>고시</행정규칙종류>
       <소관부처명>행정안전부</소관부처명>
@@ -81,8 +83,8 @@ def test_import_from_cache_removes_stale_path_when_rule_name_changes(tmp_path, m
       <조문내용>새 본문</조문내용>
     </AdmRulService>
     """.encode("utf-8")
-    details = {"old": old_xml, "new": new_xml}
-    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["new", "old"])
+    details = {"111": old_xml, "222": new_xml}
+    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["222", "111"])
     monkeypatch.setattr(import_admrules.cache, "get_detail", lambda serial: details[serial])
 
     counters = import_admrules.import_from_cache(tmp_path)
@@ -115,8 +117,8 @@ def test_import_from_cache_tracks_name_changes_by_rule_id(tmp_path, monkeypatch)
       <조문내용>새 본문</조문내용>
     </AdmRulService>
     """.encode("utf-8")
-    details = {"old": old_xml, "new": new_xml}
-    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["new", "old"])
+    details = {"111": old_xml, "222": new_xml}
+    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["222", "111"])
     monkeypatch.setattr(import_admrules.cache, "get_detail", lambda serial: details[serial])
 
     counters = import_admrules.import_from_cache(tmp_path)
@@ -150,8 +152,8 @@ def test_import_from_cache_deletes_repealed_rule_from_head(tmp_path, monkeypatch
       <조문내용>폐지</조문내용>
     </AdmRulService>
     """.encode("utf-8")
-    details = {"active": active_xml, "repeal": repeal_xml}
-    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["repeal", "active"])
+    details = {"111": active_xml, "222": repeal_xml}
+    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["222", "111"])
     monkeypatch.setattr(import_admrules.cache, "get_detail", lambda serial: details[serial])
 
     counters = import_admrules.import_from_cache(tmp_path)
@@ -186,8 +188,8 @@ def test_import_from_cache_keeps_rule_when_non_current_revision_is_not_latest(tm
       <조문내용>최신 본문</조문내용>
     </AdmRulService>
     """.encode("utf-8")
-    details = {"old": old_xml, "latest": latest_xml}
-    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["latest", "old"])
+    details = {"111": old_xml, "222": latest_xml}
+    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["222", "111"])
     monkeypatch.setattr(import_admrules.cache, "get_detail", lambda serial: details[serial])
 
     counters = import_admrules.import_from_cache(tmp_path)
@@ -224,8 +226,8 @@ def test_history_replay_keeps_latest_non_current_publication(tmp_path, monkeypat
       <조문내용>비현행 마지막 본문</조문내용>
     </AdmRulService>
     """.encode("utf-8")
-    details = {"active": active_xml, "non_current": non_current_xml}
-    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["non_current", "active"])
+    details = {"111": active_xml, "222": non_current_xml}
+    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["222", "111"])
     monkeypatch.setattr(import_admrules.cache, "get_detail", lambda serial: details[serial])
 
     counters = import_admrules.import_from_cache(tmp_path)
@@ -238,7 +240,8 @@ def test_history_replay_keeps_latest_non_current_publication(tmp_path, monkeypat
 def test_import_from_cache_commits_stale_path_deletion(tmp_path, monkeypatch):
     old_xml = """
     <AdmRulService>
-      <행정규칙일련번호>123</행정규칙일련번호>
+      <행정규칙ID>123</행정규칙ID>
+      <행정규칙일련번호>111</행정규칙일련번호>
       <행정규칙명>이전 고시</행정규칙명>
       <행정규칙종류>고시</행정규칙종류>
       <소관부처명>행정안전부</소관부처명>
@@ -250,9 +253,10 @@ def test_import_from_cache_commits_stale_path_deletion(tmp_path, monkeypatch):
         "20240101".encode(),
         "20240201".encode(),
     )
-    details = {"old": old_xml, "new": new_xml}
+    new_xml = new_xml.replace(b">111<", b">222<")
+    details = {"111": old_xml, "222": new_xml}
     commits = []
-    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["old", "new"])
+    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["111", "222"])
     monkeypatch.setattr(import_admrules.cache, "get_detail", lambda serial: details[serial])
     monkeypatch.setattr(
         import_admrules,
@@ -293,9 +297,9 @@ def test_import_from_cache_commits_repeal_deletion(tmp_path, monkeypatch):
       <조문내용>폐지</조문내용>
     </AdmRulService>
     """.encode("utf-8")
-    details = {"active": active_xml, "repeal": repeal_xml}
+    details = {"111": active_xml, "222": repeal_xml}
     deleted = []
-    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["repeal", "active"])
+    monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["222", "111"])
     monkeypatch.setattr(import_admrules.cache, "get_detail", lambda serial: details[serial])
     monkeypatch.setattr(import_admrules, "commit_admrule", lambda *args, **kwargs: True)
     monkeypatch.setattr(
@@ -307,4 +311,4 @@ def test_import_from_cache_commits_repeal_deletion(tmp_path, monkeypatch):
     counters = import_admrules.import_from_cache(tmp_path, commit=True)
 
     assert counters["committed"] == 2
-    assert deleted == [("행정안전부/소방청/고시/소방 고시/본문.md", "repeal")]
+    assert deleted == [("행정안전부/소방청/고시/소방 고시/본문.md", "222")]

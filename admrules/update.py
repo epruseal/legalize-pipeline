@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, prepare_attachments
+from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from core.github_actions import report_partial_fetch
 from core.recovery import pending
@@ -38,30 +38,44 @@ def _current_serials(entries: list[dict], limit: int | None = None) -> list[str]
     return serials[:limit] if limit is not None else serials
 
 
-def _publish_incremental(repo: Path, serials: list[str], selection: dict) -> dict[str, int]:
+def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False) -> dict[str, int]:
     def git(*args, check=True):
         return subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True)
 
-    if git("status", "--porcelain=v1").stdout:
+    if git("status", "--porcelain=v1", "--untracked-files=all").stdout:
         raise RuntimeError("Administrative rule update requires a clean worktree")
     base = git("rev-parse", "--verify", "HEAD", check=False)
     if base.returncode:
         raise RebuildRequired("Administrative rule rebuild required: daily updates require an existing HEAD")
-    if not serials:
-        require_current_snapshot(repo, selection)
-        return import_from_cache(repo, serials=[])
+    from .publication import identity, publish
+    from core.publication import publication_state, revision_evidence
+    expected = identity(repo) if expected is None else expected
+    if identity(repo) != expected:
+        raise RuntimeError("Administrative rule branch changed after handoff")
+    state = publication_state(repo)
+    originals = state.originals
+    evidence = revision_evidence(state)
+    from . import cache
+    serials = list(dict.fromkeys(serials + list(selection["rules"].values()) + sorted(evidence)))
+    for serial in evidence:
+        if cache.get_validated_detail(serial) is None:
+            raise RebuildRequired("Administrative rule rebuild required: published detail input is absent")
     with TemporaryDirectory(prefix="admrule-update-") as temporary:
         candidate = Path(temporary) / "candidate"
         git("worktree", "add", "--detach", str(candidate), base.stdout.decode().strip())
         try:
-            stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo)
+            stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo,
+                                      original_publications=originals, publication_evidence=evidence,
+                                      selected_serials=set(selection["rules"].values()))
             if not stats["errors"]:
+                from .snapshot import reconcile_published_selection
+                stats.update(reconcile_published_selection(candidate, selection))
                 require_current_snapshot(candidate, selection)
-                if git("rev-parse", "HEAD").stdout != base.stdout:
-                    raise RuntimeError("Administrative rule branch changed during update")
-                head = subprocess.check_output(["git", "-C", str(candidate), "rev-parse", "HEAD"])
-                if head != base.stdout:
-                    git("merge", "--ff-only", head.decode().strip())
+                head = subprocess.check_output(["git", "-C", str(candidate), "rev-parse", "HEAD"]).decode().strip()
+                if compiler_mode:
+                    from core.compiler_handoff import require_repeal_sources
+                    require_repeal_sources(candidate)
+                publish(repo, expected, head)
             return stats
         finally:
             git("worktree", "remove", "--force", str(candidate))
@@ -77,7 +91,17 @@ def run(
     org: str = "",
     days: int = 14,
     attachment_preparation: PreparationOptions | None = None,
+    compiler_manifest: Path | None = None,
+    compiler_attachments: str | None = None,
 ) -> dict[str, int]:
+    from core.compiler_handoff import require_compiler_handoff
+    require_compiler_handoff(repo, "admrules", manifest=compiler_manifest, attachments=compiler_attachments,
+                             full_commit=commit and limit is None and knd is None and not org,
+                             planned_rendering=effective_rendering(prepare=attachment_preparation is not None))
+    if attachment_preparation is not None:
+        configure_preparation_rendering()
+    from .publication import identity
+    initial = identity(repo) if commit and limit is None and knd is None and not org else None
     date_range = _date_range(days)
     logger.info("searching administrative rules in date range %s", date_range)
     entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit, date_range=date_range)
@@ -90,13 +114,20 @@ def run(
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     if full_run and fetch_errors:
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")
+    observed_serials: set[str] = set()
     if full_run:
-        selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers)
+        selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
+                                           observed_serials=observed_serials)
+        if commit:
+            from core.publication import publication_state, revision_evidence
+            published_serials = set(revision_evidence(publication_state(repo)))
+            import_serials = list(dict.fromkeys(import_serials + sorted(observed_serials & published_serials)))
     if attachment_preparation is not None:
         selected = list(dict.fromkeys(import_serials + (list(selection["rules"].values()) if full_run else [])))
         prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
     if full_run and commit:
-        import_stats = _publish_incremental(repo, import_serials, selection)
+        import_stats = _publish_incremental(repo, import_serials, selection, expected=initial,
+                                            compiler_mode=compiler_manifest is not None)
     else:
         import_stats = import_from_cache(repo, limit=None, commit=commit, serials=import_serials, skip_dedup=commit)
         if full_run and not import_stats["errors"]:
@@ -125,8 +156,15 @@ def main() -> None:
     parser.add_argument("--knd", action="append", help="행정규칙종류 code. Repeatable.")
     parser.add_argument("--org", default="", help="Optional law.go.kr org code filter")
     parser.add_argument("--days", type=int, default=14, help="Look back this many days for daily updates")
+    from core.compiler_handoff import add_compiler_arguments
+    add_compiler_arguments(parser)
     add_preparation_arguments(parser)
     args = parser.parse_args()
+    from core.compiler_handoff import require_compiler_handoff
+    require_compiler_handoff(args.repo, "admrules", manifest=args.compiler_manifest,
+                             attachments=args.compiler_attachments,
+                             full_commit=args.commit and args.limit is None and args.knd is None and not args.org,
+                             planned_rendering=effective_rendering(prepare=args.prepare_attachments, requested=args.attachments))
     attachment_preparation = apply_preparation_arguments(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
@@ -139,6 +177,8 @@ def main() -> None:
             org=args.org,
             days=args.days,
             attachment_preparation=attachment_preparation,
+            compiler_manifest=args.compiler_manifest,
+            compiler_attachments=args.compiler_attachments,
         )
     except RebuildRequired as exc:
         raise SystemExit(str(exc)) from exc

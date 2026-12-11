@@ -54,8 +54,9 @@ def test_search_admrules_history_uses_nw_2(monkeypatch):
 
 
 def test_get_admrule_detail_uses_cache(monkeypatch):
-    monkeypatch.setattr(api_client.cache, "get_detail", lambda serial: b"<cached />")
-    assert api_client.get_admrule_detail("123") == b"<cached />"
+    cached = b"<AdmRulService><ID>123</ID></AdmRulService>"
+    monkeypatch.setattr(api_client.cache, "get_detail", lambda serial: cached)
+    assert api_client.get_admrule_detail("123") == cached
 
 
 def test_get_admrule_detail_fetches_and_caches(monkeypatch):
@@ -111,7 +112,7 @@ def test_search_rejects_wrong_root_and_page(monkeypatch):
 
 
 def test_refresh_fetches_new_detail_instead_of_stale_status(monkeypatch):
-    monkeypatch.setattr(api_client.cache, "get_detail", lambda serial: b"<cached />")
+    monkeypatch.setattr(api_client.cache, "get_detail", lambda serial: b"<AdmRulService><ID>123</ID><status>N</status></AdmRulService>")
     monkeypatch.setattr(api_client, "_request", lambda *args: Response(b"<AdmRulService><ID>123</ID></AdmRulService>"))
     stored = []
     monkeypatch.setattr(api_client.cache, "put_detail", lambda *args: stored.append(args))
@@ -129,6 +130,23 @@ def test_wrong_serial_response_does_not_overwrite_cached_revision(tmp_path, monk
         with pytest.raises(RuntimeError, match="detail serial mismatch"):
             api_client.get_admrule_detail("123", refresh=True)
         assert api_client.cache.get_detail("123") == previous
+
+
+def test_explicit_refresh_repairs_invalid_cache_only_after_response_validation(tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.setattr(api_client.cache, "CACHE_DIR", tmp_path)
+    api_client.cache.put_detail("123", b"damaged cache")
+    with pytest.raises(Exception):
+        api_client.get_admrule_detail("123")
+    invalid = b"<AdmRulService><ID>456</ID></AdmRulService>"
+    monkeypatch.setattr(api_client, "_request", lambda *args: Response(invalid))
+    with pytest.raises(RuntimeError, match="serial mismatch"):
+        api_client.get_admrule_detail("123", refresh=True)
+    assert api_client.cache.get_detail("123") == b"damaged cache"
+    valid = b"<AdmRulService><ID>123</ID></AdmRulService>"
+    monkeypatch.setattr(api_client, "_request", lambda *args: Response(valid))
+    assert api_client.get_admrule_detail("123", refresh=True) == valid
+    assert api_client.cache.get_detail("123") == valid
 
 
 def test_no_result_response_preserves_cached_revision(tmp_path, monkeypatch, fixtures_dir):

@@ -150,7 +150,9 @@ A failed fetch or identity mismatch stops the update before publication.
 A lost body stops the update if the published document previously contained text or original document attachments.
 The update reports the additional published-body detail checks as `snapshot_refetched`.
 The daily update tests new revisions in a detached worktree and fast-forwards only if the resulting files match the verified selection.
-If a historical backfill, activation, withdrawal, or correction requires a different tree, the daily update reports `rebuild required`.
+The update can restore a selected revision when its rendered bytes match its original publication and the stored snapshot.
+The candidate retains the same identity set and rejects another identity at the selected path.
+The update reports `rebuild required` for unverified removals, changed publication bytes, or a missing stored selection.
 Validate and compare a fresh compiler output before replacing the published repository.
 Partial workflow probes cannot push and do not apply the global selection.
 Import deduplication reads the current branch history. An archive branch does not suppress a missing revision in `main`.
