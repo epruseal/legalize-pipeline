@@ -10,6 +10,40 @@ def isolate_reviewed_source_defects(monkeypatch):
     monkeypatch.setattr(update.deferred_revisions, "load_entries", lambda: {})
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_preparation_excludes_deferred_and_no_result(tmp_path, monkeypatch, fail):
+    from core.attachments import AttachmentCacheError, PreparationOptions
+
+    class Counter:
+        def snapshot(self):
+            return 0, 3, 0
+
+    entries = [{"자치법규일련번호": serial} for serial in ["1", "2", "3"]]
+    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: entries)
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: entries)
+    monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
+    monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), set()))
+    monkeypatch.setattr(update, "_deferred_serials", lambda serials: {"2"})
+    monkeypatch.setattr(update.cache, "load_no_result_serials", lambda: {"3"})
+    monkeypatch.setattr(update.cache, "get_detail", lambda *args, **kwargs: None)
+    events = []
+
+    def prepare(corpus, ids, options):
+        events.append(("prepare", ids))
+        if fail:
+            raise AttachmentCacheError("failed")
+
+    monkeypatch.setattr(update, "prepare_attachments", prepare)
+    monkeypatch.setattr(update, "import_from_cache", lambda *args, **kwargs: events.append(("import", kwargs["serials"])) or {"errors": 0})
+    if fail:
+        with pytest.raises(AttachmentCacheError):
+            update.run(repo=tmp_path, commit=True, limit=3, attachment_preparation=PreparationOptions())
+        assert events == [("prepare", ["history/1"])]
+    else:
+        update.run(repo=tmp_path, commit=True, limit=3, attachment_preparation=PreparationOptions())
+        assert events == [("prepare", ["history/1"]), ("import", ["1"])]
+
+
 def test_run_fetches_then_imports(tmp_path, monkeypatch):
     class Counter:
         def snapshot(self):

@@ -7,7 +7,7 @@
 - `api_client.py` — `ordin` API 래퍼. `search_ordinances(nw=...)` 로 현행/연혁 검색 지원.
 - `cache.py` — detail XML 캐시 (`.cache/ordinance/<MST>.xml`).
 - `checkpoint.py` — 페이지·상세 진행 체크포인트(`.cache/.ordinance-checkpoint.json`).
-- `fetch_cache.py` — 연혁 포함 전체 수집 루프. 기본 동작은 **nw=2(연혁)**.
+- `fetch_cache.py`: 기본 현행 목록(`nw=1`) 수집과 명시적 `--history` 연혁 목록(`nw=2`) 수집을 제공합니다.
 - `failures.py` — 조회 실패 레코드 JSONL 기록 (`.cache/ordinance_failures.jsonl`).
 - `converter.py` — XML → Markdown/frontmatter 변환.
 - `byls_metadata.py` — 별표·별지 첨부파일 메타데이터 헬퍼.
@@ -19,19 +19,17 @@
 
 ```bash
 cd legalize-pipeline
-LAW_OC=<api_key> python -m ordinances.fetch_cache --skip-quota-check --workers 40
+LAW_OC=<api_key> python -m ordinances.fetch_cache --history --skip-quota-check --workers 40
 ```
 
-기본으로 **nw=2(연혁)** 크롤을 수행하고 MST(`자치법규일련번호`) 기준으로 dedup한다.
+기본 수집은 `nw=1` 현행 목록을 사용합니다. `--history`를 명시하면 `nw=2` 연혁 목록을 수집하며 MST(`자치법규일련번호`)로 중복을 제거합니다.
 
-목록 크롤 결과 재사용은 자동이 아니라 명시적 opt-in이다 — 완전 무필터 전체 크롤일 때만
-저장되고, 재사용하려면 `--skip-list`를 직접 줘야 한다. 자동 재사용은 신설 자치법규가
-목록에서 영구히 빠지는 사고로 이어지므로 기본값이 아니다.
+수집기는 무필터 전체 연혁 목록만 저장합니다. 저장한 목록을 재사용하려면 `--history --skip-list`를 명시합니다. 기본 수집은 목록을 다시 조회합니다.
 
 현행본만 수집하려면:
 
 ```bash
-LAW_OC=<api_key> python -m ordinances.fetch_cache --skip-history --skip-quota-check
+LAW_OC=<api_key> python -m ordinances.fetch_cache --skip-quota-check
 ```
 
 ### 일별 증분 수집
@@ -41,6 +39,12 @@ LAW_OC=<api_key> python -m ordinances.update
 ```
 
 `update.py`는 공포일자 범위로 신규 공포 건만 수집한다 (연혁 backfill 불필요).
+
+### 자동 첨부 준비
+
+`ordinances.update --prepare-attachments`는 상세 수신과 유보 판 제외 뒤 실제 import 대상의 첨부를 준비합니다. no-result는 준비와 import에서 제외합니다. 준비와 import는 historical 캐시를 우선하며 일련번호가 일치하는 legacy 캐시만 fallback으로 읽습니다. 준비 실패는 게시를 차단합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
+
+실패 재시도에는 `--retry-failed-attachments`를 명시합니다. 변환기와 timeout, 모의 시험 명령 및 미완료 운영 전환 절차는 루트 `README.md`의 자동 첨부 준비 절을 따릅니다.
 
 ### 별표와 별지 첨부 원문 (선택)
 

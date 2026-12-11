@@ -438,7 +438,7 @@ def _metadata_from_xml(root: ElementTree.Element) -> dict:
     return metadata
 
 
-def _attachment_nodes(root: ElementTree.Element) -> list[dict]:
+def _attachment_nodes(root: ElementTree.Element, *, include_unlinked: bool = False) -> list[dict]:
     attachments = []
     nodes = []
     for bylaw in root.findall(".//별표"):
@@ -450,7 +450,7 @@ def _attachment_nodes(root: ElementTree.Element) -> list[dict]:
     for idx, node in enumerate(nodes, start=1):
         file_link = _absolute_law_url(_find_first(node, ("별표서식파일링크", "별표파일링크")))
         pdf_link = _absolute_law_url(_find_first(node, ("별표서식PDF파일링크", "별표PDF파일링크")))
-        if not file_link and not pdf_link:
+        if not include_unlinked and not file_link and not pdf_link:
             continue
         attachment = {
             "별표번호": _find_first(node, ("별표번호",)) or f"별표 {idx}",
@@ -466,19 +466,29 @@ def _attachment_nodes(root: ElementTree.Element) -> list[dict]:
     return attachments
 
 
-def _source_attachment_nodes(root: ElementTree.Element) -> list[dict]:
+def _source_attachment_nodes(root: ElementTree.Element, *, include_unlinked: bool = False) -> list[dict]:
     attachments = []
     for node in root.findall(".//첨부파일"):
         title = ""
+        pending_name = False
+        first_attachment = len(attachments)
         for child in node:
             if child.tag == "첨부파일명":
+                if include_unlinked and pending_name:
+                    attachments.append({"별표구분": "원문첨부", "제목": title})
                 title = normalize_nfc((child.text or "").strip())
+                pending_name = True
             elif child.tag == "첨부파일링크":
                 link = _absolute_law_url(child.text or "")
-                if link:
+                if include_unlinked and (not pending_name or not title):
+                    link = ""
+                if link or include_unlinked:
                     attachments.append({"별표번호": f"원문 {len(attachments) + 1}", "별표가지번호": "",
                                         "별표구분": "원문첨부", "제목": title, "파일링크": link})
                 title = ""
+                pending_name = False
+        if include_unlinked and (pending_name or len(attachments) == first_attachment):
+            attachments.append({"별표구분": "원문첨부", "제목": title})
     return attachments
 
 

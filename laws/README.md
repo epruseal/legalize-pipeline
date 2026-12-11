@@ -20,6 +20,12 @@
 | `generate_metadata.py` | metadata.json, stats.json 생성 |
 | `validate.py` | 유효성 검증 (frontmatter, Unicode, 정합성) |
 
+## 자동 첨부 준비
+
+`laws.update --prepare-attachments`는 상세 확보, 필터와 과거판 검사 뒤 MST의 첨부를 준비하고 렌더링합니다. 기존 `--attachments`는 렌더링 전용입니다. 기본값은 OFF입니다. `--dry-run`은 첨부를 쓰지 않습니다. 준비 실패 판은 게시하거나 성공 checkpoint에 기록하지 않습니다. 이전에 커밋한 판은 유지합니다.
+
+실패 재시도에는 `--retry-failed-attachments`를 명시합니다. 변환기와 timeout, 모의 시험 명령 및 미완료 운영 전환 절차는 루트 `README.md`의 자동 첨부 준비 절을 따릅니다.
+
 ## CLI 사용법
 
 모든 명령은 `python -m laws.*` 형식으로 실행합니다.

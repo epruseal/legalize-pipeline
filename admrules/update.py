@@ -7,7 +7,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from core.attachments import add_rendering_argument, apply_rendering_argument
+from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, prepare_attachments
+from .attachments import CORPUS as ATTACHMENT_CORPUS
 from core.github_actions import report_partial_fetch
 
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
@@ -74,6 +75,7 @@ def run(
     knd: list[str] | None = None,
     org: str = "",
     days: int = 14,
+    attachment_preparation: PreparationOptions | None = None,
 ) -> dict[str, int]:
     date_range = _date_range(days)
     logger.info("searching administrative rules in date range %s", date_range)
@@ -89,6 +91,9 @@ def run(
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")
     if full_run:
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers)
+    if attachment_preparation is not None:
+        selected = list(dict.fromkeys(import_serials + (list(selection["rules"].values()) if full_run else [])))
+        prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
     if full_run and commit:
         import_stats = _publish_incremental(repo, import_serials, selection)
     else:
@@ -116,9 +121,9 @@ def main() -> None:
     parser.add_argument("--knd", action="append", help="행정규칙종류 code. Repeatable.")
     parser.add_argument("--org", default="", help="Optional law.go.kr org code filter")
     parser.add_argument("--days", type=int, default=14, help="Look back this many days for daily updates")
-    add_rendering_argument(parser)
+    add_preparation_arguments(parser)
     args = parser.parse_args()
-    apply_rendering_argument(args)
+    attachment_preparation = apply_preparation_arguments(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         stats = run(
@@ -129,6 +134,7 @@ def main() -> None:
             knd=args.knd,
             org=args.org,
             days=args.days,
+            attachment_preparation=attachment_preparation,
         )
     except RebuildRequired as exc:
         raise SystemExit(str(exc)) from exc

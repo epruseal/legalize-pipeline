@@ -187,6 +187,30 @@ python -m laws.import_laws --from-cache --attachments
 - `fetch`, `convert`, `status`는 읽을 수 없는 키(키 경로가 일반 파일이거나 키 디렉터리에 권한이 없는 경우, `file.bin`이나 `converted.md`가 디렉터리이거나 권한이 없는 경우, 손상된 기록)를 건너뛰고 오류로 알린 뒤 나머지 키를 계속 처리합니다. 오류가 하나라도 있으면 종료 코드 1로 끝납니다.
 - `convert`는 성공 기록이 있어도 `converted.md`가 없거나, sha256과 크기가 기록과 다르거나, UTF-8이 아니면 다시 변환합니다. `status`는 그런 키를 `손상`으로 세고 빌드도 그 키에서 멈춥니다.
 
+#### update의 자동 첨부 준비 (기본 OFF)
+
+세 코퍼스의 update는 `--prepare-attachments`로 선택 판의 원문 수집, kordoc 변환과 상태 확인을 순서대로 수행합니다. 이 옵션은 첨부 렌더링도 켭니다. 기존 `--attachments`는 캐시 렌더링만 수행합니다.
+
+- 실패 기록 재시도는 `--retry-failed-attachments`를 함께 줄 때만 수행합니다. 네트워크 요청의 제한된 내부 재시도는 기존 fetch 정책을 따릅니다.
+- 변환기는 `--kordoc` 또는 `KORDOC_BIN`을 사용합니다. `--attachment-timeout`의 기본값은 기존 convert와 같은 120초입니다.
+- 선택 첨부에 링크오류, 미수집, 수집실패, 미변환, 변환실패 또는 손상이 남으면 update는 비영 종료하며 해당 판을 게시하지 않습니다. 성공 캐시는 재사용합니다. 자동 준비는 원천 XML의 첨부 노드를 링크 필터 전에 확인하므로 빈 링크도 실패합니다. OFF와 렌더링 전용 모드는 기존 필터와 출력을 유지합니다.
+- 자치법규 첨부 준비와 import는 같은 저장 유형 판정을 사용합니다. 저장 제외 유형의 첨부는 준비하지 않으므로 정상 조례의 게시를 막지 않습니다.
+- 법령은 상세, 필터와 과거판 검사를 마친 MST를 준비합니다. 실패 판의 성공 checkpoint와 최종 cursor는 기록하지 않습니다. 앞서 커밋한 다른 판은 되돌리지 않습니다. `--dry-run`은 첨부 캐시를 만들거나 쓰지 않습니다.
+- 행정규칙은 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 준비는 import와 최종 현행 트리 비교보다 먼저 끝납니다. snapshot 작성 중 기존 재조회는 유지합니다.
+- 자치법규는 상세 수신 뒤 유보 판과 no-result를 제외한 실제 import 대상을 준비합니다. 준비와 import는 historical 캐시를 우선하며 일련번호가 일치하는 legacy 캐시만 fallback으로 읽습니다.
+
+운영 runner와 스케줄은 변경하지 않았습니다. 새 모드 전환과 실제 구축은 미완료입니다. 전환에는 별도 승인이 필요합니다. 새 ON 저장소는 기존 OFF 저장소와 분리해 구축합니다. 구축 전 원천 및 첨부 캐시 쓰기를 중지하고 상태를 고정합니다. quota, 디스크 용량과 메모리 예산을 확정한 뒤 현행 본문과 이력을 검증합니다. 검증 뒤 작업 checkout과 checkpoint를 일관되게 교체합니다. 실패하면 기존 저장소와 checkpoint로 복구합니다.
+
+기존 판의 첨부 재시도는 이미 게시한 Git 본문을 갱신하지 않습니다. 누락 상태를 반영하려면 새 저장소에서 rebuild가 필요합니다. 이미 ON 모드로 게시한 판의 파일 교체나 원문 변경도 이 옵션이 자동 허용하지 않습니다.
+
+모의 회귀 검사는 저장소 루트에서 다음 명령으로 실행합니다. `--basetemp`에는 매 실행마다 새 작업 소유 경로를 지정합니다. 시험은 네트워크와 변환기를 모의 구현으로 대체합니다.
+
+```bash
+python -m pytest tests/test_core/test_attachments.py tests/test_laws tests/test_admrules tests/test_ordinances --basetemp=/path/to/new-owned-test-dir
+```
+
+별도 lint 또는 build 게이트는 이 첨부 변경에 정의하지 않았습니다.
+
 #### 저장소 모드 불변식
 
 한 데이터 저장소는 처음 빌드한 모드(첨부 켬 또는 끔)를 이후 모든 rebuild와 update에서 그대로 씁니다.
