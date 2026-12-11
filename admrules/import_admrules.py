@@ -220,8 +220,9 @@ def import_from_cache(
     reset_path_registry()
     verified_paths = reserve_publication_paths(repo_dir, original_publications) if original_publications is not None else {}
     from .converter import reserve_path
+    current_owners = {path: identity for identity, path, _ in _current_documents(repo_dir)}
     for (identity, revision), path in verified_paths.items():
-        if revision in (selected_serials or set()):
+        if revision in (selected_serials or set()) and current_owners.get(path, identity) == identity:
             reserve_path(path, identity)
     entries = []
     for serial, raw in cached_entries(limit, serials):
@@ -230,7 +231,7 @@ def import_from_cache(
             continue
         try:
             metadata = metadata_from_raw(raw)
-            historical = (admrule_identity(metadata), serial) in verified_paths and serial not in (selected_serials or set())
+            historical = (admrule_identity(metadata), serial) in verified_paths
             rel_path = "" if is_repeal_revision(metadata) else publication_path(metadata, verified_paths, reserve=not historical)
             markdown = xml_to_markdown(raw)
             from core.publication import document_fields
@@ -269,6 +270,8 @@ def import_from_cache(
                 continue
             if previous_path:
                 previous = _frontmatter_from_markdown(repo_dir / previous_path)
+                if admrule_identity(previous) != entry["identity"]:
+                    raise RebuildRequired("Administrative rule rebuild required: stale path has another owner")
                 if _sort_key({"metadata": previous, "rel_path": previous_path})[:2] > _sort_key(entry)[:2]:
                     from core.publication import published
                     if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):

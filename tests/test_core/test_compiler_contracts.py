@@ -695,3 +695,79 @@ def test_reselected_original_path_precedes_new_identity_assignment(tmp_path, mon
     assert update._publish_incremental(repo, serials, selected)['committed'] == 0
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert all(publication_state(repo).originals[key] == blobs for key, blobs in before.items())
+
+
+@pytest.mark.parametrize('schedule', ['split', 'joint', 'joint-reversed'])
+def test_current_owner_moves_before_original_selection_projection(tmp_path, monkeypatch, schedule):
+    from admrules import api_client, cache, update
+    from admrules.converter import xml_to_markdown
+    from core.publication import publication_state
+    repo, store, manifest = compile_baseline(tmp_path, 'admrules', {'123': rule_xml()})
+    monkeypatch.setattr(cache, 'CACHE_DIR', store)
+    old = next(repo.rglob('본문.md'))
+    initial = old.read_bytes()
+    current = []
+    monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: list(current))
+    def refresh(serial, *, refresh=False):
+        assert refresh and serial in {row['행정규칙일련번호'] for row in current}
+        return cache.get_validated_detail(serial)
+    monkeypatch.setattr(api_client, 'get_admrule_detail', refresh)
+    monkeypatch.setattr(api_client, '_request', lambda *a, **kw: pytest.fail('unexpected request'))
+    def run(*pairs):
+        current[:] = [{'행정규칙ID': identity, '행정규칙일련번호': serial, '현행연혁구분': '현행'} for identity, serial in pairs]
+        result = update.run(repo=repo, workers=1, commit=True, compiler_manifest=manifest, compiler_attachments='off')
+        assert result['errors'] == 0
+        return result
+    renamed = rule_xml('125').replace('시험 지침'.encode(), '새 지침'.encode())
+    second = rule_xml('126', '20240603').replace(b'ABC', b'DEF')
+    moved = rule_xml('127', '20240604').replace(b'ABC', b'DEF').replace('시험 지침'.encode(), '별도 지침'.encode())
+    cache.put_detail('125', renamed)
+    assert run(('ABC', '125'))['committed'] == 1
+    cache.put_detail('126', second)
+    assert run(('ABC', '125'), ('DEF', '126'))['committed'] == 1
+    origins = dict(publication_state(repo).originals)
+    cache.put_detail('127', moved)
+    if schedule == 'split':
+        assert run(('ABC', '125'), ('DEF', '127'))['committed'] == 1
+    pairs = [('ABC', '123'), ('DEF', '127')]
+    if schedule == 'joint-reversed':
+        pairs.reverse()
+    result = run(*pairs)
+    assert old.read_bytes() == initial
+    expected = {str(old.relative_to(repo)): initial,
+                '행정안전부/_본부/고시/별도 지침/본문.md': xml_to_markdown(moved).encode()}
+    assert {str(path.relative_to(repo)): path.read_bytes() for path in repo.rglob('본문.md')} == expected
+    assert all(publication_state(repo).originals[key] == values for key, values in origins.items())
+    assert result['committed'] == int(schedule != 'split')
+    head = git(repo, 'rev-parse', 'HEAD')
+    retry = run(*pairs)
+    assert retry['committed'] == retry['snapshot_committed'] == 0
+    assert git(repo, 'rev-parse', 'HEAD') == head
+
+
+def test_new_revision_uses_current_occupancy_before_later_move(tmp_path, monkeypatch):
+    from admrules import cache, update
+    from admrules.import_admrules import import_from_cache
+    from core.publication import document_fields, publication_state
+    from tests.test_admrules.test_snapshot import init_repo
+    repo = tmp_path / 'repo'
+    init_repo(repo)
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    occupant = rule_xml('126', '20240601').replace(b'ABC', b'DEF')
+    cache.put_detail('126', occupant)
+    assert import_from_cache(repo, serials=['126'], commit=True)['committed'] == 1
+    cache.put_detail('127', rule_xml('127', '20240602'))
+    cache.put_detail('128', rule_xml('128', '20240603').replace(b'ABC', b'DEF').replace('시험 지침'.encode(), '별도 지침'.encode()))
+    selection = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': {'ABC': '127', 'DEF': '128'}, 'required_body_ids': ['ABC', 'DEF']}
+    from admrules import snapshot
+    (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).write_text(json.dumps(selection))
+    result = update._publish_incremental(repo, ['127', '128'], selection)
+    assert result['errors'] == 0 and result['committed'] == 2
+    state = publication_state(repo)
+    abc_path = next(iter(state.originals[('ABC', '127')]))[0].decode()
+    assert abc_path != '행정안전부/_본부/고시/시험 지침/본문.md'
+    assert document_fields((repo / abc_path).read_bytes())['행정규칙ID'] == 'ABC'
+    head = git(repo, 'rev-parse', 'HEAD')
+    retry = update._publish_incremental(repo, ['127', '128'], selection)
+    assert retry['committed'] == retry['snapshot_committed'] == 0
+    assert git(repo, 'rev-parse', 'HEAD') == head
