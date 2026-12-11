@@ -829,3 +829,76 @@ def test_plain_rebuild_retains_cache_order_path_blob_assignment(tmp_path, monkey
     path = repo / '행정안전부/_본부/고시/시험 지침/본문.md'
     assert document_fields(path.read_bytes())['행정규칙일련번호'] == '10'
     assert git(repo, 'log', '--reverse', '--format=%B').decode().find('행정규칙일련번호: 2') < git(repo, 'log', '--reverse', '--format=%B').decode().find('행정규칙일련번호: 10')
+
+
+def test_equal_numeric_serial_restores_planned_path_order(tmp_path, monkeypatch):
+    from admrules import api_client, cache, update
+    from core.publication import publication_state
+    trees = []
+    for schedule in ('split', 'joint', 'reversed'):
+        repo, store, manifest = compile_baseline(tmp_path / schedule, 'admrules', {'123': rule_xml()})
+        monkeypatch.setattr(cache, 'CACHE_DIR', store)
+        originals = publication_state(repo).originals.copy()
+        rows = []
+        monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: list(rows))
+        monkeypatch.setattr(api_client, '_request', lambda *a, **kw: pytest.fail('unexpected request'))
+        def refresh(serial, *, refresh=False):
+            assert refresh and serial in {row['행정규칙일련번호'] for row in rows}
+            return cache.get_validated_detail(serial)
+        monkeypatch.setattr(api_client, 'get_admrule_detail', refresh)
+        def publish(pairs):
+            rows[:] = [{'행정규칙ID': identity, '행정규칙일련번호': serial, '현행연혁구분': '현행'} for identity, serial in pairs]
+            result = update.run(repo=repo, workers=1, commit=True, compiler_manifest=manifest, compiler_attachments='off')
+            assert result['errors'] == 0
+            return result
+        cache.put_detail('0127', rule_xml('0127', '20240603').replace('시험 지침'.encode(), '별도 지침'.encode()))
+        pairs = [('ABC', '0127'), ('DEF', '127')]
+        if schedule == 'split':
+            assert publish(pairs[:1])['committed'] == 1
+        cache.put_detail('127', rule_xml('127', '20240603').replace(b'ABC', b'DEF'))
+        if schedule == 'reversed':
+            pairs.reverse()
+        assert publish(pairs)['committed'] == (1 if schedule == 'split' else 2)
+        state = publication_state(repo)
+        assert all(state.originals[key] == blobs for key, blobs in originals.items())
+        assert next(iter(state.originals[('DEF', '127')]))[0].decode() == '행정안전부/_본부/고시/시험 지침/본문.md'
+        head = git(repo, 'rev-parse', 'HEAD')
+        retry = publish(pairs)
+        assert retry['committed'] == retry['snapshot_committed'] == 0
+        assert git(repo, 'rev-parse', 'HEAD') == head
+        trees.append(git(repo, 'rev-parse', 'HEAD^{tree}'))
+    assert len(set(trees)) == 1
+
+
+def test_planning_registry_is_separate_and_includes_published_repeals(tmp_path, monkeypatch):
+    from admrules import cache, converter, import_admrules
+    from tests.test_admrules.test_snapshot import init_repo
+    metadata = {'행정규칙ID': 'ABC', '행정규칙일련번호': '1', '행정규칙명': '시험 지침', '행정규칙종류': '고시'}
+    converter.reset_path_registry()
+    actual = converter.get_admrule_path(metadata)
+    before = converter._assigned_paths.copy()
+    plan = {}
+    other = dict(metadata, 행정규칙ID='DEF', 행정규칙일련번호='2')
+    assert converter.get_admrule_path(other, registry=plan) == actual
+    assert converter._assigned_paths == before
+    assert converter.get_admrule_path(other) != actual
+    assert plan == {actual: 'DEF'}
+    repo = tmp_path / 'repo'
+    init_repo(repo)
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    cache.put_detail('123', rule_xml())
+    assert import_admrules.import_from_cache(repo, serials=['123'], commit=True)['committed'] == 1
+    cache.put_detail('124', rule_xml('124').replace('일부개정'.encode(), '폐지'.encode()))
+    calls = []
+    original = converter.get_admrule_path
+    def record(metadata, *, registry=None):
+        if registry is not None:
+            calls.append((metadata['행정규칙일련번호'], id(registry)))
+        return original(metadata, registry=registry)
+    monkeypatch.setattr(import_admrules, 'get_admrule_path', record)
+    from core.publication import publication_state
+    result = import_admrules.import_from_cache(repo, serials=['123', '124'], commit=True,
+                                               original_publications=publication_state(repo).originals)
+    assert result['errors'] == 0 and result['skipped'] == 1 and result['committed'] == 1
+    assert [serial for serial, _ in calls] == ['123', '124']
+    assert len({registry for _, registry in calls}) == 1

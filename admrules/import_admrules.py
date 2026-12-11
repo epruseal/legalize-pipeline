@@ -84,7 +84,7 @@ def _sort_key(entry: dict) -> tuple[str, int, str]:
         serial_key = int(serial)
     except ValueError:
         serial_key = 2**63 - 1
-    return date, serial_key, entry["rel_path"]
+    return date, serial_key, entry.get("sort_path", entry["rel_path"])
 
 
 def _remove_stale_path(repo_dir: Path, rel_path: str) -> bool:
@@ -225,12 +225,16 @@ def import_from_cache(
         if revision in (selected_serials or set()) and current_owners.get(path, identity) == identity:
             reserve_path(path, identity)
     entries = []
+    planning_registry: dict[str, str] = {}
     for serial, raw in cached_entries(limit, serials):
         if not raw:
             counters["skipped"] += 1
             continue
         try:
             metadata = metadata_from_raw(raw)
+            # Reproduce the base ordering plan without reserving write paths.
+            sort_path = (get_admrule_path(metadata, registry=planning_registry)
+                         if original_publications is not None else None)
             historical = (admrule_identity(metadata), serial) in verified_paths
             rel_path = "" if is_repeal_revision(metadata) else (
                 publication_path(metadata, verified_paths, reserve=False) if historical else
@@ -246,6 +250,7 @@ def import_from_cache(
                 "identity": admrule_identity(metadata) or serial,
                 "metadata": metadata,
                 "rel_path": rel_path,
+                "sort_path": rel_path if sort_path is None else sort_path,
                 "repeal": is_repeal_revision(metadata),
                 "markdown": markdown,
             })

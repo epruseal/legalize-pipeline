@@ -339,8 +339,9 @@ def reserve_path(path: str, identity: str) -> None:
     _assigned_paths[path] = identity
 
 
-def get_admrule_path(metadata: dict) -> str:
-    """Return ``{상위기관}/{소관기관}/{종류}/{행정규칙명}/본문.md``."""
+def get_admrule_path(metadata: dict, *, registry: dict[str, str] | None = None) -> str:
+    """Assign a path in the supplied registry, or the current write registry."""
+    assigned = _assigned_paths if registry is None else registry
     top, agency = resolve_ministry_names(
         metadata.get("소관부처명", ""),
         metadata.get("상위기관명") or metadata.get("상위부처명", ""),
@@ -359,9 +360,9 @@ def get_admrule_path(metadata: dict) -> str:
     name = safe_path_part(metadata.get("행정규칙명", ""), suffix_on_truncate=serial)
     org_prefix = "/".join(org_parts)
     base = f"{org_prefix}/{rule_type}/{name}/본문.md"
-    existing = _assigned_paths.get(base)
+    existing = assigned.get(base)
     if existing is None or existing == identity:
-        _assigned_paths[base] = identity
+        assigned[base] = identity
         return base
 
     issue_no = str(metadata.get("발령번호", ""))
@@ -372,17 +373,17 @@ def get_admrule_path(metadata: dict) -> str:
         safe_path_part(f"{issue_no}_{serial}"),
     ):
         path = f"{org_prefix}/{rule_type}/{name}_{suffix}/본문.md"
-        existing = _assigned_paths.get(path)
+        existing = assigned.get(path)
         if existing is None or existing == identity:
-            _assigned_paths[path] = identity
+            assigned[path] = identity
             return path
 
     idx = 2
     while True:
         path = f"{org_prefix}/{rule_type}/{name}_{safe_path_part(serial)}_{idx}/본문.md"
-        existing = _assigned_paths.get(path)
+        existing = assigned.get(path)
         if existing is None or existing == identity:
-            _assigned_paths[path] = identity
+            assigned[path] = identity
             return path
         idx += 1
 
