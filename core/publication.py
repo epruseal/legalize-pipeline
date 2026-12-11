@@ -236,7 +236,7 @@ def _apply(commit: _Commit, paths: dict, counts: Counter, fields: dict, *, rever
             counts[(corpus, identity)] += 1
 
 
-def _record(commit, fields, records, result_counts, parent_counts, parent_trees, deleted_identity=None, originals=None):
+def _record(commit, fields, records, result_counts, parent_counts, parent_trees, deleted_identity=None, originals=None, repeal_sources=None):
     for path, _, new in commit.changes:
         if new == _ZERO:
             continue
@@ -267,6 +267,10 @@ def _record(commit, fields, records, result_counts, parent_counts, parent_trees,
         deleted = deleted_identity
     if empty or deleted:
         records.add(("admrules_repeal", identity, serial))
+        if repeal_sources is not None:
+            raw = tuple(tuple(_markers(commit.message, key)) for key in
+                        ("행정규칙ID", "제개정구분", "제개정구분코드"))
+            repeal_sources.setdefault((identity, serial), set()).add(raw)
         if explicit:
             records.add(("admrules", identity, serial))
 
@@ -280,6 +284,7 @@ class _State:
     counts: Counter
     tree: str
     originals: dict = field(default_factory=dict)
+    repeal_sources: dict = field(default_factory=dict)
 
 
 def _publications(repo: str, tip: str) -> _State:
@@ -334,11 +339,12 @@ def _publications(repo: str, tip: str) -> _State:
         stack.extend((child, False) for child in children[oid])
     empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     originals = {}
+    repeal_sources = {}
     for commit in commits.values():
         _record(commit, fields, records, saved_counts[commit.oid],
                 [saved_counts[parent] for parent in commit.parents],
-                [commits[parent].tree for parent in commit.parents] or [empty_tree], deleted.get(commit.oid), originals)
-    return _State(tip, records, fields, head_paths, head_counts, commits[tip].tree, originals)
+                [commits[parent].tree for parent in commit.parents] or [empty_tree], deleted.get(commit.oid), originals, repeal_sources)
+    return _State(tip, records, fields, head_paths, head_counts, commits[tip].tree, originals, repeal_sources)
 
 
 _SESSION_RECORDS = {}
@@ -359,7 +365,7 @@ def remember_commit(repo: Path, previous: str, paths: list[Path], message: str =
     repeal = _repeal(commit)
     prior = {("admrules", repeal[0]): state.counts[("admrules", repeal[0])]} if repeal else {}
     _apply(commit, state.paths, state.counts, state.fields)
-    _record(commit, state.fields, state.records, state.counts, [prior] if previous else [], [state.tree], originals=state.originals)
+    _record(commit, state.fields, state.records, state.counts, [prior] if previous else [], [state.tree], originals=state.originals, repeal_sources=state.repeal_sources)
     state.tip, state.tree = tip, commit.tree
 
 

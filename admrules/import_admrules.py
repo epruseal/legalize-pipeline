@@ -121,6 +121,48 @@ def _current_paths_by_identity(repo_dir: Path) -> dict[str, str]:
     return {identity: path for identity, path, _ in _current_documents(repo_dir)}
 
 
+def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | None = None) -> dict[tuple[str, str], str]:
+    """Separate current ownership from each revision's original path."""
+    from .converter import reserve_path
+    owners = {}
+    identities = {}
+    for identity, path, _ in _current_documents(repo):
+        if identity in identities and identities[identity] != path:
+            raise RebuildRequired("Administrative rule rebuild required: ambiguous current identity path")
+        identities[identity] = path
+        owners[path] = identity
+    paths = {}
+    for key, entries in originals.items():
+        candidates = {path.decode() for path, _ in entries}
+        if len(candidates) != 1:
+            raise RebuildRequired("Administrative rule rebuild required: ambiguous original publication path")
+        paths[key] = next(iter(candidates))
+    for path, identity in owners.items():
+        if selection is None or identity not in selection:
+            reserve_path(path, identity)
+    if selection is not None:
+        selected_owners = {}
+        for identity, serial in selection.items():
+            path = paths.get((identity, serial))
+            if path is not None:
+                if path in selected_owners and selected_owners[path] != identity:
+                    raise RebuildRequired("Administrative rule rebuild required: selected path has another owner")
+                selected_owners[path] = identity
+                reserve_path(path, identity)
+    return paths
+
+
+def publication_path(metadata: dict, paths: dict) -> str:
+    """Use the verified revision path, or assign a new unoccupied path."""
+    from .converter import reserve_path
+    key = (admrule_identity(metadata), str(metadata.get("행정규칙일련번호") or ""))
+    path = paths.get(key)
+    if path is None:
+        return get_admrule_path(metadata)
+    reserve_path(path, key[0])
+    return path
+
+
 def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *, selected: bool = False) -> None:
     """Reject revised publication bytes except one nonselected Y/N observation."""
     serial = entry["serial"]
@@ -175,6 +217,7 @@ def import_from_cache(
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     repo_dir.mkdir(parents=True, exist_ok=True)
     reset_path_registry()
+    verified_paths = reserve_publication_paths(repo_dir, original_publications) if original_publications is not None else {}
     entries = []
     for serial, raw in cached_entries(limit, serials):
         if not raw:
@@ -182,7 +225,7 @@ def import_from_cache(
             continue
         try:
             metadata = metadata_from_raw(raw)
-            rel_path = "" if is_repeal_revision(metadata) else get_admrule_path(metadata)
+            rel_path = "" if is_repeal_revision(metadata) else publication_path(metadata, verified_paths)
             markdown = xml_to_markdown(raw)
             from core.publication import document_fields
             rendered = document_fields(markdown.encode("utf-8"))

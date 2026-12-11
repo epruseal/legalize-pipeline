@@ -38,7 +38,7 @@ def _current_serials(entries: list[dict], limit: int | None = None) -> list[str]
     return serials[:limit] if limit is not None else serials
 
 
-def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None) -> dict[str, int]:
+def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False) -> dict[str, int]:
     def git(*args, check=True):
         return subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True)
 
@@ -72,6 +72,9 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
                 stats.update(reconcile_published_selection(candidate, selection))
                 require_current_snapshot(candidate, selection)
                 head = subprocess.check_output(["git", "-C", str(candidate), "rev-parse", "HEAD"]).decode().strip()
+                if compiler_mode:
+                    from core.compiler_handoff import require_repeal_sources
+                    require_repeal_sources(candidate)
                 publish(repo, expected, head)
             return stats
         finally:
@@ -123,7 +126,8 @@ def run(
         selected = list(dict.fromkeys(import_serials + (list(selection["rules"].values()) if full_run else [])))
         prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
     if full_run and commit:
-        import_stats = _publish_incremental(repo, import_serials, selection, expected=initial)
+        import_stats = _publish_incremental(repo, import_serials, selection, expected=initial,
+                                            compiler_mode=compiler_manifest is not None)
     else:
         import_stats = import_from_cache(repo, limit=None, commit=commit, serials=import_serials, skip_dedup=commit)
         if full_run and not import_stats["errors"]:

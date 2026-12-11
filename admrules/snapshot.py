@@ -321,14 +321,16 @@ def validate_snapshot_inputs(*, require_snapshot: bool = False) -> None:
 
 
 def _snapshot_changes(repo: Path, snapshot: dict) -> tuple[list[str], dict[str, str]]:
-    from .import_admrules import _current_documents
+    from .import_admrules import _current_documents, reserve_publication_paths, publication_path
+    from core.publication import publication_state
 
     reset_path_registry()
+    verified_paths = reserve_publication_paths(repo, publication_state(repo).originals, selection=snapshot["rules"])
     desired = {}
     required = set(snapshot.get("required_body_ids", []))
     for identity, serial in sorted(snapshot["rules"].items(), key=lambda item: item[1]):
         raw, metadata = _selected_detail(identity, serial, body_required=identity in required)
-        desired[identity] = (get_admrule_path(metadata), xml_to_markdown(raw))
+        desired[identity] = (publication_path(metadata, verified_paths), xml_to_markdown(raw))
     removals = {path for identity, path, _ in _current_documents(repo)
                 if identity not in desired or path != desired[identity][0]}
     writes = {}
@@ -354,7 +356,7 @@ def require_current_snapshot(repo: Path, snapshot: dict) -> None:
 def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     """Project only exact original publications into the verified current tree."""
     from core.publication import publication_state
-    from .import_admrules import _current_documents
+    from .import_admrules import _current_documents, reserve_publication_paths, publication_path
 
     removals, writes = _snapshot_changes(repo, snapshot)
     if removals or writes:
@@ -371,11 +373,12 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
         raise RebuildRequired("Administrative rule rebuild required: current identity set differs")
     state = publication_state(repo)
     reset_path_registry()
+    verified_paths = reserve_publication_paths(repo, state.originals, selection=snapshot["rules"])
     required = set(snapshot.get("required_body_ids", []))
     verified = {}
     for identity, serial in sorted(snapshot["rules"].items(), key=lambda item: item[1]):
         raw, metadata = _selected_detail(identity, serial, body_required=identity in required)
-        path = get_admrule_path(metadata)
+        path = publication_path(metadata, verified_paths)
         content = xml_to_markdown(raw).encode("utf-8")
         if path in owners and owners[path] != identity:
             raise RebuildRequired("Administrative rule rebuild required: selected path has another owner")

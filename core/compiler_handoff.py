@@ -14,6 +14,23 @@ class CompilerHandoffError(PublicationReadError):
     """The repository does not meet the compiler handoff contract."""
 
 
+def require_repeal_sources(repo: Path) -> None:
+    """Reject missing raw identities and contradictory explicit repeal metadata."""
+    from admrules.converter import is_repeal_revision
+
+    state = publication_state(repo)
+    for (identity, serial), sources in state.repeal_sources.items():
+        for raw_ids, amendments, codes in sources:
+            if raw_ids != (identity.encode(),) or not identity:
+                raise CompilerHandoffError("Compiler repeal has no raw publication identity")
+            if len(amendments) > 1 or len(codes) > 1:
+                raise CompilerHandoffError("Compiler repeal metadata is ambiguous")
+            amendment = amendments[0].decode() if amendments else ""
+            code = codes[0].decode() if codes else ""
+            if (amendment or code) and not is_repeal_revision({"제개정구분": amendment, "제개정구분코드": code}):
+                raise CompilerHandoffError("Compiler repeal kind contradicts explicit metadata")
+
+
 def _git(repo: Path, *args: str) -> bytes:
     result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
                             env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
@@ -113,6 +130,8 @@ def require_compiler_handoff(
         raise CompilerHandoffError("Cannot read compiler baseline publications") from exc
     identity_key, revision_key = _KEYS[corpus]
     current = publication_state(repo)
+    if corpus == "admrules":
+        require_repeal_sources(repo)
     for fields in current.fields.values():
         if not fields.get(identity_key) or not fields.get(revision_key):
             raise CompilerHandoffError("Compiler historical body has no publication identity")

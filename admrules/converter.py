@@ -332,6 +332,13 @@ def reset_path_registry() -> None:
     _assigned_paths.clear()
 
 
+def reserve_path(path: str, identity: str) -> None:
+    """Reserve a verified path without changing another owner's assignment."""
+    if path in _assigned_paths and _assigned_paths[path] != identity:
+        raise RuntimeError("Administrative rule path has another owner")
+    _assigned_paths[path] = identity
+
+
 def get_admrule_path(metadata: dict) -> str:
     """Return ``{상위기관}/{소관기관}/{종류}/{행정규칙명}/본문.md``."""
     top, agency = resolve_ministry_names(
