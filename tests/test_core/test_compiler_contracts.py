@@ -630,3 +630,68 @@ def test_renamed_revision_paths_remain_distinct_and_retry_is_empty(tmp_path, mon
     assert second['committed'] == second['snapshot_committed'] == 0
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert {str(p.relative_to(repo)): p.read_bytes() for p in repo.rglob('본문.md')} == paths
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_historical_path_checks_do_not_reserve_released_current_paths(tmp_path, monkeypatch, reverse):
+    from admrules import api_client, cache, update
+    from core.publication import publication_state
+    repo, store, manifest = compile_baseline(tmp_path, 'admrules', {'123': rule_xml()})
+    monkeypatch.setattr(cache, 'CACHE_DIR', store)
+    old_path = next(repo.rglob('본문.md'))
+    original = dict(publication_state(repo).originals)
+    cache.put_detail('125', rule_xml('125', '20240602').replace('시험 지침'.encode(), '새 지침'.encode()))
+    current = [{'행정규칙ID': 'ABC', '행정규칙일련번호': '125', '현행연혁구분': '현행'}]
+    monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: list(reversed(current)) if reverse else list(current))
+    def refresh(serial, *, refresh=False):
+        assert refresh is True and serial in {row['행정규칙일련번호'] for row in current}
+        return cache.get_validated_detail(serial)
+    monkeypatch.setattr(api_client, 'get_admrule_detail', refresh)
+    monkeypatch.setattr(api_client, '_request', lambda *a, **kw: pytest.fail('unexpected request'))
+    def run():
+        return update.run(repo=repo, commit=True, workers=1, compiler_manifest=manifest, compiler_attachments='off')
+    assert run()['committed'] == 1
+    assert not old_path.exists()
+    renamed_head = git(repo, 'rev-parse', 'HEAD')
+    assert run()['committed'] == 0 and git(repo, 'rev-parse', 'HEAD') == renamed_head
+    cache.put_detail('126', rule_xml('126', '20240603').replace(b'ABC', b'DEF'))
+    current.append({'행정규칙ID': 'DEF', '행정규칙일련번호': '126', '현행연혁구분': '현행'})
+    result = run()
+    assert result['errors'] == 0 and result['committed'] == 1
+    assert old_path.exists()
+    final = git(repo, 'rev-parse', 'HEAD')
+    bodies = {str(p.relative_to(repo)): p.read_bytes() for p in repo.rglob('본문.md')}
+    assert run()['committed'] == 0 and git(repo, 'rev-parse', 'HEAD') == final
+    assert {str(p.relative_to(repo)): p.read_bytes() for p in repo.rglob('본문.md')} == bodies
+    state = publication_state(repo)
+    assert all(state.originals[key] == blobs for key, blobs in original.items())
+    assert ('admrules', 'DEF', '126') in state.records
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_reselected_original_path_precedes_new_identity_assignment(tmp_path, monkeypatch, reverse):
+    from admrules import cache, update
+    from admrules.import_admrules import import_from_cache
+    from core.publication import publication_state
+    from tests.test_admrules.test_snapshot import init_repo
+    repo = tmp_path / 'repo'
+    init_repo(repo)
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    cache.put_detail('123', rule_xml())
+    assert import_from_cache(repo, serials=['123'], commit=True)['committed'] == 1
+    cache.put_detail('125', rule_xml('125', '20240602').replace('시험 지침'.encode(), '새 지침'.encode()))
+    assert import_from_cache(repo, serials=['125'], commit=True)['committed'] == 1
+    before = publication_state(repo).originals.copy()
+    cache.put_detail('126', rule_xml('126', '20240603').replace(b'ABC', b'DEF'))
+    selected = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': {'ABC': '123', 'DEF': '126'}, 'required_body_ids': ['ABC', 'DEF']}
+    from admrules import snapshot
+    (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).write_text(json.dumps(selected))
+    serials = ['123', '126']
+    if reverse:
+        serials.reverse()
+    result = update._publish_incremental(repo, serials, selected)
+    assert result['errors'] == 0 and result['committed'] == 1
+    head = git(repo, 'rev-parse', 'HEAD')
+    assert update._publish_incremental(repo, serials, selected)['committed'] == 0
+    assert git(repo, 'rev-parse', 'HEAD') == head
+    assert all(publication_state(repo).originals[key] == blobs for key, blobs in before.items())

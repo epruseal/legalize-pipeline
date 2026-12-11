@@ -152,14 +152,15 @@ def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | 
     return paths
 
 
-def publication_path(metadata: dict, paths: dict) -> str:
+def publication_path(metadata: dict, paths: dict, *, reserve: bool = True) -> str:
     """Use the verified revision path, or assign a new unoccupied path."""
     from .converter import reserve_path
     key = (admrule_identity(metadata), str(metadata.get("행정규칙일련번호") or ""))
     path = paths.get(key)
     if path is None:
         return get_admrule_path(metadata)
-    reserve_path(path, key[0])
+    if reserve:
+        reserve_path(path, key[0])
     return path
 
 
@@ -218,6 +219,10 @@ def import_from_cache(
     repo_dir.mkdir(parents=True, exist_ok=True)
     reset_path_registry()
     verified_paths = reserve_publication_paths(repo_dir, original_publications) if original_publications is not None else {}
+    from .converter import reserve_path
+    for (identity, revision), path in verified_paths.items():
+        if revision in (selected_serials or set()):
+            reserve_path(path, identity)
     entries = []
     for serial, raw in cached_entries(limit, serials):
         if not raw:
@@ -225,7 +230,8 @@ def import_from_cache(
             continue
         try:
             metadata = metadata_from_raw(raw)
-            rel_path = "" if is_repeal_revision(metadata) else publication_path(metadata, verified_paths)
+            historical = (admrule_identity(metadata), serial) in verified_paths and serial not in (selected_serials or set())
+            rel_path = "" if is_repeal_revision(metadata) else publication_path(metadata, verified_paths, reserve=not historical)
             markdown = xml_to_markdown(raw)
             from core.publication import document_fields
             rendered = document_fields(markdown.encode("utf-8"))
