@@ -535,6 +535,10 @@ def main():
     add_compiler_arguments(parser)
     add_preparation_arguments(parser)
     args = parser.parse_args()
+    from core.compiler_handoff import require_compiler_handoff
+    require_compiler_handoff(KR_DIR.parent, "laws", manifest=args.compiler_manifest,
+                             attachments=args.compiler_attachments,
+                             planned_rendering=args.attachments or args.prepare_attachments)
     attachment_preparation = apply_preparation_arguments(args)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

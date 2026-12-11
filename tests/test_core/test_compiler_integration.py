@@ -13,7 +13,16 @@ from core.publication import published
 
 
 ROOT = Path(__file__).resolve().parents[2]
-BINARIES = ROOT / '.issue17-scratch' / 'compiler-target' / 'release'
+def compiler_binary(name):
+    import hashlib
+    directory = os.environ.get('LEGALIZE_COMPILER_BIN_DIR')
+    assert directory, 'Set LEGALIZE_COMPILER_BIN_DIR for the real compiler integration gate'
+    expected = os.environ.get('LEGALIZE_LAWS_COMPILER_SHA256' if name == 'legalize-kr-compiler' else 'LEGALIZE_ADMIN_COMPILER_SHA256')
+    assert expected, 'Supply the compiler SHA256 for this gate'
+    binary = Path(directory) / name
+    assert binary.is_file(), 'The real compiler binary is required'
+    assert hashlib.sha256(binary.read_bytes()).hexdigest() == expected
+    return binary
 
 
 def git(repo, *args):
@@ -53,8 +62,7 @@ def environment(tmp_path, monkeypatch):
 
 def compile_baseline(root, corpus, sources, *, attachments=None, selected='123'):
     name = 'legalize-kr-compiler' if corpus == 'laws' else 'admrule-kr-compiler'
-    binary = BINARIES / name
-    assert binary.is_file(), 'The real compiler binary is required'
+    binary = compiler_binary(name)
     cache = root / 'cache'
     detail = cache / 'detail' if corpus == 'laws' else cache
     detail.mkdir(parents=True)
@@ -122,21 +130,31 @@ def test_real_laws_empty_cache_failure_and_repair(environment, monkeypatch):
     (cache / 'detail' / '504.xml').write_bytes(law_xml('504', '20030101', ''))
     original = git(repo, 'rev-parse', 'HEAD')
     body = git(repo, 'show', 'HEAD:kr/검증법/법률.md')
-    for _ in range(2):
+    attempts = []
+    original_mark = failures.mark_failed
+    def record_attempt(*args, **kwargs):
+        attempts.append(args[0] if args else kwargs['mst'])
+        return original_mark(*args, **kwargs)
+    monkeypatch.setattr(failures, 'mark_failed', record_attempt)
+    for attempt in range(2):
         assert update.update(augment_history=False, compiler_manifest=manifest, compiler_attachments='off') == 0
         assert git(repo, 'rev-parse', 'HEAD') == original
         assert (repo / 'kr' / '검증법' / '법률.md').read_bytes() == body
         assert not git(repo, 'status', '--porcelain')
         assert '504' not in checkpoint.get_processed_msts()
         assert failures.get_failed_msts()['504']['reason'] == 'empty_body'
+        assert attempts == ['504'] * (attempt + 1)
     (cache / 'detail' / '504.xml').write_bytes(law_xml('504', '20030101', '제1조 교정 본문'))
     assert update.update(augment_history=False, compiler_manifest=manifest, compiler_attachments='off') == 1
     assert '504' in checkpoint.get_processed_msts()
     assert '504' not in failures.get_failed_msts()
+    from laws.api_client import get_law_detail
+    from laws.converter import law_to_markdown
+    assert git(repo, 'show', 'HEAD:kr/검증법/법률.md') == law_to_markdown(get_law_detail('504')).encode()
 
 
 @pytest.mark.parametrize('mode', ['off', 'on'])
-@pytest.mark.parametrize('stored', ['valid', 'unstored', 'different', 'invalid_date'])
+@pytest.mark.parametrize('stored', ['valid', 'unstored', 'different', 'invalid_date', 'clean_filter'])
 def test_real_admin_current_selection_transition(environment, monkeypatch, mode, stored):
     root, attachments = environment
     repo, cache, manifest = compile_baseline(root, 'admrules', {'123': rule_xml(), '124': rule_xml('124', '20240601', '제1조 다음 본문')}, attachments=attachments if mode == 'on' else None)
@@ -165,6 +183,18 @@ def test_real_admin_current_selection_transition(environment, monkeypatch, mode,
         path = '행정안전부/_본부/고시/시험 지침/본문.md'
         assert git(repo, 'show', 'HEAD:' + path) == xml_to_markdown(rule_xml()).encode()
         before = int(git(repo, 'rev-list', '--count', 'HEAD'))
+        filter_head = git(repo, 'rev-parse', 'HEAD')
+        filter_body = git(repo, 'show', 'HEAD:' + path)
+        if stored == 'clean_filter':
+            git(repo, 'config', 'filter.corrupt.clean', "sed 's/다음 본문/변조 본문/g'")
+            git(repo, 'config', 'filter.corrupt.smudge', 'cat')
+            attributes = Path(git(repo, 'rev-parse', '--git-path', 'info/attributes').decode().strip())
+            if not attributes.is_absolute():
+                attributes = repo / attributes
+            attributes.write_text('*.md filter=corrupt\n')
+            assert not git(repo, 'status', '--porcelain')
+            assert git(repo, 'rev-parse', 'HEAD') == filter_head
+            assert git(repo, 'show', 'HEAD:' + path) == filter_body
         if stored != 'valid':
             from admrules.snapshot import RebuildRequired
             head = git(repo, 'rev-parse', 'HEAD')

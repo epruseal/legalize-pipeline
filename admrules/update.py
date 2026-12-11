@@ -38,7 +38,7 @@ def _current_serials(entries: list[dict], limit: int | None = None) -> list[str]
     return serials[:limit] if limit is not None else serials
 
 
-def _publish_incremental(repo: Path, serials: list[str], selection: dict) -> dict[str, int]:
+def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None) -> dict[str, int]:
     def git(*args, check=True):
         return subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True)
 
@@ -47,23 +47,29 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict) -> dic
     base = git("rev-parse", "--verify", "HEAD", check=False)
     if base.returncode:
         raise RebuildRequired("Administrative rule rebuild required: daily updates require an existing HEAD")
+    from .publication import identity, publish
+    from core.publication import publication_state
+    expected = identity(repo) if expected is None else expected
+    if identity(repo) != expected:
+        raise RuntimeError("Administrative rule branch changed after handoff")
+    originals = publication_state(repo).originals
     if not serials:
+        from .snapshot import reconcile_published_selection
+        reconcile_published_selection(repo, selection)
         require_current_snapshot(repo, selection)
         return import_from_cache(repo, serials=[])
     with TemporaryDirectory(prefix="admrule-update-") as temporary:
         candidate = Path(temporary) / "candidate"
         git("worktree", "add", "--detach", str(candidate), base.stdout.decode().strip())
         try:
-            stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo)
+            stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo,
+                                      original_publications=originals)
             if not stats["errors"]:
                 from .snapshot import reconcile_published_selection
                 stats.update(reconcile_published_selection(candidate, selection))
                 require_current_snapshot(candidate, selection)
-                if git("rev-parse", "HEAD").stdout != base.stdout:
-                    raise RuntimeError("Administrative rule branch changed during update")
-                head = subprocess.check_output(["git", "-C", str(candidate), "rev-parse", "HEAD"])
-                if head != base.stdout:
-                    git("merge", "--ff-only", head.decode().strip())
+                head = subprocess.check_output(["git", "-C", str(candidate), "rev-parse", "HEAD"]).decode().strip()
+                publish(repo, expected, head)
             return stats
         finally:
             git("worktree", "remove", "--force", str(candidate))
@@ -85,6 +91,8 @@ def run(
     from core.compiler_handoff import require_compiler_handoff
     require_compiler_handoff(repo, "admrules", manifest=compiler_manifest, attachments=compiler_attachments,
                              full_commit=commit and limit is None and knd is None and not org)
+    from .publication import identity
+    initial = identity(repo) if commit and limit is None and knd is None and not org else None
     date_range = _date_range(days)
     logger.info("searching administrative rules in date range %s", date_range)
     entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit, date_range=date_range)
@@ -103,7 +111,7 @@ def run(
         selected = list(dict.fromkeys(import_serials + (list(selection["rules"].values()) if full_run else [])))
         prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
     if full_run and commit:
-        import_stats = _publish_incremental(repo, import_serials, selection)
+        import_stats = _publish_incremental(repo, import_serials, selection, expected=initial)
     else:
         import_stats = import_from_cache(repo, limit=None, commit=commit, serials=import_serials, skip_dedup=commit)
         if full_run and not import_stats["errors"]:
@@ -136,6 +144,11 @@ def main() -> None:
     add_compiler_arguments(parser)
     add_preparation_arguments(parser)
     args = parser.parse_args()
+    from core.compiler_handoff import require_compiler_handoff
+    require_compiler_handoff(args.repo, "admrules", manifest=args.compiler_manifest,
+                             attachments=args.compiler_attachments,
+                             full_commit=args.commit and args.limit is None and args.knd is None and not args.org,
+                             planned_rendering=args.attachments or args.prepare_attachments)
     attachment_preparation = apply_preparation_arguments(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:

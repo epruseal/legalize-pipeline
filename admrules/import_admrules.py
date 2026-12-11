@@ -128,6 +128,7 @@ def import_from_cache(
     serials: list[str] | None = None,
     skip_dedup: bool = False,
     recovery_repo: Path | None = None,
+    original_publications: dict | None = None,
 ) -> dict[str, int]:
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     repo_dir.mkdir(parents=True, exist_ok=True)
@@ -164,6 +165,10 @@ def import_from_cache(
             rel_path = entry["rel_path"]
             previous_path = latest_paths.get(entry["identity"])
             from core.publication import published
+            if original_publications is not None:
+                originals = original_publications.get((entry["identity"], entry["serial"]), set())
+                if originals and entry["repeal"]:
+                    raise RebuildRequired("Administrative rule rebuild required: a published body cannot become a same-serial repeal")
             if published(repo_dir, "admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]):
                 counters["skipped"] += 1
                 continue
@@ -205,6 +210,10 @@ def import_from_cache(
                     skip_dedup=skip_dedup,
                     stale_paths=stale_paths,
                 ):
+                    if original_publications is not None:
+                        actual = subprocess.check_output(["git", "-C", str(repo_dir), "show", "HEAD:" + rel_path])
+                        if actual != entry["markdown"].encode("utf-8"):
+                            raise RebuildRequired("Administrative rule rebuild required: committed body differs from rendered bytes")
                     counters["committed"] += 1
 
         except (RebuildRequired, RecoveryStateError):

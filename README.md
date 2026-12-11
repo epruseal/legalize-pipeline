@@ -354,7 +354,9 @@ Markdown 변환 규칙:
 
 법령 직접 함수의 반환은 처리 결과까지입니다. 쓰기 CLI는 metadata 후처리까지 마쳐야 성공하며 dry-run CLI는 metadata를 쓰지 않습니다. 행정규칙은 원 게시 bytes와 같은 선택판만 후보 worktree 안에서 현행 투영하며 원 revision event를 중복 게시하지 않습니다. 본문 교정과 검증되지 않은 identity 삭제는 rebuild를 요구합니다. 과거판 날짜순 복구 대기는 별도 과업이며 이 인수가 복구 완료를 뜻하지 않습니다.
 
-재현 검사는 기존 시험 환경에서 `python -m pytest tests/test_core/test_compiler_handoff.py tests/test_core/test_compiler_integration.py --basetemp=<새 전용 경로>`로 실행합니다. 실제 compiler 통합 검사는 worktree 내부 `.issue17-scratch/compiler-target/release`의 두 바이너리를 요구하며 없는 바이너리를 skip하지 않습니다.
+재현 검사는 기존 시험 환경에서 `python -m pytest tests/test_core/test_compiler_handoff.py tests/test_core/test_compiler_integration.py --basetemp=<새 전용 경로>`로 실행합니다. 실행 전에 `LEGALIZE_COMPILER_BIN_DIR`에 검증된 두 compiler 바이너리 디렉터리를 지정합니다. `LEGALIZE_LAWS_COMPILER_SHA256`과 `LEGALIZE_ADMIN_COMPILER_SHA256`에는 각 파일을 `sha256sum`으로 확인한 값을 제공합니다. 통합 검사는 입력 부재나 해시 불일치를 실패로 남기며 개인 scratch를 기본값으로 찾거나 skip하지 않습니다. 깨끗한 checkout도 같은 명시 입력을 사용합니다. compiler 재빌드와 CI 서비스 추가는 이 로컬 게이트의 자동 단계가 아닙니다.
+
+사용자는 커밋 실행 중 대상 저장소의 단일 작성자 조건을 승인했습니다. 호출자는 기존 수집 락을 수집 시작부터 후보 게시 및 checkout 후처리 종료까지 유지해야 합니다. 직접 API와 CLI는 자체 락을 제공하지 않으므로 호출자가 같은 조건을 보장합니다. 외부의 동시 checkout, commit과 파일 수정은 지원 범위 밖입니다. 감지한 ref, SHA와 dirty 변경은 거부합니다. 게시 ref의 예상 이전 SHA CAS와 작업 tree 전이는 별개이며 원자적이지 않습니다. CAS 뒤 checkout 실패는 새 ref를 보존하는 공개 오류로 남깁니다. 이때 원래 SHA와 새 SHA 및 작업 tree를 검사하고 단일 작성자 조건에서 `git read-tree -m -u <원래SHA> <새SHA>`로 안전 전이를 완료합니다. dirty 파일이 충돌하면 명령을 강제하거나 reset하지 않습니다. 후처리 복구 뒤 같은 update는 게시된 이력으로 중복을 거릅니다. compiler 소스의 빌드 후 Git 상태를 확인하지 못한 경우 그 한계를 별도로 기록합니다.
 
 ## 환경 설정
 

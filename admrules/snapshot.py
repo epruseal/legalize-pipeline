@@ -348,15 +348,14 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     from .import_admrules import _current_documents
 
     removals, writes = _snapshot_changes(repo, snapshot)
-    if not removals and not writes:
-        return {"snapshot_written": 0, "snapshot_deleted": 0, "snapshot_committed": 0}
-    try:
-        stored = load_current_snapshot()
-        valid = stored == snapshot and stored is not None
-    except (ValueError, TypeError, RuntimeError) as exc:
-        raise RebuildRequired("Administrative rule rebuild required: invalid current selection") from exc
-    if not valid:
-        raise RebuildRequired("Administrative rule rebuild required: current selection is not stored")
+    if removals or writes:
+        try:
+            stored = load_current_snapshot()
+            valid = stored == snapshot and stored is not None
+        except (ValueError, TypeError, RuntimeError) as exc:
+            raise RebuildRequired("Administrative rule rebuild required: invalid current selection") from exc
+        if not valid:
+            raise RebuildRequired("Administrative rule rebuild required: current selection is not stored")
     documents = list(_current_documents(repo))
     owners = {path: identity for identity, path, _ in documents}
     if {identity for identity, _, _ in documents} != set(snapshot["rules"]):
@@ -383,7 +382,9 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
         raise RebuildRequired("Administrative rule rebuild required: selection changed during rendering")
     stats = reconcile_current_snapshot(repo, commit=True, snapshot=snapshot, changes=(removals, writes))
     expected = {path: content for path, content in verified.items()}
-    actual = {path: (repo / path).read_bytes() for _, path, _ in _current_documents(repo)}
+    tree = subprocess.check_output(["git", "-C", str(repo), "ls-tree", "-r", "--name-only", "-z", "HEAD"])
+    paths = [os.fsdecode(path) for path in tree.split(b"\0") if path.endswith("/본문.md".encode())]
+    actual = {path: subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:" + path]) for path in paths}
     if actual != expected:
         raise RebuildRequired("Administrative rule rebuild required: candidate differs from verified publication bytes")
     return stats

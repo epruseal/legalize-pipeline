@@ -62,6 +62,23 @@ def test_manifest_rejects_invalid_inner_contract(baseline, field, value):
         require_compiler_handoff(repo, 'laws', manifest=path, attachments='off')
 
 
+@pytest.mark.parametrize('kind', ['duplicate', 'omitted', 'successor_identity'])
+def test_manifest_and_successor_are_complete(baseline, kind):
+    repo, path, manifest = baseline
+    if kind == 'duplicate':
+        manifest['date_index']['revisions'] *= 2
+    elif kind == 'omitted':
+        manifest['date_index']['revisions'] = []
+    else:
+        target = repo / 'kr' / 'fixture' / '법률.md'
+        target.write_text("---\n법령MST: '11'\n---\n교정본문\n")
+        git(repo, 'add', '.')
+        git(repo, 'commit', '-qm', 'invalid successor')
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(CompilerHandoffError):
+        require_compiler_handoff(repo, 'laws', manifest=path, attachments='off')
+
+
 def test_duplicate_key_and_missing_manifest(baseline):
     repo, path, _ = baseline
     path.write_text('{"schema_version":1,"schema_version":1}')
@@ -125,9 +142,14 @@ def test_empty_historical_identity_fails(baseline):
 
 @pytest.mark.parametrize('kwargs', [{'commit': False}, {'commit': True, 'limit': 1},
                                     {'commit': True, 'knd': ['1']}, {'commit': True, 'org': '1'}])
-def test_admin_unsupported_call_precedes_receive(baseline, monkeypatch, kwargs):
+def test_admin_unsupported_call_precedes_receive(tmp_path, monkeypatch, kwargs):
     from admrules import update
-    repo, manifest, _ = baseline
+    from tests.test_core.test_compiler_integration import compile_baseline, rule_xml
+    repo, _, manifest = compile_baseline(tmp_path, 'admrules', {'123': rule_xml()})
+    require_compiler_handoff(repo, 'admrules', manifest=manifest, attachments='off')
     monkeypatch.setattr(update, 'fetch_all_current', lambda **kwargs: pytest.fail('receive'))
+    before = {str(path.relative_to(tmp_path)): path.read_bytes() for path in tmp_path.rglob('*') if path.is_file()}
     with pytest.raises(CompilerHandoffError):
         update.run(repo=repo, compiler_manifest=manifest, compiler_attachments='off', **kwargs)
+    after = {str(path.relative_to(tmp_path)): path.read_bytes() for path in tmp_path.rglob('*') if path.is_file()}
+    assert after == before
