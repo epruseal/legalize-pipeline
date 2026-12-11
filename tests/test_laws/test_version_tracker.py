@@ -112,8 +112,10 @@ def test_csv_backfill_requires_rebuild_without_detail_fetch(law_repo, monkeypatc
         lambda _mst: pytest.fail("CSV 복원은 상세 조회를 호출하면 안 된다"),
     )
 
-    with pytest.raises(RebuildRequired, match="MST 100 predates published MST 300"):
+    from core.recovery import RecoveryPending, pending
+    with pytest.raises(RecoveryPending, match="History recovery pending"):
         import_laws.import_from_csv(tmp_path / "fallback.csv")
+    assert "laws:100" in pending(law_repo)
 
     assert "법령MST: 300" in subprocess.check_output(
         ["git", "show", "HEAD:kr/민법/법률.md"], cwd=law_repo, text=True

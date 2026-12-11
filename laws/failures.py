@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from core.atomic_io import atomic_write_text
+from core.publication import PublicationReadError
 from requests.exceptions import RequestException
 
 from .config import CACHE_ROOT
@@ -25,10 +26,6 @@ LOCK_FILE = CACHE_ROOT / ".failed_msts.lock"
 
 _LOCK = threading.Lock()
 
-# clear_failed()'s fast path: the ledger keys plus the (mtime_ns, size) the
-# ledger had when they were read. Any writer — including another process —
-# changes that stamp, so a mismatch forces a reload instead of silently
-# answering from a stale set.
 _FAILED_KEYS: set[str] | None = None
 _FAILED_STAMP: tuple[int, int] | None = None
 
@@ -42,14 +39,29 @@ EXCEPTION_REASON_MAP: dict[type[BaseException], str] = {
 }
 
 
-def _load() -> dict:
-    if not FAILED_FILE.exists():
+def _load(*, strict: bool = False) -> dict:
+    if not strict and not FAILED_FILE.exists():
         return {"schema_version": 1, "failed_msts": {}, "search_misses": {}}
     try:
         data = json.loads(FAILED_FILE.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as e:
+    except FileNotFoundError:
+        return {"schema_version": 1, "failed_msts": {}, "search_misses": {}}
+    except (ValueError, UnicodeError, OSError) as e:
+        if strict:
+            raise PublicationReadError("Cannot read failure ledger") from e
         logger.warning(f"Failed to load failures file: {e}")
         return {"schema_version": 1, "failed_msts": {}, "search_misses": {}}
+    if strict and (not isinstance(data, dict)
+                   or any(not isinstance(data.get(key, {}), dict) for key in ("failed_msts", "search_misses"))
+                   or any(not isinstance(value, dict) for key in ("failed_msts", "search_misses")
+                          for value in data.get(key, {}).values())):
+        raise PublicationReadError("Invalid failure ledger structure")
+    if strict:
+        for section in ("failed_msts", "search_misses"):
+            for record in data.get(section, {}).values():
+                if any(key in record and not isinstance(record[key], str)
+                       for key in ("reason", "detail", "step", "law_name", "law_id")):
+                    raise PublicationReadError("Invalid failure record structure")
     data.setdefault("schema_version", 1)
     data.setdefault("failed_msts", {})
     data.setdefault("search_misses", {})
@@ -107,7 +119,7 @@ def mark_failed(
     """Record a failed MST in the failed_msts section."""
     global _FAILED_KEYS, _FAILED_STAMP
     with _ledger_lock():
-        data = _load()
+        data = _load(strict=True)
         data["failed_msts"][str(mst)] = {
             "reason": reason,
             "detail": detail[:500],
@@ -120,27 +132,33 @@ def mark_failed(
         _FAILED_STAMP = _stamp()
 
 
-def clear_failed(mst: str) -> bool:
+def clear_failed(mst: str, *, strict: bool = False, evidence: dict | None = None) -> bool:
     """Drop a recorded failure once the MST imports successfully.
 
     Without this the ledger keeps a stale entry forever and the CI delta gate
     keeps reporting an already-fixed MST as a new failure.
 
-    The membership test runs against a cached key set so the common case (no
-    prior failure) costs one stat() rather than a full read. The cache is
-    revalidated against the ledger's (mtime, size), so entries written by a
-    parallel worker are picked up instead of being missed.
+    Read the current ledger inside the lock before each removal.
+    Preserve aliases when the candidate cannot prove their identity.
     """
     global _FAILED_KEYS, _FAILED_STAMP
     with _ledger_lock():
         stamp = _stamp()
-        if _FAILED_KEYS is None or _FAILED_STAMP != stamp:
-            _FAILED_KEYS = set(_load()["failed_msts"])
-            _FAILED_STAMP = stamp
+        _FAILED_KEYS = set(_load(strict=True)["failed_msts"])
+        _FAILED_STAMP = stamp
         if str(mst) not in _FAILED_KEYS:
             return False
 
-        data = _load()
+        data = _load(strict=True)
+        record = data["failed_msts"].get(str(mst), {})
+        if evidence is not None:
+            recorded_id = str(record.get("law_id") or "")
+            expected_id = str(evidence.get("law_id") or "")
+            recorded_name = record.get("law_name") or ""
+            if (recorded_id and recorded_id != expected_id) or (recorded_name and recorded_name != evidence.get("law_name")):
+                return False
+            if evidence.get("alias") and (not recorded_id or recorded_id != expected_id):
+                return False
         removed = data["failed_msts"].pop(str(mst), None) is not None
         if removed:
             _write(data)
@@ -157,7 +175,7 @@ def mark_search_miss(
 ) -> None:
     """Record a search miss in the search_misses section."""
     with _ledger_lock():
-        data = _load()
+        data = _load(strict=True)
         data["search_misses"][name] = {
             "reason": reason,
             "detail": detail[:500],
@@ -186,9 +204,9 @@ def mark_failed_and_quarantine(
         )
 
 
-def get_failed_msts() -> dict[str, dict]:
+def get_failed_msts(*, strict: bool = False) -> dict[str, dict]:
     """Return a copy of the failed_msts section."""
-    return _load()["failed_msts"]
+    return _load(strict=strict)["failed_msts"]
 
 
 def get_search_misses() -> dict[str, dict]:

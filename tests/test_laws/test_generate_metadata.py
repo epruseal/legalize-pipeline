@@ -157,7 +157,7 @@ MINIMAL_FRONTMATTER = """\
 
 def _run_save(monkeypatch):
     """Run save() with git stubbed out to return 0 commits."""
-    monkeypatch.setattr(gen_meta, "count_law_commits", lambda: 0)
+    monkeypatch.setattr(gen_meta, "count_law_commits", lambda **kwargs: 0)
     gen_meta.save()
 
 

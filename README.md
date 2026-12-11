@@ -147,6 +147,10 @@ python -m images report
 # 자세한 내용은 images/README.md 참조
 ```
 
+### 누락 이력 복구 대기
+
+법령과 행정규칙은 후행 수집한 과거판을 최신 본문 위에 덮어쓰지 않습니다. 과거 후보를 출력 저장소 옆의 전용 원장에 남기고 최신 후보를 계속 처리합니다. 복구 대기는 성공이나 api_error가 아니며 대기가 남으면 실행은 비영 종료합니다. 원장, snapshot 안전장치와 별도 복구 절차는 `laws/README.md`와 `admrules/README.md`를 따릅니다. 실제 전량 복구는 이 변경에서 수행하지 않습니다.
+
 ### 5. 별표와 별지 첨부 원문 (선택)
 
 법령, 행정규칙, 자치법규의 별표와 별지 원문을 첨부 캐시에 받고 [kordoc](https://www.npmjs.com/package/kordoc)으로 Markdown으로 바꿉니다.
@@ -319,9 +323,13 @@ Markdown 변환 규칙:
 
 같은 법령이 여러 번 처리되는 것을 방지합니다:
 
-- **Git grep**: `git log --grep=법령MST:{id}` 검사
-- **Checkpoint**: `.cache/.checkpoint.json` 추적
-- **Update 모드**: checkpoint만 사용
+- 현재 HEAD에서 도달 가능한 이력의 실제 본문 identity와 revision을 게시 증거로 사용합니다. 커밋 메시지만으로 게시를 인정하지 않습니다.
+- `.cache/.checkpoint.json`은 처리 힌트입니다. import와 update는 게시 증거와 실제 목적 경로를 확인합니다.
+- 빈 ID와 0 또는 빈 MST는 같은 경로의 HEAD raw bytes와 후보를 비교해 재개를 확인합니다. CRLF와 LF는 같다고 처리하지 않습니다. 실행 안에서 같은 판과 경로를 다시 쓰지 않습니다.
+- 과거판은 현행 본문을 덮지 않고 별도 pending 원장에 남깁니다. 다른 identity가 점유한 경로는 명시 충돌로 중단합니다.
+- checkpoint와 실패 원장의 쓰기는 잠금 안에서 기존 입력을 엄격히 읽습니다. 신뢰 오류가 나면 같은 실행의 metadata 재시도를 중단합니다.
+- 검색 실패와 파싱 실패 진단은 최종 입력의 상충 검사와 본문 신뢰 검사를 통과한 뒤 원장에 기록합니다.
+- metadata는 실제 Markdown 경로와 바이트를 HEAD와 대조합니다. ignored 미추적 Markdown도 검사하며 비Markdown 설정 파일은 제외합니다. 모든 입력 읽기와 계산을 마친 뒤 산출물을 순서대로 씁니다.
 
 ## 병렬 처리
 

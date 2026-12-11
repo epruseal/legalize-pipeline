@@ -13,6 +13,7 @@ import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
+from core.recovery import RecoveryStateError, defer_revision, pending
 
 from . import cache
 from .config import ADMRULE_REPO
@@ -62,6 +63,8 @@ def build_commit_msg(metadata: dict) -> str:
         "",
         f"행정규칙일련번호: {serial}",
         f"행정규칙ID: {metadata.get('행정규칙ID', '')}",
+        f"제개정구분: {metadata.get('제개정구분', '')}",
+        f"제개정구분코드: {metadata.get('제개정구분코드', '')}",
     ])
 
 
@@ -124,6 +127,7 @@ def import_from_cache(
     commit: bool = False,
     serials: list[str] | None = None,
     skip_dedup: bool = False,
+    recovery_repo: Path | None = None,
 ) -> dict[str, int]:
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     repo_dir.mkdir(parents=True, exist_ok=True)
@@ -153,17 +157,23 @@ def import_from_cache(
 
     entries = sorted(entries, key=_sort_key)
 
-    latest_paths: dict[str, str] = _current_paths_by_identity(repo_dir) if commit else {}
+    latest_paths: dict[str, str] = _current_paths_by_identity(repo_dir)
     for entry in entries:
         try:
             metadata = entry["metadata"]
             rel_path = entry["rel_path"]
             previous_path = latest_paths.get(entry["identity"])
+            from core.publication import published
+            if published(repo_dir, "admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]):
+                counters["skipped"] += 1
+                continue
             if previous_path:
                 previous = _frontmatter_from_markdown(repo_dir / previous_path)
                 if _sort_key({"metadata": previous, "rel_path": previous_path})[:2] > _sort_key(entry)[:2]:
-                    raise RebuildRequired(f"Administrative rule rebuild required: revision {entry['serial']} "
-                                          f"predates the published revision at {previous_path}")
+                    from core.publication import published
+                    if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):
+                        defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
+                    continue
             if entry["repeal"]:
                 previous_path = latest_paths.pop(entry["identity"], None)
                 deleted_path = previous_path if previous_path and _remove_stale_path(repo_dir, previous_path) else None
@@ -197,11 +207,14 @@ def import_from_cache(
                 ):
                     counters["committed"] += 1
 
-        except RebuildRequired:
+        except (RebuildRequired, RecoveryStateError):
             raise
         except Exception:
             logger.exception("Failed importing admrule serial=%s", entry["serial"])
             counters["errors"] += 1
+    recovery_count = len(pending(recovery_repo or repo_dir))
+    if recovery_count:
+        counters["recovery_pending"] = recovery_count
     return counters
 
 
@@ -230,8 +243,8 @@ def main() -> None:
 
         stats.update(reconcile_current_snapshot(args.repo, commit=args.commit))
     logger.info("admrule import done: %s", stats)
-    if stats["errors"]:
-        raise SystemExit("Administrative rule import failed")
+    if stats["errors"] or stats.get("recovery_pending"):
+        raise SystemExit(f"Administrative rule import incomplete: {stats}")
 
 
 if __name__ == "__main__":

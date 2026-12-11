@@ -21,7 +21,7 @@ def test_attachment_preparation_precedes_publication(tmp_path, monkeypatch, samp
     monkeypatch.setattr(mod, "_commit_exists_for_mst", lambda mst: False)
     monkeypatch.setattr(mod, "_find_existing_path_for_law_id", lambda *args: "kr/old.md" if mode == "older" else None)
     if mode == "older":
-        monkeypatch.setattr(mod, "require_monotonic_revision", lambda *args: (_ for _ in ()).throw(RebuildRequired("older")))
+        monkeypatch.setattr("laws.import_laws.require_monotonic_revision", lambda *args: (_ for _ in ()).throw(RebuildRequired("older")))
     events = []
 
     def prepare(*args):
@@ -228,7 +228,7 @@ def test_empty_body_in_update_quarantines_existing_markdown(tmp_path, monkeypatc
     # Prevent the augment_history path from writing `foo법.json` (empty) into
     # the shared .cache/history/ on disk and also from hitting the real API.
     monkeypatch.setattr(law_cache, "CACHE_DIR", tmp_path / ".cache")
-    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [])
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False, **kwargs: [])
 
     # Seed existing stale markdown file
     law_dir = kr_dir / "foo법"
@@ -317,11 +317,11 @@ def test_update_skips_existing_git_commit_before_rewriting_file(tmp_path, monkey
         "laws": [{"법령일련번호": "123", "법령명한글": "foo법", "공포일자": "20240101"}],
         "totalCnt": 1,
     })
-    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [])
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False, **kwargs: [])
     monkeypatch.setattr(
         update_mod,
         "get_law_detail",
-        lambda mst: (_ for _ in ()).throw(AssertionError("detail must not be fetched")),
+        lambda mst: {"metadata": {"법령ID": "A", "법령명한글": "foo법", "법령구분": "법률"}},
     )
     monkeypatch.setattr(update_mod, "law_to_markdown", lambda detail: "# foo")
     monkeypatch.setattr(update_mod, "get_law_path", lambda name, law_type, law_id="": f"kr/{name}/법률.md")
@@ -330,7 +330,7 @@ def test_update_skips_existing_git_commit_before_rewriting_file(tmp_path, monkey
     monkeypatch.setattr(update_mod, "get_processed_msts", lambda: {"123"})
     monkeypatch.setattr(update_mod, "mark_processed", lambda mst: None)
     monkeypatch.setattr(update_mod, "set_last_update", lambda d: None)
-    monkeypatch.setattr(update_mod, "_commit_exists_for_mst", lambda mst: mst == "123")
+    monkeypatch.setattr("laws.import_laws._published_or_exact", lambda mst, metadata, *args: mst == "123")
 
     calls = []
 
@@ -367,7 +367,7 @@ def test_update_records_http_error_then_clears_it_after_successful_retry(
         "laws": [{"법령일련번호": "123", "법령명한글": "foo법", "공포일자": "20240101"}],
         "totalCnt": 1,
     })
-    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [])
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False, **kwargs: [])
     detail = {
         "metadata": {
             "법령명한글": "foo법",
@@ -422,7 +422,7 @@ def test_update_backfills_older_history_discovered_from_current_law(tmp_path, mo
         }],
         "totalCnt": 1,
     })
-    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False, **kwargs: [
         {
             "법령일련번호": "244531",
             "법령명한글": name,
@@ -442,7 +442,7 @@ def test_update_backfills_older_history_discovered_from_current_law(tmp_path, mo
     ])
     detail_calls = []
 
-    def detail_stub(mst):
+    def detail_stub(mst, **kwargs):
         detail_calls.append(mst)
         return {
             "metadata": {
@@ -491,7 +491,7 @@ def test_update_backfills_valid_cache_missing_msts_outside_search_window(
         "laws": [],
         "totalCnt": 0,
     })
-    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [])
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False, **kwargs: [])
 
     missing = [
         MissingHistoryMst(
@@ -527,7 +527,7 @@ def test_update_backfills_valid_cache_missing_msts_outside_search_window(
 
     detail_calls = []
 
-    def detail_stub(mst):
+    def detail_stub(mst, **kwargs):
         detail_calls.append(mst)
         return {
             "metadata": {
@@ -655,8 +655,10 @@ def test_historical_backfill_requires_rebuild_before_writing(
         "과거 본문이다.",
     ]))
 
-    with pytest.raises(update_mod.RebuildRequired, match="MST 100 predates published MST 300"):
+    from core.recovery import RecoveryPending, pending
+    with pytest.raises(RecoveryPending, match="History recovery pending"):
         update_mod.update(days=14, augment_history=False, backfill_missing_from_cache=True)
+    assert "laws:100" in pending(repo)
 
     old_path = kr_dir / "테스트규칙" / "교육과학기술부령.md"
     assert current_path.read_text(encoding="utf-8") == current_content

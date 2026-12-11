@@ -15,7 +15,13 @@ def commit_admrule(
     skip_dedup: bool = False,
     stale_paths: list[str] | None = None,
 ) -> bool:
-    key = None if skip_dedup else f"행정규칙일련번호: {serial_no}"
+    key = None
+    if not skip_dedup:
+        from core.publication import document_fields, published
+        target = repo_dir / file_path
+        fields = document_fields(target.read_bytes()) if target.is_file() else {}
+        if published(repo_dir, "admrules", str(fields.get("행정규칙ID") or ""), serial_no):
+            return False
     paths = [Path(file_path), *[Path(path) for path in stale_paths or []]]
     return commit_with_historical_date(repo_dir, paths, message, date, author=BOT_AUTHOR, dedup_grep_key=key)
 
@@ -29,7 +35,13 @@ def commit_admrule_deletion(
     *,
     skip_dedup: bool = False,
 ) -> bool:
-    key = None if skip_dedup else f"행정규칙일련번호: {serial_no}"
+    key = None
+    if not skip_dedup:
+        from core.publication import published
+        import re
+        identity = re.search(r"^행정규칙ID: (.+)$", message, re.M)
+        if identity and published(repo_dir, "admrules_repeal", identity[1], serial_no):
+            return False
     return commit_with_historical_date(
         repo_dir,
         [Path(file_path)] if file_path else [],

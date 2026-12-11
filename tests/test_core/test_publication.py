@@ -1,0 +1,209 @@
+"""Check actual publications instead of message-only revision markers."""
+import subprocess
+
+from core.publication import published
+
+
+def test_publications_require_current_branch_body_and_identity(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args])
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    path = repo / "kr/A.md"
+    path.parent.mkdir()
+    path.write_text("---\n법령ID: 'A'\n법령MST: '10'\n---\nbody\n")
+    git("add", ".")
+    git("commit", "-m", "No revision marker")
+    git("commit", "--allow-empty", "-m", "법령MST: 20")
+    path.write_text("---\n법령ID: 'B'\n법령MST: '30'\n---\nbody\n")
+    git("add", ".")
+    git("commit", "-m", "법령MST: 30")
+    git("checkout", "-b", "side")
+    path.write_text("---\n법령ID: 'A'\n법령MST: '40'\n---\nbody\n")
+    git("add", ".")
+    git("commit", "-m", "법령MST: 40")
+    git("checkout", "main")
+    assert published(repo, "laws", "A", "10")
+    assert not published(repo, "laws", "A", "20")
+    assert not published(repo, "laws", "A", "30")
+    assert not published(repo, "laws", "A", "40")
+    assert published(repo, "laws", "B", "30")
+
+
+def test_empty_repeal_uses_explicit_repeal_contract(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args])
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("commit", "--allow-empty", "-m", "행정규칙일련번호: 10\n행정규칙ID: A\n제개정구분: 폐지\n제개정구분코드: 200404")
+    git("commit", "--allow-empty", "-m", "행정규칙일련번호: 20\n행정규칙ID: A")
+    assert published(repo, "admrules", "A", "10")
+    assert not published(repo, "admrules", "A", "20")
+
+
+def test_candidates_and_new_commits_reuse_one_history_read(tmp_path, monkeypatch):
+    from core import publication
+    from core.git_engine import commit_with_historical_date
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args])
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    path = repo / "kr/A.md"
+    path.parent.mkdir()
+    path.write_text("---\n법령ID: 'A'\n법령MST: '10'\n---\nbody\n")
+    git("add", ".")
+    git("commit", "-m", "root")
+    calls = []
+    original = publication._publications
+    def scan(*args):
+        calls.append(args)
+        return original(*args)
+    monkeypatch.setattr(publication, "_publications", scan)
+    assert published(repo, "laws", "A", "10")
+    for serial in range(20, 40):
+        assert not published(repo, "laws", "A", str(serial))
+    path.write_text("---\n법령ID: 'A'\n법령MST: '20'\n---\nbody\n")
+    assert commit_with_historical_date(repo, [path], "new", "2024-01-01", author="Fixture <fixture@example.invalid>")
+    assert published(repo, "laws", "A", "20")
+    assert len(calls) == 1
+
+
+def test_merge_invalidates_cache_once_and_reads_resolution(tmp_path, monkeypatch):
+    from core import publication
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL)
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    path = repo / "kr/A.md"
+    path.parent.mkdir()
+    def commit(serial):
+        path.write_text("---\n법령ID: 'A'\n법령MST: '" + serial + "'\n---\nbody\n")
+        git("add", ".")
+        git("commit", "-m", "body")
+    commit("10")
+    git("checkout", "-b", "side")
+    commit("20")
+    git("checkout", "main")
+    commit("30")
+    calls = []
+    original = publication._publications
+    def scan(*args):
+        calls.append(args)
+        return original(*args)
+    monkeypatch.setattr(publication, "_publications", scan)
+    assert published(repo, "laws", "A", "30")
+    previous = publication.source_tip(repo)
+    result = subprocess.run(["git", "-C", str(repo), "merge", "--no-commit", "side"], capture_output=True)
+    assert result.returncode == 1
+    commit("40")
+    publication.remember_commit(repo, previous, [path])
+    assert published(repo, "laws", "A", "40")
+    assert published(repo, "laws", "A", "20")
+    assert published(repo, "laws", "A", "30")
+    assert len(calls) == 2
+    cached = publication._SESSION_RECORDS.pop(str(repo.resolve()))
+    assert original(str(repo.resolve()), cached.tip).records == cached.records
+
+
+def test_non_document_change_is_not_an_empty_repeal(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args])
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    (repo / "README.md").write_text("changed")
+    git("add", ".")
+    git("commit", "-m", "행정규칙일련번호: 10\n행정규칙ID: A\n제개정구분: 폐지")
+    assert not published(repo, "admrules_repeal", "A", "10")
+
+
+def test_repeal_parent_occupancy_and_incremental_match(tmp_path):
+    from core import publication
+    from core.git_engine import commit_with_historical_date
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args])
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    first, other = repo / "first/본문.md", repo / "other/본문.md"
+    first.parent.mkdir()
+    other.parent.mkdir()
+    body = "---\n행정규칙ID: A\n행정규칙일련번호: 1\n---\nbody\n"
+    first.write_text(body)
+    other.write_text(body)
+    git("add", ".")
+    git("commit", "-m", "body")
+    assert published(repo, "admrules", "A", "1")
+    def commit(serial, paths):
+        message = f"행정규칙ID: A\n행정규칙일련번호: {serial}\n제개정구분: 폐지\n제개정구분코드: 200404"
+        assert commit_with_historical_date(repo, paths, message, "2024-01-01", allow_empty=not paths,
+                                           author="Fixture <fixture@example.invalid>")
+        current = publication._SESSION_RECORDS[str(repo.resolve())]
+        fresh = publication._publications(str(repo.resolve()), current.tip)
+        assert fresh.records == current.records
+    first.unlink()
+    commit("2", [first])
+    assert not published(repo, "admrules_repeal", "A", "2")
+    other.unlink()
+    commit("3", [other])
+    assert published(repo, "admrules_repeal", "A", "3")
+    commit("4", [])
+    assert published(repo, "admrules_repeal", "A", "4")
+
+
+def test_merge_same_as_one_parent_is_not_empty_repeal(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL)
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("commit", "--allow-empty", "-m", "root")
+    git("checkout", "-b", "side")
+    (repo / "README.md").write_text("side")
+    git("add", ".")
+    git("commit", "-m", "side")
+    git("checkout", "main")
+    git("commit", "--allow-empty", "-m", "main")
+    git("merge", "--no-ff", "-s", "ours", "side", "-m", "행정규칙ID: A\n행정규칙일련번호: 10\n제개정구분: 폐지")
+    assert not published(repo, "admrules_repeal", "A", "10")
+
+
+def test_merge_deletion_from_second_parent_is_publication(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL)
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("commit", "--allow-empty", "-m", "root")
+    git("checkout", "-b", "side")
+    path = repo / "A/본문.md"
+    path.parent.mkdir()
+    path.write_text("---\n행정규칙ID: A\n행정규칙일련번호: 1\n---\nbody\n")
+    git("add", ".")
+    git("commit", "-m", "body")
+    git("checkout", "main")
+    git("commit", "--allow-empty", "-m", "main")
+    git("merge", "--no-ff", "-s", "ours", "side", "-m",
+        "행정규칙ID: A\n행정규칙일련번호: 10\n제개정구분: 폐지")
+    assert b"D" in git("diff", "--name-status", "HEAD^2", "HEAD")
+    assert published(repo, "admrules_repeal", "A", "10")

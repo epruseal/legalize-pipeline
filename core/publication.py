@@ -1,0 +1,320 @@
+"""Read document publications and repeal evidence from the current ancestry."""
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+import re
+import subprocess
+
+import yaml
+
+class PublicationReadError(RuntimeError):
+    """Publication evidence cannot be read safely."""
+
+
+_ZERO = b"0" * 40
+_KEYS = {"laws": ("법령ID", "법령MST"), "admrules": ("행정규칙ID", "행정규칙일련번호")}
+
+
+def document_fields(raw: bytes) -> dict:
+    raw = raw.replace(b"\r\n", b"\n")
+    if not raw.startswith(b"---\n"):
+        return {}
+    front, separator, _ = raw[4:].partition(b"\n---\n")
+    if not separator:
+        return {}
+    try:
+        value = yaml.safe_load(front.decode("utf-8"))
+    except (UnicodeError, yaml.YAMLError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def source_tip(repo: Path) -> str:
+    if not (Path(repo) / ".git").exists():
+        return ""
+    try:
+        result = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "HEAD"], capture_output=True)
+    except OSError as exc:
+        raise PublicationReadError("Cannot read publication HEAD") from exc
+    if result.returncode == 0:
+        try:
+            tip = result.stdout.decode("ascii").strip()
+            kind = subprocess.run(["git", "-C", str(repo), "cat-file", "-t", tip],
+                                  capture_output=True, check=True)
+            if kind.stdout.strip() != b"commit":
+                raise PublicationReadError("Publication HEAD is not a commit")
+            return tip
+        except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+            raise PublicationReadError("Cannot read publication commit") from exc
+    if result.returncode == 1:
+        try:
+            symbolic = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "-q", "HEAD"], capture_output=True, check=True)
+            reference = symbolic.stdout.decode("utf-8").strip()
+            refs = subprocess.run(["git", "-C", str(repo), "for-each-ref", "--format=%(refname)", reference], capture_output=True, check=True)
+            location = subprocess.run(["git", "-C", str(repo), "rev-parse", "--git-path", reference], capture_output=True, check=True)
+            ref_path = Path(location.stdout.decode("utf-8").strip())
+            if not ref_path.is_absolute():
+                ref_path = Path(repo) / ref_path
+            if not refs.stdout and not ref_path.exists() and not ref_path.is_symlink() and not refs.stderr:
+                return ""
+        except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+            raise PublicationReadError("Cannot inspect publication reference") from exc
+    raise PublicationReadError("Cannot resolve publication HEAD")
+
+
+def _corpus(path: bytes) -> str | None:
+    if path.startswith(b"kr/") and path.endswith(b".md"):
+        return "laws"
+    return "admrules" if path.endswith("/본문.md".encode()) else None
+
+
+@dataclass
+class _Commit:
+    oid: str
+    parents: list[str]
+    tree: str
+    message: bytes
+    changes: list = field(default_factory=list)
+    changed: bool = False
+
+
+def _read_commits(repo: str, tip: str, *, single: bool = False) -> dict[str, _Commit]:
+    # First-parent deltas describe each node, but traversal includes all reachable parents.
+    command = ["git", "-C", repo, "log", "--root", "--raw", "-z", "--no-renames",
+               "--no-abbrev", "--diff-merges=first-parent", "--format=%x00%H%x00%P%x00%T%x00%B%x00"]
+    if single:
+        command.append("-1")
+    process = subprocess.Popen([*command, tip], stdout=subprocess.PIPE)
+    def tokens():
+        pending = b""
+        while chunk := process.stdout.read(65536):
+            parts = (pending + chunk).split(b"\0")
+            pending = parts.pop()
+            yield from parts
+        if pending:
+            raise RuntimeError("Truncated publication token")
+    reader = iter(tokens())
+    commits = {}
+    current = None
+    try:
+        for token in reader:
+            token = token.lstrip(b"\n")
+            if not token:
+                continue
+            if re.fullmatch(rb"[0-9a-f]{40}", token):
+                oid = token.decode()
+                current = _Commit(oid, next(reader).decode().split(), next(reader).decode(), next(reader))
+                if oid in commits:
+                    raise RuntimeError("Repeated publication commit")
+                commits[oid] = current
+                continue
+            match = re.fullmatch(rb":\d+ \d+ ([0-9a-f]{40}) ([0-9a-f]{40}) ([A-Z])[0-9]*", token)
+            if current is None or not match:
+                raise RuntimeError("Invalid publication change record")
+            old, new, _ = match.groups()
+            path = next(reader)
+            current.changed = True
+            if _corpus(path):
+                current.changes.append((path, old, new))
+        if process.wait():
+            raise RuntimeError("Publication history read failed")
+    finally:
+        process.stdout.close()
+        if process.poll() is None:
+            process.terminate()
+            process.wait()
+    return commits
+
+
+def _read_fields(repo: str, commits: dict, fields: dict) -> None:
+    objects = {oid for commit in commits.values() for _, old, new in commit.changes
+               for oid in (old, new) if oid != _ZERO and oid not in fields}
+    if not objects:
+        return
+    process = subprocess.Popen(["git", "-C", repo, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        for oid in sorted(objects):
+            process.stdin.write(oid + b"\n")
+            process.stdin.flush()
+            header = process.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                raise RuntimeError("Publication object is not a blob")
+            size = int(header[2])
+            raw = process.stdout.read(size)
+            if len(raw) != size or process.stdout.read(1) != b"\n":
+                raise RuntimeError("Truncated publication object")
+            fields[oid] = document_fields(raw)
+        process.stdin.close()
+        if process.wait():
+            raise RuntimeError("Publication object read failed")
+    finally:
+        process.stdout.close()
+        if not process.stdin.closed:
+            process.stdin.close()
+        if process.poll() is None:
+            process.terminate()
+            process.wait()
+
+
+def _repeal(commit: _Commit) -> tuple[str, str, bool] | None:
+    values = {}
+    for key in ("행정규칙ID", "행정규칙일련번호", "제개정구분", "제개정구분코드"):
+        found = re.findall(("^" + key + r": ([^\n]*)$").encode(), commit.message, re.M)
+        if len(found) == 1:
+            values[key] = found[0].decode("utf-8")
+    if not values.get("행정규칙ID") or not values.get("행정규칙일련번호"):
+        return None
+    code = values.get("제개정구분코드")
+    explicit = code in {"200404", "200410"} if code else values.get("제개정구분") in {"폐지", "타법폐지"}
+    return values["행정규칙ID"], values["행정규칙일련번호"], explicit
+
+
+def _apply(commit: _Commit, paths: dict, counts: Counter, fields: dict, *, reverse=False):
+    changes = reversed(commit.changes) if reverse else commit.changes
+    for path, old, new in changes:
+        if reverse:
+            old, new = new, old
+        if paths.get(path, _ZERO) != old:
+            raise RuntimeError("Publication parent path differs from its delta")
+        corpus = _corpus(path)
+        identity_key = _KEYS[corpus][0]
+        if old != _ZERO:
+            identity = str(fields[old].get(identity_key) or "")
+            counts[(corpus, identity)] -= 1
+        if new == _ZERO:
+            paths.pop(path, None)
+        else:
+            paths[path] = new
+            identity = str(fields[new].get(identity_key) or "")
+            counts[(corpus, identity)] += 1
+
+
+def _record(commit, fields, records, result_counts, parent_counts, parent_trees, deleted_identity=None):
+    for path, _, new in commit.changes:
+        if new == _ZERO:
+            continue
+        corpus = _corpus(path)
+        identity_key, revision_key = _KEYS[corpus]
+        values = fields[new]
+        if values.get(identity_key) and values.get(revision_key):
+            records.add((corpus, str(values[identity_key]), str(values[revision_key])))
+    repeal = _repeal(commit)
+    if repeal is None:
+        return
+    identity, serial, explicit = repeal
+    if result_counts.get(("admrules", identity), 0):
+        return
+    prior = [counts.get(("admrules", identity), 0) for counts in parent_counts] or [0]
+    empty = not commit.changed and all(tree == commit.tree for tree in parent_trees) and not any(prior)
+    deleted = any(prior) and any(old != _ZERO and new == _ZERO
+                                and str(fields[old].get("행정규칙ID") or "") == identity
+                                for path, old, new in commit.changes if _corpus(path) == "admrules")
+    if deleted_identity is not None:
+        deleted = deleted_identity
+    if empty or deleted:
+        records.add(("admrules_repeal", identity, serial))
+        if explicit:
+            records.add(("admrules", identity, serial))
+
+
+@dataclass
+class _State:
+    tip: str
+    records: set
+    fields: dict
+    paths: dict
+    counts: Counter
+    tree: str
+
+
+def _publications(repo: str, tip: str) -> _State:
+    if not tip:
+        return _State("", set(), {}, {}, Counter(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+    commits = _read_commits(repo, tip)
+    fields = {}
+    _read_fields(repo, commits, fields)
+    children = defaultdict(list)
+    needed = defaultdict(set)
+    for commit in commits.values():
+        children[commit.parents[0] if commit.parents else ""].append(commit.oid)
+        repeal = _repeal(commit)
+        if repeal:
+            for oid in [commit.oid, *commit.parents]:
+                needed[oid].add(("admrules", repeal[0]))
+    saved_counts = {}
+    parent_paths = {}
+    paths, counts, records = {}, Counter(), set()
+    head_paths, head_counts = {}, Counter()
+    stack = [(oid, False) for oid in children[""]]
+    while stack:
+        oid, leave = stack.pop()
+        commit = commits[oid]
+        if leave:
+            _apply(commit, paths, counts, fields, reverse=True)
+            continue
+        _apply(commit, paths, counts, fields)
+        saved_counts[oid] = {key: counts[key] for key in needed.get(oid, ())}
+        parent_paths[oid] = {identity: {path for path, blob in paths.items()
+                                      if _corpus(path) == "admrules"
+                                      and str(fields[blob].get("행정규칙ID") or "") == identity}
+                             for corpus, identity in needed.get(oid, ())}
+        if oid == tip:
+            head_paths, head_counts = dict(paths), counts.copy()
+        stack.append((oid, True))
+        stack.extend((child, False) for child in children[oid])
+    deleted = {}
+    stack = [(oid, False) for oid in children[""]]
+    while stack:
+        oid, leave = stack.pop()
+        commit = commits[oid]
+        _apply(commit, paths, counts, fields, reverse=leave)
+        if leave:
+            continue
+        repeal = _repeal(commit)
+        if repeal:
+            identity = repeal[0]
+            deleted[oid] = any(path not in paths for parent in commit.parents
+                               for path in parent_paths[parent].get(identity, ()))
+        stack.append((oid, True))
+        stack.extend((child, False) for child in children[oid])
+    empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    for commit in commits.values():
+        _record(commit, fields, records, saved_counts[commit.oid],
+                [saved_counts[parent] for parent in commit.parents],
+                [commits[parent].tree for parent in commit.parents] or [empty_tree], deleted.get(commit.oid))
+    return _State(tip, records, fields, head_paths, head_counts, commits[tip].tree)
+
+
+_SESSION_RECORDS = {}
+
+
+def remember_commit(repo: Path, previous: str, paths: list[Path], message: str = "") -> None:
+    key = str(Path(repo).resolve())
+    state = _SESSION_RECORDS.get(key)
+    if state is None or state.tip != previous:
+        return
+    tip = source_tip(repo)
+    commits = _read_commits(key, tip, single=True)
+    commit = commits[tip]
+    if commit.parents != ([previous] if previous else []):
+        _SESSION_RECORDS.pop(key, None)
+        return
+    _read_fields(key, commits, state.fields)
+    repeal = _repeal(commit)
+    prior = {("admrules", repeal[0]): state.counts[("admrules", repeal[0])]} if repeal else {}
+    _apply(commit, state.paths, state.counts, state.fields)
+    _record(commit, state.fields, state.records, state.counts, [prior] if previous else [], [state.tree])
+    state.tip, state.tree = tip, commit.tree
+
+
+def published(repo: Path, corpus: str, identity: str, revision: str) -> bool:
+    key = str(Path(repo).resolve())
+    tip = source_tip(repo)
+    state = _SESSION_RECORDS.get(key)
+    if state is None or state.tip != tip:
+        try:
+            state = _publications(key, tip)
+        except Exception as exc:
+            raise PublicationReadError("Cannot read publication evidence") from exc
+        _SESSION_RECORDS[key] = state
+    return (corpus, str(identity), str(revision)) in state.records

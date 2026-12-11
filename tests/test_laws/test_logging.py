@@ -54,7 +54,7 @@ def test_empty_body_caller_calls_mark_failed_and_quarantine(tmp_path, monkeypatc
 
     # get_law_detail returns a detail with empty body (no articles, no addenda content)
     detail = _make_detail(articles=[], addenda=[])
-    monkeypatch.setattr(il, "get_law_detail", lambda _mst: detail)
+    monkeypatch.setattr(il, "get_cached_law_detail", lambda _mst: detail)
 
     # Stub commit_law so git is not invoked
     monkeypatch.setattr(il, "commit_law", lambda *_a, **_kw: False)
@@ -92,7 +92,7 @@ def test_unknown_exception_routes_to_classify_and_mark_failed(tmp_path, monkeypa
     def _raise_key_error(mst):
         raise KeyError("법령명한글")
 
-    monkeypatch.setattr(il, "get_law_detail", _raise_key_error)
+    monkeypatch.setattr(il, "get_cached_law_detail", _raise_key_error)
     monkeypatch.setattr(il, "commit_law", lambda *_a, **_kw: False)
     monkeypatch.setattr(il, "mark_processed", lambda _mst: None)
 
@@ -128,7 +128,7 @@ def test_caplog_emits_stable_keys_on_failure(tmp_path, monkeypatch, caplog):
     def _raise_runtime(mst):
         raise RuntimeError("api down")
 
-    monkeypatch.setattr(il, "get_law_detail", _raise_runtime)
+    monkeypatch.setattr(il, "get_cached_law_detail", _raise_runtime)
     monkeypatch.setattr(il, "commit_law", lambda *_a, **_kw: False)
     monkeypatch.setattr(il, "mark_processed", lambda _mst: None)
 

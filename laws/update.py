@@ -34,7 +34,9 @@ from .converter import (
 from .failures import clear_failed
 from .git_engine import commit_law
 from core.git_engine import commit_exists
-from .import_laws import RebuildRequired, build_commit_msg, require_monotonic_revision
+from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, require_monotonic_revision
+from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
+from core.publication import PublicationReadError
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +44,8 @@ logger = logging.getLogger(__name__)
 def _markdown_frontmatter(md_file) -> dict | None:
     try:
         text = md_file.read_text(encoding="utf-8")
-    except OSError:
-        return None
+    except (OSError, UnicodeError) as exc:
+        raise PublicationReadError("Cannot read law path owner") from exc
     if not text.startswith("---"):
         return None
     try:
@@ -122,6 +124,10 @@ def _resolve_write_path_for_law(
     law_id: str,
     *,
     dry_run: bool = False,
+    metadata: dict | None = None,
+    mst: str = "",
+    attachment_preparation: PreparationOptions | None = None,
+    selected_path: str | None = None,
 ) -> tuple[str, list[str]]:
     """Return write path and extra paths needed to commit path migration.
 
@@ -131,11 +137,13 @@ def _resolve_write_path_for_law(
     시행규칙 are written under the current directory.
     """
 
-    if not law_id:
-        return get_law_path(law_name, law_type, law_id), []
-
-    existing_path = _find_existing_path_for_law_id(law_name, law_type, law_id)
-    current_path = _current_law_path(law_name, law_type, law_id)
+    existing_path = _find_existing_path_for_law_id(law_name, law_type, law_id) if law_id else None
+    current_path = selected_path or (_current_law_path(law_name, law_type, law_id) if law_id else get_law_path(law_name, law_type, law_id))
+    if metadata is not None and not dry_run:
+        for protected in dict.fromkeys([current_path, *([existing_path] if existing_path else [])]):
+            require_monotonic_revision(protected, metadata, mst)
+    if attachment_preparation is not None and not dry_run:
+        prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation)
     if not existing_path or existing_path == current_path:
         return current_path, []
 
@@ -167,6 +175,14 @@ def _resolve_write_path_for_law(
 
 def _commit_exists_for_mst(mst: str) -> bool:
     return commit_exists(KR_DIR.parent, f"법령MST: {mst}")
+
+
+def _published_candidate(mst: str, name: str, *, dry_run: bool = False) -> bool:
+    from core.publication import published, source_tip
+    if not source_tip(KR_DIR.parent):
+        return False
+    detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
+    return published(KR_DIR.parent, "laws", str(detail["metadata"].get("법령ID") or ""), mst)
 
 
 def _append_missing_cache_history_msts(
@@ -208,11 +224,18 @@ def update(
     attachment_preparation: PreparationOptions | None = None,
 ) -> int:
     """Query API for recently amended laws and import their latest versions."""
+    from core.recovery import pending
+    pending(KR_DIR.parent)
     if not LAW_API_KEY:
         logger.error("No API key (LAW_OC) configured. Cannot update.")
+        if not dry_run:
+            require_resolved(KR_DIR.parent)
         return 0
 
     reset_path_registry()
+    if not dry_run:
+        from .import_laws import strict_ledgers
+        strict_ledgers()
 
     last = get_last_update()
     fallback_since = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
@@ -262,7 +285,7 @@ def update(
                     history_errors,
                 )
             try:
-                history = get_law_history(name, refresh=True)
+                history = get_law_history(name, refresh=True, write_cache=False) if dry_run else get_law_history(name, refresh=True)
             except Exception as e:
                 logger.warning(f"lsHistory refresh failed for {name}: {e}")
                 history_errors += 1
@@ -276,7 +299,7 @@ def update(
                 backfill_missing = (
                     backfill_discovered_history
                     and not in_window
-                    and not _commit_exists_for_mst(mst)
+                    and not _published_candidate(mst, name, dry_run=dry_run)
                 )
                 if not in_window and not backfill_missing:
                     continue
@@ -313,7 +336,7 @@ def update(
     # Checkpoints are only a cursor for the search window. Commit existence
     # must come from Git so a freshly cloned/generated result repo converges
     # even if the local checkpoint is stale or ahead.
-    new_laws = [law for law in all_laws if law["법령일련번호"]]
+    new_laws = list(all_laws)
     new_laws.sort(key=lambda x: entry_sort_key(
         x.get("공포일자", ""),
         x.get("법령명한글", ""),
@@ -325,6 +348,7 @@ def update(
 
     committed = 0
     errors = 0
+    selected_candidates = False
     for i, law in enumerate(new_laws, 1):
         mst = law["법령일련번호"]
         name = law.get("법령명한글", "")
@@ -334,39 +358,46 @@ def update(
             # A matching MST commit is immutable. Check before resolving paths or
             # rewriting Markdown so duplicate search results cannot leave dirty,
             # uncommitted files behind when commit_law's defensive dedup skips.
-            if not dry_run and _commit_exists_for_mst(mst):
-                clear_failed(mst)
-                logger.info(
-                    "  [%s/%s] Commit already exists for MST=%s, skipping",
-                    i,
-                    len(new_laws),
-                    mst,
-                )
-                continue
-
-            detail = get_law_detail(mst)
+            detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
             meta = detail["metadata"]
+            from .import_laws import _published_or_exact, finalize_revision, require_clean_documents
             law_type = meta.get("법령구분", "")
-
-            if law_type_filter and law_type_filter != law_type:
-                continue
 
             fetched_name = meta.get("법령명한글", name)
             law_id = meta.get("법령ID", "")
             meta["제개정구분"] = law.get("제개정구분명", meta.get("제개정구분", ""))
             if not meta.get("공포번호"):
                 meta["공포번호"] = law.get("공포번호", "")
-            if not dry_run and law_id:
-                existing = _find_existing_path_for_law_id(fetched_name, law_type, law_id)
-                if existing:
-                    require_monotonic_revision(existing, meta, mst)
+            file_path = (_current_law_path(fetched_name, law_type, law_id) if law_id
+                         else get_law_path(fetched_name, law_type, law_id))
+            selected_type = not law_type_filter or law_type_filter == law_type
+            from .import_laws import prepare_revision
+            complete, content = prepare_revision(mst, meta, file_path, selected_type, lambda: law_to_markdown(detail))
+            if complete:
+                if not dry_run:
+                    finalize_revision(mst, meta)
+                selected_candidates |= selected_type
+                continue
+            if not selected_type:
+                continue
+            selected_candidates = True
             if attachment_preparation is not None and not dry_run:
                 prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation)
+                complete, content = prepare_revision(mst, meta, file_path, True, lambda: law_to_markdown(detail))
+                if complete:
+                    finalize_revision(mst, meta)
+                    continue
+            if content is None:
+                content = law_to_markdown(detail)
             file_path, extra_commit_paths = _resolve_write_path_for_law(
                 fetched_name,
                 law_type,
                 law_id,
                 dry_run=dry_run,
+                metadata=meta,
+                mst=mst,
+                attachment_preparation=None,
+                selected_path=file_path,
             )
             abs_path = KR_DIR.parent / file_path
 
@@ -376,7 +407,6 @@ def update(
                 logger.info(f"  [{i}/{len(new_laws)}] [DRY-RUN] MST={mst} {prom_date} {fetched_name} -> {file_path}")
                 continue
 
-            content = law_to_markdown(detail)
             abs_path.parent.mkdir(parents=True, exist_ok=True)
             abs_path.write_text(content, encoding="utf-8")
 
@@ -384,26 +414,35 @@ def update(
             if not prom_date or len(prom_date) != 10:
                 prom_date = "2000-01-01"
 
-            result = commit_law(
-                file_path,
-                commit_msg,
-                prom_date,
-                mst,
-                skip_dedup=False,
-                extra_paths=extra_commit_paths,
-            )
+            try:
+                result = commit_law(
+                    file_path, commit_msg, prom_date, mst,
+                    skip_dedup=False, extra_paths=extra_commit_paths,
+                )
+            except PublicationReadError:
+                raise
+            except Exception as exc:
+                raise PublicationWriteError("Publication commit failed") from exc
             if result:
-                mark_processed(mst)
-                # 해소된 MST 를 원장에 남겨두면 CI 델타 게이트가 계속 신규 실패로
-                # 보고한다. 일일 갱신이 주 경로이므로 여기서도 정리한다.
-                clear_failed(mst)
+                from .import_laws import finalize_revision
+                finalize_revision(mst, meta)
                 committed += 1
                 logger.info(f"  [{i}/{len(new_laws)}] Committed MST={mst} {prom_date} {fetched_name}")
 
-        except (RebuildRequired, AttachmentCacheError):
+        except OlderRevision:
+            from core.publication import published
+            if not dry_run and not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
+                defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": file_path})
+            continue
+        except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
+            if dry_run:
+                logger.warning("Dry-run validation failed for MST %s", mst)
+                continue
+            from .import_laws import strict_ledgers
+            strict_ledgers()
             from .failures import log_failure, mark_failed, mark_failed_and_quarantine
             log_failure("update", str(mst), name, e)
             if file_path is not None:
@@ -417,6 +456,11 @@ def update(
                             step="update", law_name=name)
             errors += 1
         except Exception as e:  # all other failures (P3)
+            if dry_run:
+                logger.warning("Dry-run update failed for MST %s", mst)
+                continue
+            from .import_laws import strict_ledgers
+            strict_ledgers()
             from .failures import log_failure, classify, mark_failed
             log_failure("update", str(mst), name, e)
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
@@ -426,10 +470,12 @@ def update(
         if i % 50 == 0:
             logger.info(f"Progress: {i}/{len(new_laws)} (committed={committed}, errors={errors})")
 
-    if not dry_run:
+    if not dry_run and selected_candidates:
         set_last_update(format_date(today))
 
     logger.info(f"Update done: committed={committed}, errors={errors}")
+    if not dry_run:
+        require_resolved(KR_DIR.parent, committed=committed)
     return committed
 
 
@@ -487,6 +533,8 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+    from core.publication import source_tip
+    initial_tip = source_tip(KR_DIR.parent)
     try:
         committed = update(
             days=args.days,
@@ -499,12 +547,24 @@ def main():
             cache_backfill_recent_days=args.cache_backfill_recent_days,
             attachment_preparation=attachment_preparation,
         )
+    except PublicationReadError:
+        raise
+    except RecoveryPending:
+        if not args.dry_run:
+            from .generate_metadata import save_if_published
+            save_if_published(KR_DIR.parent)
+        raise
+    except (PathCollision, PublicationWriteError):
+        if not args.dry_run and source_tip(KR_DIR.parent) != initial_tip:
+            from .generate_metadata import save_if_published
+            save_if_published(KR_DIR.parent)
+        raise
     except RebuildRequired as exc:
         raise SystemExit(str(exc)) from exc
 
     if not args.dry_run:
-        from .generate_metadata import save as save_metadata
-        save_metadata()
+        from .generate_metadata import save_if_published
+        save_if_published(KR_DIR.parent)
 
     logger.info(f"Update complete: {committed} laws committed")
 

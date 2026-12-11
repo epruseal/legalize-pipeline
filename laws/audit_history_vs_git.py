@@ -427,9 +427,12 @@ def audit(
 
     missing_with_detail: list[MissingHistoryMst] = []
     missing_without_detail: list[MissingHistoryMst] = []
-    for mst in sorted(set(history_records) - git_msts, key=_sort_mst_key):
+    for mst in sorted(history_records, key=_sort_mst_key):
         history = history_records[mst]
         detail_status, detail = _detail_metadata(detail_dir, mst)
+        from core.publication import published
+        if detail is not None and published(repo_dir, "laws", detail.law_id, mst):
+            continue
         record = _missing_record(history, detail_status, detail)
         if detail_status == "valid_detail":
             missing_with_detail.append(record)

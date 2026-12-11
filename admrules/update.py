@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from core.github_actions import report_partial_fetch
+from core.recovery import pending
 
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
 from .fetch_cache import fetch_all_current, fetch_details
@@ -53,7 +54,7 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict) -> dic
         candidate = Path(temporary) / "candidate"
         git("worktree", "add", "--detach", str(candidate), base.stdout.decode().strip())
         try:
-            stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True)
+            stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo)
             if not stats["errors"]:
                 require_current_snapshot(candidate, selection)
                 if git("rev-parse", "HEAD").stdout != base.stdout:
@@ -84,7 +85,7 @@ def run(
     current = fetch_all_current(history=False) if full_run else []
     current_serials = _current_serials(entries + current, limit)
     committed_serials = _committed_serials(repo) if commit else set()
-    import_serials = [serial for serial in current_serials if serial not in committed_serials] if commit else current_serials
+    import_serials = current_serials
     fetch_counter = fetch_details(entries + current, workers=workers, limit=limit, **({"refresh_current": True} if full_run else {}))
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     if full_run and fetch_errors:
@@ -108,6 +109,9 @@ def run(
         "fetch_errors": fetch_errors,
         **import_stats,
     }
+    recovery_count = len(pending(repo))
+    if recovery_count:
+        stats["recovery_pending"] = recovery_count
     logger.info("admrule update done: %s", stats)
     return stats
 
@@ -139,8 +143,8 @@ def main() -> None:
     except RebuildRequired as exc:
         raise SystemExit(str(exc)) from exc
     report_partial_fetch("Administrative rules", stats)
-    if stats.get("errors"):
-        raise SystemExit("Administrative rule import failed")
+    if stats.get("errors") or stats.get("recovery_pending"):
+        raise SystemExit(f"Administrative rule update incomplete: {stats}")
 
 
 if __name__ == "__main__":

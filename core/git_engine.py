@@ -115,6 +115,8 @@ def commit_with_historical_date(
 ) -> bool:
     """Stage and commit files with GIT_AUTHOR_DATE/GIT_COMMITTER_DATE set."""
     repo_dir = Path(repo_dir)
+    from .publication import source_tip, remember_commit
+    previous_tip = source_tip(repo_dir)
     rel_paths = _relative_paths(repo_dir, file_paths)
     existing_paths: list[Path] = []
     tracked_deletions: list[Path] = []
@@ -153,6 +155,11 @@ def commit_with_historical_date(
             env=env,
         )
         logger.info("Committed empty revision date=%s", env["GIT_AUTHOR_DATE"])
+        try:
+            remember_commit(repo_dir, previous_tip, rel_paths, message)
+        except Exception as exc:
+            from .publication import PublicationReadError
+            raise PublicationReadError("Cannot read evidence after publication") from exc
         return True
 
     if existing_paths:
@@ -177,4 +184,9 @@ def commit_with_historical_date(
         env=env,
     )
     logger.info("Committed %s date=%s", ", ".join(str(p) for p in rel_paths), env["GIT_AUTHOR_DATE"])
+    try:
+        remember_commit(repo_dir, previous_tip, rel_paths, message)
+    except Exception as exc:
+        from .publication import PublicationReadError
+        raise PublicationReadError("Cannot read evidence after publication") from exc
     return True

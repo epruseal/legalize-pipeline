@@ -13,7 +13,7 @@ import logging
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from . import cache
-from .api_client import get_law_detail
+from .api_client import get_cached_law_detail as get_law_detail
 from .config import BOT_AUTHOR, LAW_REPO
 from .converter import (
     entry_sort_key,
@@ -77,9 +77,8 @@ def commit_infra(dry_run: bool = False, infra_date: str | None = None) -> str | 
 def load_and_sort_entries() -> list[tuple[str, dict]]:
     """Load all cached entries and sort by promulgation date.
 
-    Prefers history cache: collects all MSTs from cached histories, loads their
-    detail XMLs, and merges 제개정구분명 from history metadata. Falls back to
-    listing all cached detail XMLs directly if no history cache exists.
+    Use the union of history MSTs and cached detail MSTs.
+    Preserve amendment metadata from history and the existing canonical sort.
     """
     history_names = cache.list_cached_history_names()
 
@@ -105,6 +104,11 @@ def load_and_sort_entries() -> list[tuple[str, dict]]:
         mst_to_amendment = {}
         logger.info(f"Loading {len(msts)} cached entries...")
 
+    detail_msts = set(cache.list_cached_msts())
+    missing_details = set(msts) - detail_msts
+    if missing_details:
+        logger.warning("History revisions without cached detail: %s", len(missing_details))
+    msts = list(dict.fromkeys([mst for mst in msts if mst in detail_msts] + sorted(detail_msts)))
     entries: list[tuple[str, dict]] = []
     errors = 0
 
@@ -134,13 +138,14 @@ def load_and_sort_entries() -> list[tuple[str, dict]]:
     return entries
 
 
-def rebuild_law_commits(entries: list[tuple[str, dict]], dry_run: bool = False) -> int:
+def rebuild_law_commits(entries: list[tuple[str, dict]], dry_run: bool = False, *, planned_paths: dict | None = None) -> int:
     """Create one commit per law entry, oldest first.
 
     Replay every cached version onto an orphan branch in canonical ascending
     order. Each file's newest version is committed last.
     """
-    planned_paths = plan_current_law_paths(entries)
+    if planned_paths is None:
+        planned_paths = plan_current_law_paths(entries)
     committed = 0
     errors = 0
 
@@ -250,6 +255,7 @@ def main():
         logger.error("No cached entries found. Run fetch_cache.py first.")
         return
 
+    planned_paths = plan_current_law_paths(entries)
     logger.info(f"Ready to rebuild with {len(entries)} law entries")
 
     if not args.dry_run:
@@ -261,7 +267,7 @@ def main():
 
     # Step 2: Law commits (chronological)
     logger.info("=== Step 2: Law commits ===")
-    rebuild_law_commits(entries, args.dry_run)
+    rebuild_law_commits(entries, args.dry_run, planned_paths=planned_paths)
 
     # Step 3: Metadata
     logger.info("=== Step 3: Metadata commit ===")

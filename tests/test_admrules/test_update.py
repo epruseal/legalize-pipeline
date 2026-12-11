@@ -87,4 +87,4 @@ def test_run_imports_only_uncommitted_current_serials(tmp_path, monkeypatch):
 
     update.run(repo=tmp_path, commit=True, knd=["1"])
 
-    assert imported == ["2"]
+    assert imported == ["1", "2"]

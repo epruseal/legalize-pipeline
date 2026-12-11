@@ -35,19 +35,34 @@ def head_law_snapshot(file_path: str) -> tuple[tuple[str, str, str], str] | None
     ones, and a stray quote sorts below every digit — which would silently
     park the HEAD baseline at the bottom and defeat the regression guard.
     """
+    if not (LAW_REPO / ".git").exists():
+        return None
     try:
         result = subprocess.run(
             ["git", "show", f"HEAD:{file_path}"],
             cwd=LAW_REPO,
             capture_output=True,
-            text=True,
         )
-    except OSError:
-        # Tests and first-run imports may not have a materialized law repo yet.
-        return None
+    except OSError as exc:
+        from core.publication import PublicationReadError
+        raise PublicationReadError("Cannot read law HEAD") from exc
     if result.returncode != 0:
-        return None
-    blob = result.stdout
+        from core.publication import PublicationReadError, source_tip
+        if not source_tip(LAW_REPO):
+            return None
+        try:
+            tree = subprocess.run(["git", "ls-tree", "-z", "HEAD", "--", file_path],
+                                  cwd=LAW_REPO, capture_output=True, check=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise PublicationReadError("Cannot inspect law HEAD tree") from exc
+        if not tree.stdout:
+            return None
+        raise PublicationReadError("Cannot read law HEAD blob")
+    try:
+        blob = result.stdout.decode("utf-8")
+    except UnicodeError as exc:
+        from core.publication import PublicationReadError
+        raise PublicationReadError("Cannot decode law HEAD blob") from exc
     prom = _frontmatter_value(blob, "공포일자")
     mst = _frontmatter_value(blob, "법령MST")
     if prom is None or mst is None:
@@ -78,7 +93,13 @@ def commit_law(
     skip_dedup: bool = False,
     extra_paths: list[str] | None = None,
 ) -> bool:
-    key = None if skip_dedup else f"법령MST: {mst}"
+    key = None
+    if not skip_dedup:
+        from core.publication import document_fields, published
+        target = LAW_REPO / file_path
+        fields = document_fields(target.read_bytes()) if target.is_file() else {}
+        if published(LAW_REPO, "laws", str(fields.get("법령ID") or ""), mst):
+            return False
     paths = [Path(file_path), *[Path(path) for path in (extra_paths or [])]]
     return commit_with_historical_date(
         LAW_REPO,
