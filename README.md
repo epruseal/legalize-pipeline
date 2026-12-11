@@ -151,16 +151,6 @@ python -m images report
 
 법령과 행정규칙은 후행 수집한 과거판을 최신 본문 위에 덮어쓰지 않습니다. 과거 후보를 출력 저장소 옆의 전용 원장에 남기고 최신 후보를 계속 처리합니다. 복구 대기는 성공이나 api_error가 아니며 대기가 남으면 실행은 비영 종료합니다. 원장, snapshot 안전장치와 별도 복구 절차는 `laws/README.md`와 `admrules/README.md`를 따릅니다. 실제 전량 복구는 이 변경에서 수행하지 않습니다.
 
-### 별도 복구 stream 준비
-
-`python -m core.history_recovery`는 승인한 선형 Git 부모 edge에 누락판을 삽입하는 별도 export stream을 만듭니다. 원본 객체를 보유한 별도 출력 저장소만 대상으로 사용합니다. 원본 refs는 따로 보존합니다. 이 명령은 운영 refs를 교체하거나 복구 완료를 판정하지 않습니다.
-
-입력 export는 고정 branch의 `fast-export --show-original-ids --no-data`이며 `--full-tree`를 사용하지 않습니다. plan은 삽입 부모와 다음 commit, 복원 commit 및 blob, 동일 identity와 경로를 지정합니다. helper는 원본 경로 변경을 유지하고 부모 mark만 연결하므로 다른 문서 commit에서 삽입 본문을 유지합니다. merge, 미지원 명령과 승인하지 않은 중간 경로 변경은 차단합니다. 원본 본문의 보존은 원본 witness에 매핑된 복구 commit의 동일 경로와 blob으로 별도 검증합니다. 보존 ref의 객체 도달성만으로 복구 성공을 판정하지 않습니다.
-
-`--source-tip`은 원본 HEAD의 고정 OID이며 필수 입력입니다. CLI는 원본 OID와 부모 순서 전량을 export와 대조합니다. 날짜순 인접 edge와 전량 identity 경로 점유 목록은 별도 승인 증거가 필요합니다. witness 입력의 전량성도 별도로 증명합니다. 같은 identity의 다음 commit만으로 날짜순 위치를 대신하지 않습니다.
-
-실데이터 복구는 별도 실행계획, 자원 상한과 리드 검수 뒤에만 진행합니다. 지원하지 못한 후보와 원문 누락은 미복구로 남깁니다.
-
 ### 5. 별표와 별지 첨부 원문 (선택)
 
 법령, 행정규칙, 자치법규의 별표와 별지 원문을 첨부 캐시에 받고 [kordoc](https://www.npmjs.com/package/kordoc)으로 Markdown으로 바꿉니다.
