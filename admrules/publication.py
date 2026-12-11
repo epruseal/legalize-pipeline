@@ -20,7 +20,7 @@ def publish(repo: Path, expected: tuple[str, str], candidate: str) -> None:
     """CAS the explicit ref, then safely update the single-writer checkout."""
     git = ["git", "-C", str(repo)]
     ref, previous = expected
-    if identity(repo) != expected or subprocess.check_output([*git, "status", "--porcelain"]):
+    if identity(repo) != expected or subprocess.check_output([*git, "status", "--porcelain", "--untracked-files=all"]):
         raise RuntimeError("Administrative rule branch or worktree changed during update")
     subprocess.run([*git, "merge-base", "--is-ancestor", previous, candidate], check=True, capture_output=True)
     if candidate == previous:
@@ -30,7 +30,7 @@ def publish(repo: Path, expected: tuple[str, str], candidate: str) -> None:
         if identity(repo) != (ref, candidate):
             raise RuntimeError("Publication branch changed after ref update")
         subprocess.run([*git, "read-tree", "-m", "-u", previous, candidate], check=True, capture_output=True)
-        if subprocess.check_output([*git, "status", "--porcelain"]):
+        if subprocess.check_output([*git, "status", "--porcelain", "--untracked-files=all"]):
             raise RuntimeError("Publication checkout is not clean")
     except Exception as exc:
         raise CheckoutIncomplete(f"Publication ref advanced to {candidate}; checkout is incomplete; preserve the ref and inspect the worktree") from exc

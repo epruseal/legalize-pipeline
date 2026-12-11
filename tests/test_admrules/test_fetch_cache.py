@@ -186,7 +186,7 @@ def test_fetch_details_deduplicates_and_limits(monkeypatch):
 
 @pytest.mark.parametrize(("status", "expected_refresh"), [("Y", False), ("N", True)])
 def test_cached_current_detail_repairs_bare_entity_before_refresh(monkeypatch, status, expected_refresh):
-    cached = f"<AdmRulService><현행여부>{status}</현행여부><본문>A & B</본문></AdmRulService>".encode()
+    cached = f"<AdmRulService><ID>123</ID><현행여부>{status}</현행여부><본문>A & B</본문></AdmRulService>".encode()
     calls = []
     monkeypatch.setattr(fetch_cache.cache, "get_detail", lambda serial: cached)
     monkeypatch.setattr(fetch_cache, "get_admrule_detail", lambda serial, **kwargs: calls.append((serial, kwargs)))

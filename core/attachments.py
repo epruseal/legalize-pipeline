@@ -789,6 +789,19 @@ def rendering_root() -> Path | None:
     return _rendering_root
 
 
+def effective_rendering(*, prepare: bool = False, requested: bool = False) -> bool:
+    """Include planned preparation and the current process rendering mode."""
+    return prepare or requested or rendering_root() is not None
+
+
+def configure_preparation_rendering(*, dry_run: bool = False) -> None:
+    """Enable preparation rendering without creating files during a dry run."""
+    root = default_cache_root()
+    if not dry_run:
+        root.mkdir(parents=True, exist_ok=True)
+    configure_rendering(root)
+
+
 @contextlib.contextmanager
 def _rendering(root: Path | None) -> Iterator[None]:
     global _rendering_root
@@ -943,10 +956,8 @@ def apply_preparation_arguments(args: argparse.Namespace) -> PreparationOptions 
     if not math.isfinite(args.attachment_timeout) or args.attachment_timeout <= 0:
         raise SystemExit("--attachment-timeout must be positive and finite")
     if args.prepare_attachments:
-        if not getattr(args, "dry_run", False):
-            root = default_cache_root()
-            root.mkdir(parents=True, exist_ok=True)
-            configure_rendering(root)
+        if not getattr(args, "dry_run", False) or getattr(args, "compiler_manifest", None) is not None:
+            configure_preparation_rendering(dry_run=getattr(args, "dry_run", False))
         return PreparationOptions(args.retry_failed_attachments, args.kordoc, args.attachment_timeout)
     apply_rendering_argument(args)
     return None

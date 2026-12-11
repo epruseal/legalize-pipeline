@@ -14,12 +14,33 @@ def _detail_path(serial_no: str) -> Path:
     return CACHE_DIR / f"{serial_no}.xml"
 
 
+def validate_detail(content: bytes | str, serial_no: str | None = None) -> str:
+    """Require one consistent revision serial before a caller uses detail XML."""
+    from core.xml import parse_xml
+
+    root, _ = parse_xml(content, context="admrule detail identity")
+    values = {value for tag in ("행정규칙일련번호", "admrulSeq", "ID")
+              if (value := root.findtext(f".//{tag}"))}
+    if len(values) != 1 or (serial_no is not None and values != {str(serial_no)}):
+        raise RuntimeError(f"admrule detail serial mismatch: requested={serial_no} returned={sorted(values)}")
+    return next(iter(values))
+
+
 def get_detail(serial_no: str) -> bytes | None:
     path = _detail_path(str(serial_no))
-    if path.exists():
-        return path.read_bytes()
     archived = CACHE_DIR / "retired" / path.name
-    return archived.read_bytes() if archived.exists() else None
+    source = path if path.exists() else archived
+    if not source.exists():
+        return None
+    return source.read_bytes()
+
+
+def get_validated_detail(serial_no: str) -> bytes | None:
+    """Validate cached detail before a caller consumes its XML."""
+    raw = get_detail(serial_no)
+    if raw is not None:
+        validate_detail(raw, str(serial_no))
+    return raw
 
 
 def put_detail(serial_no: str, content: bytes) -> None:

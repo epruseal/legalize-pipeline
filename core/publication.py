@@ -126,6 +126,20 @@ def _read_commits(repo: str, tip: str, *, single: bool = False) -> dict[str, _Co
     return commits
 
 
+def read_blob(repo: Path, oid: bytes) -> bytes:
+    """Read publication content from its blob OID, or reject the read."""
+    import os
+
+    try:
+        name = oid.decode("ascii")
+        if not re.fullmatch(r"[0-9a-f]{40}", name):
+            raise ValueError("Invalid publication blob OID")
+        return subprocess.check_output(["git", "-C", str(repo), "cat-file", "blob", name],
+                                       stderr=subprocess.PIPE, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
+    except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError) as exc:
+        raise PublicationReadError("Cannot read original publication blob") from exc
+
+
 def _read_fields(repo: str, commits: dict, fields: dict) -> None:
     objects = {oid for commit in commits.values() for _, old, new in commit.changes
                for oid in (old, new) if oid != _ZERO and oid not in fields}

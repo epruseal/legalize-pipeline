@@ -11,7 +11,7 @@ from .converter import _attachment_nodes, _plain_text, _source_attachment_nodes
 
 def attachments_for(serial: str) -> list[dict] | None:
     """Return the attachment links that the converter writes for one cached serial."""
-    raw = cache.get_detail(serial)
+    raw = cache.get_validated_detail(serial)
     if raw is None:
         return None
     root, _raw = parse_xml(raw, context="admrule attachments")

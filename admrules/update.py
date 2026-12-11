@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, prepare_attachments
+from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from core.github_actions import report_partial_fetch
 from core.recovery import pending
@@ -42,7 +42,7 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     def git(*args, check=True):
         return subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True)
 
-    if git("status", "--porcelain=v1").stdout:
+    if git("status", "--porcelain=v1", "--untracked-files=all").stdout:
         raise RuntimeError("Administrative rule update requires a clean worktree")
     base = git("rev-parse", "--verify", "HEAD", check=False)
     if base.returncode:
@@ -53,17 +53,13 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     if identity(repo) != expected:
         raise RuntimeError("Administrative rule branch changed after handoff")
     originals = publication_state(repo).originals
-    if not serials:
-        from .snapshot import reconcile_published_selection
-        reconcile_published_selection(repo, selection)
-        require_current_snapshot(repo, selection)
-        return import_from_cache(repo, serials=[])
     with TemporaryDirectory(prefix="admrule-update-") as temporary:
         candidate = Path(temporary) / "candidate"
         git("worktree", "add", "--detach", str(candidate), base.stdout.decode().strip())
         try:
             stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo,
-                                      original_publications=originals)
+                                      original_publications=originals,
+                                      selected_serials=set(selection["rules"].values()))
             if not stats["errors"]:
                 from .snapshot import reconcile_published_selection
                 stats.update(reconcile_published_selection(candidate, selection))
@@ -90,7 +86,10 @@ def run(
 ) -> dict[str, int]:
     from core.compiler_handoff import require_compiler_handoff
     require_compiler_handoff(repo, "admrules", manifest=compiler_manifest, attachments=compiler_attachments,
-                             full_commit=commit and limit is None and knd is None and not org)
+                             full_commit=commit and limit is None and knd is None and not org,
+                             planned_rendering=effective_rendering(prepare=attachment_preparation is not None))
+    if attachment_preparation is not None:
+        configure_preparation_rendering()
     from .publication import identity
     initial = identity(repo) if commit and limit is None and knd is None and not org else None
     date_range = _date_range(days)
@@ -105,8 +104,14 @@ def run(
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     if full_run and fetch_errors:
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")
+    observed_serials: set[str] = set()
     if full_run:
-        selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers)
+        selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
+                                           observed_serials=observed_serials)
+        if commit:
+            from core.publication import publication_state
+            original_serials = {serial for _, serial in publication_state(repo).originals}
+            import_serials = list(dict.fromkeys(import_serials + sorted(observed_serials & original_serials)))
     if attachment_preparation is not None:
         selected = list(dict.fromkeys(import_serials + (list(selection["rules"].values()) if full_run else [])))
         prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
@@ -148,7 +153,7 @@ def main() -> None:
     require_compiler_handoff(args.repo, "admrules", manifest=args.compiler_manifest,
                              attachments=args.compiler_attachments,
                              full_commit=args.commit and args.limit is None and args.knd is None and not args.org,
-                             planned_rendering=args.attachments or args.prepare_attachments)
+                             planned_rendering=effective_rendering(prepare=args.prepare_attachments, requested=args.attachments))
     attachment_preparation = apply_preparation_arguments(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:

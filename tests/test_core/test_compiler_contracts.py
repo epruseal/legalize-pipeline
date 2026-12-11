@@ -50,7 +50,7 @@ def test_rejected_direct_preparation_has_no_write(tmp_path, monkeypatch):
     monkeypatch.setattr(update, 'search_laws', lambda **kw: pytest.fail('receive'))
     before = git(repo, 'rev-parse', 'HEAD')
     with pytest.raises(CompilerHandoffError):
-        update.update(compiler_manifest=manifest, compiler_attachments='on', attachment_preparation=attachments.PreparationOptions())
+        update.update(compiler_manifest=manifest, compiler_attachments='off', attachment_preparation=attachments.PreparationOptions())
     assert git(repo, 'rev-parse', 'HEAD') == before
 
 
@@ -132,3 +132,187 @@ def test_same_serial_repeal_cannot_delete_published_body(tmp_path, monkeypatch):
         update._publish_incremental(repo, ['1', '2'], selection)
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert {str(p.relative_to(repo)): p.read_bytes() for p in repo.rglob('본문.md')} == before
+
+
+def test_unchanged_selection_checks_original_without_import(tmp_path, monkeypatch):
+    from admrules import cache, snapshot, update
+    from admrules.converter import xml_to_markdown
+    raw = rule_xml()
+    repo, store, _ = compile_baseline(tmp_path, 'admrules', {'123': raw})
+    monkeypatch.setattr(cache, 'CACHE_DIR', store)
+    changed = raw.replace('제1조 목적'.encode(), '제1조 동일serial 정정'.encode())
+    path = next(repo.rglob('본문.md'))
+    path.write_text(xml_to_markdown(changed))
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'maintenance without publication markers')
+    cache.put_detail('123', changed)
+    current = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': {'ABC': '123'},
+               'required_body_ids': ['ABC'], 'refreshed_details': 0}
+    (store / snapshot.SNAPSHOT_NAME).write_text(json.dumps(current))
+    assert snapshot._snapshot_changes(repo, current) == ([], {})
+    head = git(repo, 'rev-parse', 'HEAD')
+    body = path.read_bytes()
+    with pytest.raises(snapshot.RebuildRequired, match='original publication'):
+        update._publish_incremental(repo, [], current)
+    assert git(repo, 'rev-parse', 'HEAD') == head
+    assert path.read_bytes() == body
+    assert not git(repo, 'status', '--porcelain')
+
+
+@pytest.mark.parametrize('corpus', ['laws', 'admrules'])
+@pytest.mark.parametrize('kind', ['partial_omission', 'substituted_duplicate'])
+def test_manifest_requires_each_actual_revision(tmp_path, corpus, kind):
+    sources = {'503': law_xml(), '504': law_xml('504', '20030101', '제1조 다음')} if corpus == 'laws' else {
+        '123': rule_xml(), '124': rule_xml('124', '20240601', '제1조 다음')}
+    repo, _, manifest = compile_baseline(tmp_path, corpus, sources)
+    require_compiler_handoff(repo, corpus, manifest=manifest, attachments='off')
+    value = json.loads(manifest.read_text())
+    revisions = value['date_index']['revisions']
+    assert len(revisions) == 2
+    value['date_index']['revisions'] = revisions[:1] if kind == 'partial_omission' else [revisions[-1], revisions[-1]]
+    manifest.write_text(json.dumps(value))
+    before = git(repo, 'rev-parse', 'HEAD')
+    with pytest.raises(CompilerHandoffError):
+        require_compiler_handoff(repo, corpus, manifest=manifest, attachments='off')
+    assert git(repo, 'rev-parse', 'HEAD') == before
+
+
+def test_intermediate_future_publication_blob_is_checked(tmp_path, monkeypatch):
+    from admrules import cache, snapshot, update
+    from admrules.import_admrules import import_from_cache
+    from tests.test_admrules.test_snapshot import detail, init_repo
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    repo = tmp_path / 'repo'
+    init_repo(repo)
+    cache.put_detail('2', detail('2', issue='20240102'))
+    assert import_from_cache(repo, serials=['2'], commit=True)['committed'] == 1
+    cache.put_detail('3', detail('3', issue='20240103', effective='20990101', status='N'))
+    current = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': {'123': '2'},
+               'required_body_ids': ['123'], 'refreshed_details': 0}
+    (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).write_text(json.dumps(current))
+    git(repo, 'config', 'filter.corrupt.clean', "sed 's/본문 3/변조된 이력/g'")
+    git(repo, 'config', 'filter.corrupt.smudge', 'cat')
+    (repo / '.git/info/attributes').write_text('*.md filter=corrupt\n')
+    before = git(repo, 'rev-parse', 'HEAD')
+    body = next(repo.rglob('본문.md')).read_bytes()
+    assert not git(repo, 'status', '--porcelain')
+    with pytest.raises(snapshot.RebuildRequired, match='committed body differs'):
+        update._publish_incremental(repo, ['2', '3'], current)
+    assert git(repo, 'rev-parse', 'HEAD') == before
+    assert next(repo.rglob('본문.md')).read_bytes() == body
+    assert not git(repo, 'log', '--format=%H', '--grep=^행정규칙일련번호: 3$')
+
+
+@pytest.mark.parametrize('change', ['status', 'body', 'identity', 'amendment'])
+def test_nonselected_original_allows_only_status_observation(tmp_path, monkeypatch, change):
+    from admrules import cache, snapshot, update
+    original = rule_xml('123')
+    later = rule_xml('124', '20240601', '제1조 미래 본문').replace(
+        b'</AdmRulService>', '<현행여부>Y</현행여부></AdmRulService>'.encode())
+    repo, store, _ = compile_baseline(tmp_path, 'admrules', {'123': original, '124': later})
+    monkeypatch.setattr(cache, 'CACHE_DIR', store)
+    changed = later.replace('<현행여부>Y'.encode(), '<현행여부>N'.encode())
+    if change == 'body':
+        changed = changed.replace('미래 본문'.encode(), '변조 본문'.encode())
+    elif change == 'identity':
+        changed = changed.replace(b'ABC', b'OTHER')
+    elif change == 'amendment':
+        changed = changed.replace('제정'.encode(), '일부개정'.encode())
+    cache.put_detail('124', changed)
+    current = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': {'ABC': '123'},
+               'required_body_ids': ['ABC'], 'refreshed_details': 0}
+    (store / snapshot.SNAPSHOT_NAME).write_text(json.dumps(current))
+    head = git(repo, 'rev-parse', 'HEAD')
+    if change == 'status':
+        stats = update._publish_incremental(repo, ['123', '124'], current)
+        assert stats['errors'] == stats['committed'] == stats['snapshot_committed'] == 0
+    else:
+        with pytest.raises(snapshot.RebuildRequired):
+            update._publish_incremental(repo, ['123', '124'], current)
+    assert git(repo, 'rev-parse', 'HEAD') == head
+    assert not git(repo, 'status', '--porcelain')
+
+
+@pytest.mark.parametrize('alias', ['wrong_serial', 'conflicting_alias'])
+def test_cached_detail_identity_precedes_every_consumer(tmp_path, monkeypatch, alias):
+    from admrules import api_client, attachments as admin_attachments, cache, fetch_cache
+    from admrules.import_admrules import cached_entries
+    from core.counter import Counter
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    raw = rule_xml()
+    if alias == 'conflicting_alias':
+        raw = raw.replace('<행정규칙일련번호>123</행정규칙일련번호>'.encode(), b'<ID>125</ID><admrulSeq>123</admrulSeq>')
+    cache.put_detail('125', raw)
+    monkeypatch.setattr(api_client, '_request', lambda *a, **kw: pytest.fail('receive'))
+    for consume in (lambda: api_client.get_admrule_detail('125'), lambda: cached_entries(serials=['125']),
+                    lambda: fetch_cache._fetch_detail_task('125', Counter(), True),
+                    lambda: admin_attachments.attachments_for('125')):
+        with pytest.raises(RuntimeError, match='serial mismatch'):
+            consume()
+    assert (cache.CACHE_DIR / '125.xml').read_bytes() == raw
+
+
+@pytest.mark.parametrize('corpus', ['laws', 'admrules'])
+def test_direct_prepare_off_rejects_before_writes(tmp_path, monkeypatch, corpus):
+    from admrules import update as admin
+    repo, store, manifest = compile_baseline(tmp_path, corpus, {'503': law_xml()} if corpus == 'laws' else {'123': rule_xml()})
+    target = tmp_path / 'attachments-must-not-exist'
+    monkeypatch.setenv('LEGALIZE_ATTACHMENT_CACHE_DIR', str(target))
+    before = git(repo, 'rev-parse', 'HEAD')
+    if corpus == 'laws':
+        update, _, _ = isolate_laws(monkeypatch, tmp_path, repo, store)
+        invoke = lambda: update.update(compiler_manifest=manifest, compiler_attachments='off', attachment_preparation=attachments.PreparationOptions())
+        monkeypatch.setattr(update, 'search_laws', lambda **kw: pytest.fail('receive'))
+    else:
+        invoke = lambda: admin.run(repo=repo, commit=True, compiler_manifest=manifest, compiler_attachments='off', attachment_preparation=attachments.PreparationOptions())
+        monkeypatch.setattr(admin, 'fetch_all_current', lambda **kw: pytest.fail('receive'))
+    with pytest.raises(CompilerHandoffError):
+        invoke()
+    assert not target.exists()
+    assert git(repo, 'rev-parse', 'HEAD') == before
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_direct_on_prepare_uses_actual_render_mode(tmp_path, monkeypatch, dry_run):
+    from laws.converter import law_to_markdown
+    from laws.api_client import get_law_detail
+    attachment_root = tmp_path / 'attachments'
+    attachment_root.mkdir()
+    monkeypatch.setenv('LEGALIZE_ATTACHMENT_CACHE_DIR', str(attachment_root))
+    repo, store, manifest = compile_baseline(tmp_path, 'laws', {'503': law_xml()}, attachments=attachment_root)
+    update, _, _ = isolate_laws(monkeypatch, tmp_path, repo, store)
+    (store / 'detail/504.xml').write_bytes(law_xml('504', '20030101', '제1조 새 본문'))
+    monkeypatch.setattr(update, 'search_laws', lambda **kw: {'laws': [{'법령일련번호': '504', '법령명한글': '검증법', '공포일자': '20030101'}], 'totalCnt': 1})
+    prepared = []
+    def prepare(*args):
+        assert attachments.rendering_root() == attachment_root
+        prepared.append(args)
+    monkeypatch.setattr(update, 'prepare_attachments', prepare)
+    before = {str(p.relative_to(tmp_path)): p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    head = git(repo, 'rev-parse', 'HEAD')
+    result = update.update(augment_history=False, dry_run=dry_run, compiler_manifest=manifest,
+                           compiler_attachments='on', attachment_preparation=attachments.PreparationOptions())
+    assert attachments.rendering_root() == attachment_root
+    if dry_run:
+        assert not prepared
+        assert git(repo, 'rev-parse', 'HEAD') == head
+        assert {str(p.relative_to(tmp_path)): p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()} == before
+    else:
+        assert result == 1 and prepared
+        assert git(repo, 'show', 'HEAD:kr/검증법/법률.md') == law_to_markdown(get_law_detail('504')).encode()
+        assert b'flDownload' in git(repo, 'show', 'HEAD:kr/검증법/법률.md')
+
+
+def test_hidden_untracked_blocks_even_empty_publication(tmp_path):
+    from admrules import update
+    from tests.test_admrules.test_snapshot import init_repo
+    repo = tmp_path / 'repo'
+    init_repo(repo)
+    git(repo, 'commit', '--allow-empty', '-qm', 'base')
+    git(repo, 'config', 'status.showUntrackedFiles', 'no')
+    (repo / 'local-notes').write_text('preserve')
+    head = git(repo, 'rev-parse', 'HEAD')
+    with pytest.raises(RuntimeError, match='clean worktree'):
+        update._publish_incremental(repo, [], {'rules': {}})
+    assert git(repo, 'rev-parse', 'HEAD') == head
+    assert (repo / 'local-notes').read_text() == 'preserve'

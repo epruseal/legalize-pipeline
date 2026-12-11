@@ -14,6 +14,7 @@ import yaml
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
 from core.recovery import RecoveryStateError, defer_revision, pending
+from core.publication import PublicationReadError
 
 from . import cache
 from .config import ADMRULE_REPO
@@ -39,7 +40,7 @@ def metadata_from_raw(raw_xml: bytes | str) -> dict:
     root, _raw = parse_xml(raw_xml, context="admrule import")
     return {
         "행정규칙ID": _text(root, "행정규칙ID"),
-        "행정규칙일련번호": _text(root, "행정규칙일련번호") or _text(root, "ID"),
+        "행정규칙일련번호": cache.validate_detail(raw_xml),
         "행정규칙명": _text(root, "행정규칙명"),
         "행정규칙종류": _text(root, "행정규칙종류") or _text(root, "행정규칙종류명"),
         "상위부처명": _text(root, "상위부처명"),
@@ -72,7 +73,7 @@ def cached_entries(limit: int | None = None, serials: list[str] | None = None) -
     serials = list(serials) if serials is not None else cache.list_cached_serials()
     if limit is not None:
         serials = serials[:limit]
-    return [(serial, cache.get_detail(serial) or b"") for serial in serials]
+    return [(serial, cache.get_validated_detail(serial) or b"") for serial in serials]
 
 
 def _sort_key(entry: dict) -> tuple[str, int, str]:
@@ -120,6 +121,37 @@ def _current_paths_by_identity(repo_dir: Path) -> dict[str, str]:
     return {identity: path for identity, path, _ in _current_documents(repo_dir)}
 
 
+def verify_original(repo: Path, entry: dict, originals: dict, *, selected: bool = False) -> None:
+    """Reject revised publication bytes except one nonselected Y/N observation."""
+    serial = entry["serial"]
+    matches = [(identity, blobs) for (identity, revision), blobs in originals.items() if revision == serial]
+    if not matches:
+        return
+    if len(matches) != 1 or matches[0][0] != entry["identity"] or len(matches[0][1]) != 1:
+        raise RebuildRequired("Administrative rule rebuild required: ambiguous original publication identity")
+    from core.publication import read_blob
+    path, oid = next(iter(matches[0][1]))
+    original = read_blob(repo, oid)
+    rendered = entry["markdown"].encode("utf-8")
+    if entry["repeal"] or path != entry["rel_path"].encode("utf-8"):
+        raise RebuildRequired("Administrative rule rebuild required: original publication changed")
+    if rendered == original:
+        return
+    if not selected:
+        import re
+
+        pattern = r"(?m)^현행여부: (?:Y|N|'Y'|'N'|\"Y\"|\"N\")$".encode("utf-8")
+        old_header, old_separator, old_body = original[4:].partition(b"\n---\n")
+        new_header, new_separator, new_body = rendered[4:].partition(b"\n---\n")
+        old_status = list(re.finditer(pattern, old_header))
+        new_status = list(re.finditer(pattern, new_header))
+        if (old_separator and new_separator and len(old_status) == len(new_status) == 1
+                and old_body == new_body
+                and re.sub(pattern, b"status: OBSERVED", old_header) == re.sub(pattern, b"status: OBSERVED", new_header)):
+            return
+    raise RebuildRequired("Administrative rule rebuild required: original publication body differs")
+
+
 def import_from_cache(
     repo_dir: Path = ADMRULE_REPO,
     *,
@@ -129,6 +161,7 @@ def import_from_cache(
     skip_dedup: bool = False,
     recovery_repo: Path | None = None,
     original_publications: dict | None = None,
+    selected_serials: set[str] | None = None,
 ) -> dict[str, int]:
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     repo_dir.mkdir(parents=True, exist_ok=True)
@@ -166,9 +199,7 @@ def import_from_cache(
             previous_path = latest_paths.get(entry["identity"])
             from core.publication import published
             if original_publications is not None:
-                originals = original_publications.get((entry["identity"], entry["serial"]), set())
-                if originals and entry["repeal"]:
-                    raise RebuildRequired("Administrative rule rebuild required: a published body cannot become a same-serial repeal")
+                verify_original(repo_dir, entry, original_publications, selected=entry["serial"] in (selected_serials or set()))
             if published(repo_dir, "admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]):
                 counters["skipped"] += 1
                 continue
@@ -216,7 +247,7 @@ def import_from_cache(
                             raise RebuildRequired("Administrative rule rebuild required: committed body differs from rendered bytes")
                     counters["committed"] += 1
 
-        except (RebuildRequired, RecoveryStateError):
+        except (RebuildRequired, RecoveryStateError, PublicationReadError):
             raise
         except Exception:
             logger.exception("Failed importing admrule serial=%s", entry["serial"])

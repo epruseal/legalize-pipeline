@@ -19,10 +19,18 @@ SNAPSHOT_NAME = "current_snapshot.json"
 logger = logging.getLogger(__name__)
 
 
-def write_current_snapshot(entries: list[dict], history_entries: list[dict] | None = None, *, repo: Path | None = None, workers: int = 1) -> dict:
+def write_current_snapshot(entries: list[dict], history_entries: list[dict] | None = None, *, repo: Path | None = None, workers: int = 1, observed_serials: set[str] | None = None) -> dict:
     """Publish a complete source selection only after all selected XML is available."""
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import _current_documents, metadata_from_raw
+
+    observed_serials = observed_serials if observed_serials is not None else set()
+    parse_metadata = metadata_from_raw
+
+    def metadata_from_raw(raw):
+        metadata = parse_metadata(raw)
+        observed_serials.add(metadata["행정규칙일련번호"])
+        return metadata
 
     observed_on = datetime.now(ZoneInfo("Asia/Seoul")).date()
     previous = load_current_snapshot()
@@ -72,7 +80,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
                                "제개정구분코드": entry.get("제개정구분코드", "")}):
             excluded.append({"id": identity, "serial": serial, "reason": "repeal"})
             continue
-        raw = cache.get_detail(serial)
+        raw = cache.get_validated_detail(serial)
         if not raw:
             raise RuntimeError(f"Missing current admrule detail: {identity}/{serial}")
         metadata = metadata_from_raw(raw)
@@ -108,7 +116,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     # A missing search row is not proof of repeal. Recheck candidate details.
     latest = {}
     if history_entries is None:
-        candidates = (metadata_from_raw(cache.get_detail(serial)) for serial in cache.list_cached_serials())
+        candidates = (metadata_from_raw(cache.get_validated_detail(serial)) for serial in cache.list_cached_serials())
     else:
         candidates = history_entries
         if previous:
@@ -116,11 +124,11 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
                                if serial != rules.get(identity)}
             recheck_serials.update(entry["serial"] for entry in previous.get("excluded", [])
                                    if entry.get("reason") == "live_detail_no_result")
-            candidates = candidates + [metadata_from_raw(cache.get_detail(serial))
-                                       for serial in recheck_serials if cache.get_detail(serial)]
+            candidates = candidates + [metadata_from_raw(cache.get_validated_detail(serial))
+                                       for serial in recheck_serials if cache.get_validated_detail(serial)]
         else:
             listed = {entry.get("행정규칙일련번호") for entry in history_entries}
-            candidates = candidates + [metadata_from_raw(cache.get_detail(serial))
+            candidates = candidates + [metadata_from_raw(cache.get_validated_detail(serial))
                                        for serial in cache.list_cached_serials() if serial not in listed]
     for entry in candidates:
         identity = admrule_identity(entry)
@@ -136,7 +144,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     for identity, serials in sorted(later.items()):
         listed_serial = rules[identity]
         rules[identity] = _resolve_later_revisions(
-            identity, listed_serial, serials, selected_dates[identity], observed_on, excluded,
+            identity, listed_serial, serials, selected_dates[identity], observed_on, excluded, observed_serials,
         )
         if rules[identity] != listed_serial:
             conflicts.append({"id": identity, "serial": rules[identity], "listed_serial": listed_serial,
@@ -148,7 +156,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
 
     supplemental = []
     for identity, (_, serial) in sorted(latest.items()):
-        raw = cache.get_detail(serial)
+        raw = cache.get_validated_detail(serial)
         if not raw:
             continue
         metadata = metadata_from_raw(raw)
@@ -210,7 +218,7 @@ def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> 
 
 
 def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], selected_on: date,
-                             observed_on: date, excluded: list[dict]) -> str:
+                             observed_on: date, excluded: list[dict], observed_serials: set[str]) -> str:
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import metadata_from_raw
 
@@ -227,6 +235,7 @@ def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], s
         metadata = metadata_from_raw(raw)
         if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
             raise RuntimeError(f"Current admrule identity mismatch: {identity}/{serial}")
+        observed_serials.add(serial)
         status = metadata.get("현행여부")
         if status not in {"Y", "N"}:
             raise RuntimeError(f"Current admrule revision conflict: {identity}/{serial}: unknown live status")
@@ -290,7 +299,7 @@ def load_current_snapshot() -> dict | None:
 def _selected_detail(identity: str, serial: str, *, body_required: bool = False) -> tuple[bytes, dict]:
     from .import_admrules import metadata_from_raw
 
-    raw = cache.get_detail(serial)
+    raw = cache.get_validated_detail(serial)
     if not raw:
         raise RuntimeError(f"Missing snapshot detail: {identity}/{serial}")
     metadata = metadata_from_raw(raw)
