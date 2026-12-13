@@ -33,6 +33,7 @@ POLICY = ('A published source changed', 'missing from the cache', 'changes the e
 # The admrules compiler records a non-UTF-8 name with lossy replacement in the date index, so the
 # name cannot identify the file. The update refuses it; README documents this one exception.
 NAME_POLICY = 'A cache entry name is not valid UTF-8'
+COMPILER_REFUSALS = ('Compiler subset build failed', 'The compiler refuses the law history cache')
 
 
 def write(path, data):
@@ -187,6 +188,11 @@ def record(entry):
 def test_incremental_accepts_exactly_what_the_compiler_accepts(root, corpus, case):
     repo, cache = adopt(root, corpus)
     (LAW_CASES if corpus == 'laws' else RULE_CASES)[case](cache)
+    compare(root, repo, cache, corpus, case)
+
+
+def compare(root, repo, cache, corpus, case):
+    """Run the full build and the update on one cache, record both and check that they agree."""
     binary, _ = compiler(corpus)
     full_dir = root / 'full.git'
     full = subprocess.run([str(binary), str(cache), '-o', str(full_dir), '--manifest', str(root / 'full.json'),
@@ -212,5 +218,40 @@ def test_incremental_accepts_exactly_what_the_compiler_accepts(root, corpus, cas
     record(entry)
     assert entry['repository_unchanged']
     assert full.returncode != 0 or entry['policy_refusal']
+    # The pipeline does not judge an input itself: a refusal comes from a compiler run or a policy.
+    assert message in COMPILER_REFUSALS or message == NAME_POLICY or any(text in message for text in POLICY)
     work = root / 'work'
     assert not list(work.glob('run-*'))
+
+
+SEQUENCES = {
+    ('laws', 'ignored_empty_file_becomes_folder'): (
+        lambda c: write(c / 'detail/999.xml', b''),
+        lambda c: ((c / 'detail/999.xml').unlink(), folder(c / 'detail/999.xml'))),
+    ('laws', 'ignored_unparsable_file_becomes_broken_link'): (
+        lambda c: write(c / 'detail/999.xml', HTML),
+        lambda c: ((c / 'detail/999.xml').unlink(), link(c / 'detail/999.xml', c / 'nowhere.xml'))),
+    ('laws', 'ignored_empty_file_becomes_valid'): (
+        lambda c: write(c / 'detail/999.xml', b''),
+        lambda c: write(c / 'detail/999.xml', NEW_LAW)),
+    ('laws', 'accepted_history_becomes_folder'): (
+        lambda c: history(c, 'n.json', []),
+        lambda c: ((c / 'history/n.json').unlink(), folder(c / 'history/n.json'))),
+    ('admrules', 'ignored_shadowed_copy_becomes_folder'): (
+        lambda c: write(c / 'retired/2001.xml', b''),
+        lambda c: ((c / 'retired/2001.xml').unlink(), folder(c / 'retired/2001.xml'))),
+    ('admrules', 'ignored_shadowed_copy_loses_shadow'): (
+        lambda c: write(c / 'retired/2001.xml', HTML),
+        lambda c: (c / '2001.xml').unlink()),
+}
+
+
+@pytest.mark.parametrize('corpus,case', sorted(SEQUENCES))
+def test_second_day_change_of_an_accepted_entry_matches_the_compiler(root, corpus, case):
+    repo, cache = adopt(root, corpus)
+    first, second = SEQUENCES[(corpus, case)]
+    first(cache)
+    update(options(root, corpus, repo, cache))
+    second(cache)
+    compare(root, repo, cache, corpus, case)
+

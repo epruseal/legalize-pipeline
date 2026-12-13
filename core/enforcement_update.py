@@ -321,21 +321,13 @@ def _anchor(options, base: "Index", avoid: dict) -> dict:
     """Return one published regular file that keeps a compiler run from having no valid entry.
 
     The compiler parsed this file in the baseline build, so the run succeeds unless another
-    input fails. Thus the exit code alone decides, and no diagnostic text is read. The anchor
-    and its same-name copy are unchanged published sources and are not in ``avoid``.
+    input fails. Thus the exit code alone decides, and no diagnostic text is read. A published
+    source parses alone too, so a same-name copy of the anchor is not needed.
     """
-    def unchanged(name: str) -> bool:
-        path = options.sources.get(name)
-        return name in base.sources and path is not None and _fingerprint(path) == base.sources[name][2]
-
     for name in sorted(base.sources):
-        group = [name]
-        if options.corpus == "admrules":
-            other = name.removeprefix("retired/") if name.startswith("retired/") else "retired/" + name
-            if other in options.sources or other in avoid:
-                group.append(other)
-        if not any(item in avoid for item in group) and all(unchanged(item) for item in group):
-            return {item: options.sources[item] for item in group}
+        path = options.sources.get(name)
+        if name not in avoid and path is not None and _fingerprint(path) == base.sources[name][2]:
+            return {name: path}
     raise EnforcementUpdateError("No published source can anchor a compiler run")
 
 
