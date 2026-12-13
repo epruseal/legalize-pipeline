@@ -23,11 +23,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 
 from .atomic_io import atomic_write_bytes
 from .compiler_handoff import CompilerHandoffError
-
-logger = logging.getLogger(__name__)
 
 MAIN = "refs/heads/main"
 STATE_REF = "refs/legalize/enforcement-state"
@@ -187,7 +186,6 @@ class Index:
     undated: set = field(default_factory=set)  # occurrence keys
     paths: dict = field(default_factory=lambda: defaultdict(set))  # identity -> canonical paths
     bodies: dict = field(default_factory=dict)  # (path, blob) -> commit
-    inline: set = field(default_factory=set)  # (identity, sha256)
 
     def add(self, identity: str, revision: dict) -> None:
         key = (identity, revision["revision"], revision["copy_id"])
@@ -198,8 +196,6 @@ class Index:
         body = revision.get("body") or {}
         if body.get("kind") == "git":
             self.bodies[(body["path"], body["blob_sha"])] = body["commit_sha"]
-        elif body.get("kind") == "inline":
-            self.inline.add((identity, body["sha256"]))
         for occurrence in revision["occurrences"]:
             source = occurrence["source_path"]
             if source in self.sources and self.sources[source] != key:
@@ -290,7 +286,12 @@ def list_sources(corpus: str, cache: Path) -> dict:
 
 
 class SourceDigests:
-    """Non-authoritative digest memo keyed by file size and modification time."""
+    """Non-authoritative digest memo keyed by size, modification time, change time and inode.
+
+    A file whose four stat fields all equal the memo keeps its recorded SHA-256. Any other file
+    is hashed again. Tools can restore the modification time, but writing a file always sets a
+    new change time, so a restored modification time does not hide a byte change.
+    """
 
     def __init__(self, path: Path):
         self.path = path
@@ -299,15 +300,18 @@ class SourceDigests:
         except (OSError, ValueError):
             self.memo = {}
         self.fresh = {}
+        self.hashed = 0
 
     def digest(self, source: str, path: Path) -> str:
         stat = path.stat()
         known = self.memo.get(source)
-        if known and known[0] == stat.st_size and known[1] == stat.st_mtime_ns:
-            value = known[2]
+        fields = [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino]
+        if known and known[:4] == fields:
+            value = known[4]
         else:
             value = _file_sha256(path)
-        self.fresh[source] = [stat.st_size, stat.st_mtime_ns, value]
+            self.hashed += 1
+        self.fresh[source] = [*fields, value]
         return value
 
     def save(self) -> None:
@@ -371,8 +375,6 @@ def _classify(commits: list, order: list, events: dict) -> tuple[dict, dict]:
 
 
 def _subset_cache(corpus: str, cache: Path, sources: dict, root: Path) -> Path:
-    if root.exists():
-        shutil.rmtree(root)
     subset = root / "cache"
     (subset / ("detail" if corpus == "laws" else "")).mkdir(parents=True, exist_ok=True)
     if corpus == "laws" and (cache / "history").is_dir():
@@ -415,6 +417,11 @@ def _directory(corpus: str, path: str) -> str:
 
 
 def _normalized(revision: dict, strict: bool) -> dict:
+    """Return the revision summary without ranks and commit SHAs.
+
+    The body kind and inline text stay in the result. Thus the comparison of existing revisions
+    also refuses a new source that turns an existing inline body into a Git body.
+    """
     value = json.loads(json.dumps(revision))
     body = value.get("body") or {}
     body.pop("commit_sha", None)
@@ -452,6 +459,18 @@ class Plan:
     start: str
 
 
+def _with_copies(options, sources: dict) -> dict:
+    """Add the same-name active and retired copies, so the compiler sees the same shadowing."""
+    if options.corpus != "admrules":
+        return sources
+    result = dict(sources)
+    for name in sources:
+        other = name.removeprefix("retired/") if name.startswith("retired/") else "retired/" + name
+        if other in options.sources:
+            result[other] = options.sources[other]
+    return result
+
+
 def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | None:
     """Select the subset, compile it and check that existing revisions stay the same."""
     corpus = options.corpus
@@ -467,7 +486,7 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     for source, key in base.sources.items():
         by_identity[key[0]][source] = options.sources[source]
 
-    build = compile_subset(options, new_sources, work / "subset-0", allow_empty=True)
+    build = compile_subset(options, _with_copies(options, new_sources), work / "subset-0", allow_empty=True)
     if build is None:
         return None
     seen = (set(), set(), set())
@@ -488,6 +507,7 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
         sources = dict(new_sources)
         for identity in members:
             sources.update(by_identity[identity])
+        sources = _with_copies(options, sources)
         build = compile_subset(options, sources, work / f"subset-{round_number}")
     else:
         raise EnforcementUpdateError("Subset build range does not converge")
@@ -511,12 +531,6 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     for key in base.revisions:
         if key[0] in members and key not in subset.revisions:
             raise EnforcementUpdateError("A new source removes an existing revision")
-    for identity in identities:
-        for key in subset.revisions:
-            if key[0] == identity and key not in base.revisions:
-                body = subset.revisions[key].get("body") or {}
-                if (identity, body.get("sha256")) in base.inline:
-                    raise EnforcementUpdateError("A new body equals an existing inline body")
     if any(key in subset.undated for key in new):
         raise EnforcementUpdateError("A new source has no event date")
 
@@ -525,13 +539,13 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     events = {**base.events, **{key: subset.events[key] for key in new}}
     enforcement = _merge(base_e, base.events, 0, sub_e, subset.events, new)
     promulgation = _merge(base_p, base.events, 1, sub_p, subset.events, new)
+    # Undated copies have no rank, so they never enter ``changed``. The first event check below
+    # protects their preservation commit.
     changed = set(new)
     for order, position in ((enforcement, 0), (promulgation, 1)):
         for rank, key in enumerate(order):
             if key not in new and base.ranks[key][position] != rank:
                 changed.add(key)
-    if changed & base.undated:
-        raise EnforcementUpdateError("A new source changes the undated preservation commit")
     start = min(events[key][0] for key in changed)
     first = min((event for event, _ in base.events.values() if event), default=None)
     if base.undated and (first is None or start < first):
@@ -663,6 +677,8 @@ def replay(options, target: Git, head: str, base: Index, plan: Plan, candidate: 
                     data = build.git.blob(blob) if source and blob else blob
                     changes.append((status, path, data))
                 parent = writer.commit(ref, commit, parent, changes)
+                # The compiler refers to the first commit that writes a body. The frontmatter holds the
+                # revision number, so two revisions do not write one blob in practice.
                 for status, path, blob in commit.changes:
                     if status != "D":
                         bodies.setdefault((path, blob), parent)
@@ -834,8 +850,16 @@ def update(options: Options) -> dict:
 
     base = read_index(target, head, options.corpus)
     options.work_dir.mkdir(parents=True, exist_ok=True)
-    for stale in options.work_dir.glob("subset-*"):
-        shutil.rmtree(stale)
+    run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=options.work_dir))
+    try:
+        return _update_in(options, run_dir, target, head, state_sha, state, base)
+    finally:
+        shutil.rmtree(run_dir)
+
+
+def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | None, state: dict,
+               base: Index) -> dict:
+    """Run the update with every temporary file inside the owned ``run_dir``."""
     digests = SourceDigests(options.work_dir / f"source-digests-{options.corpus}.json")
     options.sources = list_sources(options.corpus, options.cache)
     missing = set(base.sources) - set(options.sources)
@@ -861,16 +885,15 @@ def update(options: Options) -> dict:
         for mst in published:
             if state["history"].get(mst) != history.get(mst):
                 raise EnforcementUpdateError(f"Law history changed for a published revision: {mst}")
-    plan = plan_update(options, base, new_sources, options.work_dir) if new_sources else None
+    plan = plan_update(options, base, new_sources, run_dir) if new_sources else None
     used = {key[2] for key in plan.new} if plan else set()
     for source in new_sources:
         if source not in used:
-            ignored[source] = digests.fresh[source][2]
+            ignored[source] = digests.fresh[source][-1]
     new_state = {**state, "history": history, "ignored": ignored}
-    stats = {"new_sources": len(used), "ignored_sources": len(new_sources) - len(used), "head": head}
-    candidate_dir = options.work_dir / "candidate.git"
-    if candidate_dir.exists():
-        shutil.rmtree(candidate_dir)
+    stats = {"new_sources": len(used), "ignored_sources": len(new_sources) - len(used),
+             "hashed_sources": digests.hashed, "head": head}
+    candidate_dir = run_dir / "candidate.git"
     subprocess.run(["git", "init", "-q", "--bare", str(candidate_dir)], check=True, capture_output=True)
     (candidate_dir / "objects" / "info" / "alternates").write_text(
         str((target.git_dir / "objects").resolve()) + "\n")
@@ -886,9 +909,6 @@ def update(options: Options) -> dict:
     if new_head != head or new_state != state or state_sha is None:
         _publish(target, candidate, head, new_head, state_sha, new_state)
     digests.save()
-    shutil.rmtree(candidate_dir)
-    for stale in options.work_dir.glob("subset-*"):
-        shutil.rmtree(stale)
     stats["head"] = new_head
     return stats
 

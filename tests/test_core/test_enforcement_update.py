@@ -208,7 +208,7 @@ def test_laws_unparsable_new_source_is_ignored_once(root):
     repo, manifest, cache = baseline(root, 'laws', LAWS)
     head = git(repo, 'rev-parse', 'refs/heads/main')
     stats = run_day(root, 'laws', repo, cache, {'999': b'<html>error</html>'}, manifest)
-    assert stats == {'new_sources': 0, 'ignored_sources': 1, 'head': head.strip()}
+    assert (stats['new_sources'], stats['ignored_sources'], stats['head']) == (0, 1, head.strip())
     assert git(repo, 'rev-parse', 'refs/heads/main') == head
     stats = run_day(root, 'laws', repo, cache, {})
     assert stats['ignored_sources'] == 0
@@ -286,6 +286,38 @@ def test_reference_transaction_refuses_concurrent_main_change(root, monkeypatch)
     assert git(repo, 'rev-parse', 'refs/heads/main').strip() == moved
     assert 'refs/legalize/' not in git(repo, 'for-each-ref')
 
+
+
+def test_reference_transaction_refuses_concurrent_state_change(root, monkeypatch):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    update(options(root, 'laws', repo, cache, manifest))
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    head = git(repo, 'rev-parse', 'refs/heads/main').strip()
+    other = subprocess.run(['git', 'hash-object', '-w', '--stdin'], input=b'{}', capture_output=True,
+                           cwd=repo, check=True).stdout.decode().strip()
+    original = enforcement_update.replay
+
+    def race(*args, **kwargs):
+        result = original(*args, **kwargs)
+        git(repo, 'update-ref', enforcement_update.STATE_REF, other)
+        return result
+
+    monkeypatch.setattr(enforcement_update, 'replay', race)
+    with pytest.raises(EnforcementUpdateError, match='transaction failed'):
+        update(options(root, 'laws', repo, cache))
+    assert git(repo, 'rev-parse', 'refs/heads/main').strip() == head
+    assert git(repo, 'rev-parse', enforcement_update.STATE_REF).strip() == other
+    assert enforcement_update.PREVIOUS_PREFIX not in git(repo, 'for-each-ref')
+
+
+def test_merge_refuses_a_subset_order_that_differs_from_the_baseline():
+    events = {'a': ('2020-01-01', None), 'b': ('2020-01-01', None), 'n': ('2020-01-01', None)}
+    merged = enforcement_update._merge(['a', 'b'], events, 0, ['a', 'n', 'b'], events, {'n'})
+    assert merged == ['a', 'n', 'b']
+    with pytest.raises(EnforcementUpdateError, match='Subset order differs'):
+        enforcement_update._merge(['a', 'b'], events, 0, ['b', 'n', 'a'], events, {'n'})
+    with pytest.raises(EnforcementUpdateError, match='Subset order differs'):
+        enforcement_update._merge(['a', 'b'], events, 0, ['a', 'n'], events, {'n'})
 
 RULE_CASES = {
     'insert_before_future_commit': {'2002': rule('R2', '2002', '나 지침', '20261201', '20261215', '나 지침 본문2')},
@@ -371,3 +403,108 @@ def test_admrules_llm_ledger_baseline_equals_full_build_and_refuses_ledger_chang
     with pytest.raises(EnforcementUpdateError, match='LLM ledger differs'):
         update(run)
     assert repository_state(repo) == before
+
+
+def test_restored_modification_time_does_not_hide_a_published_change(root):
+    repo, cache = adopted(root, 'laws', LAWS)
+    path = cache / 'detail' / '601.xml'
+    original = path.stat()
+    changed = LAWS['601'].replace('본문1'.encode(), '본문9'.encode())
+    assert changed != LAWS['601'] and len(changed) == original.st_size
+    path.write_bytes(changed)
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert (path.stat().st_size, path.stat().st_mtime_ns) == (original.st_size, original.st_mtime_ns)
+    add(cache, 'laws', LAW_CASES['append_after_last_event'])
+    refused(root, 'laws', repo, cache, 'A published source changed: detail/601.xml')
+
+
+def test_unchanged_stat_reuses_digests(root):
+    repo, cache = adopted(root, 'laws', LAWS)
+    stats = update(options(root, 'laws', repo, cache))
+    assert stats['hashed_sources'] == 0
+    add(cache, 'laws', LAW_CASES['append_after_last_event'])
+    stats = update(options(root, 'laws', repo, cache))
+    assert stats['hashed_sources'] == 1 and stats['new_sources'] == 1
+
+
+def test_work_folder_keeps_other_files_on_dry_run_and_noop(root):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    work = root / 'work'
+    kept = [work / 'subset-manual' / 'keep.txt', work / 'candidate.git' / 'keep.txt', work / 'run-manual' / 'keep.txt']
+    for path in kept:
+        path.parent.mkdir(parents=True)
+        path.write_text('user data')
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    dry = options(root, 'laws', repo, cache, manifest)
+    dry.dry_run = True
+    update(dry)
+    assert all(path.read_text() == 'user data' for path in kept)
+    update(options(root, 'laws', repo, cache, manifest))
+    update(options(root, 'laws', repo, cache))
+    assert all(path.read_text() == 'user data' for path in kept)
+    assert sorted(path.name for path in work.iterdir()) == sorted(
+        ['candidate.git', 'run-manual', 'source-digests-laws.json', 'subset-manual'])
+
+
+def test_admrules_unparsable_shadowed_retired_copy_is_ignored(root):
+    repo, cache = adopted(root, 'admrules', RULES)
+    head = git(repo, 'rev-parse', 'refs/heads/main')
+    additions = {'retired/2001': b'<html>error</html>'}
+    add(cache, 'admrules', additions)
+    expected, _, _ = full_build(root / 'full', 'admrules', {**RULES, **additions})
+    assert git(expected, 'rev-parse', 'refs/heads/main') == head
+    stats = update(options(root, 'admrules', repo, cache))
+    assert (stats['new_sources'], stats['ignored_sources']) == (0, 1)
+    assert git(repo, 'rev-parse', 'refs/heads/main') == head
+    state = git(repo, 'rev-parse', enforcement_update.STATE_REF)
+    before = repository_state(repo)
+    stats = update(options(root, 'admrules', repo, cache))
+    assert (stats['new_sources'], stats['ignored_sources']) == (0, 0)
+    assert repository_state(repo) == before and git(repo, 'rev-parse', enforcement_update.STATE_REF) == state
+
+
+def test_admrules_unparsable_new_active_source_is_refused(root):
+    repo, cache = adopted(root, 'admrules', RULES)
+    add(cache, 'admrules', {'7001': b'<html>error</html>'})
+    binary, _ = compiler('admrules')
+    full = subprocess.run([str(binary), str(cache), '-o', str(root / 'full.git'), '--manifest', str(root / 'full.json'),
+                           '--commit-date-basis', 'enforcement'], capture_output=True)
+    assert full.returncode != 0
+    refused(root, 'admrules', repo, cache, 'Compiler subset build failed')
+    refused(root, 'admrules', repo, cache, 'Compiler subset build failed')
+
+
+UNRESOLVED_BASE = {**LAWS, '611': law('000002', '나법', '611', '20230101', '', '나 미정')}
+UNRESOLVED_CASES = {
+    'insert_other_identity_before_unresolved': {'1201': law('000011', '자법', '1201', '20220101', '20220601', '자 본문')},
+    'same_exposure_date_group': {'1301': law('000012', '차법', '1301', '20221215', '20230101', '차 본문')},
+    'insert_before_unresolved_same_identity': {'613': law('000002', '나법', '613', '20221201', '20221215', '나 본문13')},
+}
+
+
+@pytest.mark.parametrize('case', sorted(UNRESOLVED_CASES))
+def test_laws_exposure_date_groups_equal_full_build(root, case):
+    repo, manifest, cache = baseline(root, 'laws', UNRESOLVED_BASE)
+    head = git(repo, 'rev-parse', 'refs/heads/main').strip()
+    base = enforcement_update.read_index(enforcement_update.Git(repo), head, 'laws')
+    exposed = [key for key, revision in base.revisions.items() if key[1] == '611']
+    occurrence = base.revisions[exposed[0]]['occurrences'][0]
+    assert occurrence['enforcement_date'] is None and occurrence['exposure_date'] == '2023-01-01'
+    stats = run_day(root, 'laws', repo, cache, UNRESOLVED_CASES[case], manifest)
+    assert stats['new_sources'] == 1
+    assert_same_as_full(root, 'laws', repo, {**UNRESOLVED_BASE, **UNRESOLVED_CASES[case]}, 'full')
+
+
+FAR_BASE = {**LAWS, '702': law('000003', '다법', '702', '20261210', '99990101', '다 미정 시행')}
+FAR_CASES = {
+    'insert_before_9999_group': {'1501': law('000014', '타법', '1501', '20261211', '20261231', '타 본문')},
+    'join_9999_group': {'1502': law('000015', '파법', '1502', '20261211', '99990101', '파 미정')},
+}
+
+
+@pytest.mark.parametrize('case', sorted(FAR_CASES))
+def test_laws_far_future_group_equals_full_build(root, case):
+    repo, manifest, cache = baseline(root, 'laws', FAR_BASE)
+    stats = run_day(root, 'laws', repo, cache, FAR_CASES[case], manifest)
+    assert stats['new_sources'] == 1
+    assert_same_as_full(root, 'laws', repo, {**FAR_BASE, **FAR_CASES[case]}, 'full')
