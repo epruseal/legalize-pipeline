@@ -35,9 +35,9 @@ def law(lid, name, mst, pdate, edate, body, kind='법률', amendment='일부개�
             f'<조문><조문단위><조문번호>1</조문번호><조문내용>{body}</조문내용></조문단위></조문></법령>').encode()
 
 
-def rule(rid, serial, name, idate, edate, body, amendment='일부개정'):
+def rule(rid, serial, name, idate, edate, body, amendment='일부개정', ministry='행정안전부'):
     return (f'<AdmRulService><행정규칙ID>{rid}</행정규칙ID><행정규칙일련번호>{serial}</행정규칙일련번호>'
-            f'<행정규칙명>{name}</행정규칙명><행정규칙종류>고시</행정규칙종류><소관부처명>행정안전부</소관부처명>'
+            f'<행정규칙명>{name}</행정규칙명><행정규칙종류>고시</행정규칙종류><소관부처명>{ministry}</소관부처명>'
             f'<발령번호>제{serial}호</발령번호><발령일자>{idate}</발령일자><시행일자>{edate}</시행일자>'
             f'<제개정구분명>{amendment}</제개정구분명><현행연혁구분>연혁</현행연혁구분>'
             f'<조문내용>{body}</조문내용></AdmRulService>').encode()
@@ -219,6 +219,8 @@ def refused(root, corpus, repo, cache, message, manifest=None):
     with pytest.raises(EnforcementUpdateError, match=message):
         update(options(root, corpus, repo, cache, manifest))
     assert repository_state(repo) == before
+    work = root / 'work'
+    assert not (work.exists() and list(work.glob('run-*')))
     return before
 
 
@@ -508,3 +510,60 @@ def test_laws_far_future_group_equals_full_build(root, case):
     stats = run_day(root, 'laws', repo, cache, FAR_CASES[case], manifest)
     assert stats['new_sources'] == 1
     assert_same_as_full(root, 'laws', repo, {**FAR_BASE, **FAR_CASES[case]}, 'full')
+
+
+
+def test_admrules_shadowed_copy_and_unrelated_new_source_equal_full_build(root):
+    repo, cache = adopted(root, 'admrules', RULES)
+    additions = {'retired/2001': b'<html>error</html>',
+                 '6001': rule('R6', '6001', '다른 지침', '20261202', '20261218', '다른 본문', ministry='법무부')}
+    stats = run_day(root, 'admrules', repo, cache, additions)
+    assert (stats['new_sources'], stats['ignored_sources']) == (1, 1)
+    assert_same_as_full(root, 'admrules', repo, {**RULES, **additions}, 'full')
+    before = repository_state(repo)
+    stats = update(options(root, 'admrules', repo, cache))
+    assert (stats['new_sources'], stats['ignored_sources'], stats['hashed_sources']) == (0, 0, 0)
+    assert repository_state(repo) == before
+
+
+def test_admrules_new_revision_without_event_date_is_refused(root):
+    repo, cache = adopted(root, 'admrules', RULES)
+    add(cache, 'admrules', {'6001': rule('R6', '6001', '미정 지침', '00000000', '99991231', '내용')})
+    refused(root, 'admrules', repo, cache, 'has no event date')
+
+
+def test_pack_publication_keeps_existing_files(root, monkeypatch):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    pack = repo / 'objects' / 'pack'
+    original = enforcement_update._copy_packs
+    planted = {}
+
+    def plant(pack_dir, destination):
+        for path in pack_dir.iterdir():
+            planted[destination / ('tmp-' + path.name)] = b'other writer ' + path.name.encode()
+        planted[destination / 'tmp-enforcement-other'] = b'other writer'
+        for path, data in planted.items():
+            path.write_bytes(data)
+        return original(pack_dir, destination)
+
+    monkeypatch.setattr(enforcement_update, '_copy_packs', plant)
+    update(options(root, 'laws', repo, cache, manifest))
+    assert planted and all(path.read_bytes() == data for path, data in planted.items())
+    assert not [path for path in pack.iterdir() if path.name.startswith('tmp-') and path not in planted]
+    assert_same_as_full(root, 'laws', repo, {**LAWS, **LAW_CASES['insert_before_future_commit']}, 'full')
+
+
+def test_copy_packs_does_not_replace_existing_files(tmp_path):
+    source, destination = tmp_path / 'source', tmp_path / 'destination'
+    source.mkdir()
+    destination.mkdir()
+    for name in ('pack-a.pack', 'pack-a.idx', 'pack-b.pack', 'pack-b.idx', 'pack-a.keep'):
+        (source / name).write_bytes(b'new ' + name.encode())
+    (destination / 'pack-a.pack').write_bytes(b'existing')
+    inode = (destination / 'pack-a.pack').stat().st_ino
+    enforcement_update._copy_packs(source, destination)
+    assert (destination / 'pack-a.pack').read_bytes() == b'existing'
+    assert (destination / 'pack-a.pack').stat().st_ino == inode
+    assert sorted(path.name for path in destination.iterdir()) == ['pack-a.idx', 'pack-a.pack', 'pack-b.idx', 'pack-b.pack']
+    assert (destination / 'pack-b.pack').read_bytes() == b'new pack-b.pack'

@@ -486,13 +486,16 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     for source, key in base.sources.items():
         by_identity[key[0]][source] = options.sources[source]
 
-    build = compile_subset(options, _with_copies(options, new_sources), work / "subset-0", allow_empty=True)
+    first_sources = _with_copies(options, new_sources)
+    # A published same-name copy joins the subset build, so its identity joins the subset too.
+    copied = {base.sources[name][0] for name in first_sources if name in base.sources}
+    build = compile_subset(options, first_sources, work / "subset-0", allow_empty=True)
     if build is None:
         return None
     seen = (set(), set(), set())
     for round_number in range(1, 6):
         new = {key for key in build.index.events if key[2] in new_sources}
-        identities = {key[0] for key in new}
+        identities = {key[0] for key in new} | copied
         directories = {_directory(corpus, path) for identity in identities
                        for path in build.index.paths[identity] | base.paths.get(identity, set())}
         dates = {(kind, build.index.events[key][position]) for key in new
@@ -776,19 +779,37 @@ def _read_state(git: Git) -> tuple[str | None, dict | None]:
     return sha, state
 
 
+def _copy_packs(pack_dir: Path, destination: Path) -> None:
+    """Copy pack files without replacing any file that is already in ``destination``.
+
+    Each copy goes to a new temporary file, then gets a hard link to its final name. A hard link
+    never replaces an existing file. Git names a pack by its content, so an existing pack with the
+    same name holds the same objects and stays. The index files go last, so Git never sees an index
+    before its pack.
+    """
+    for path in sorted(pack_dir.iterdir(), key=lambda path: path.suffix == ".idx"):
+        final = destination / path.name
+        if path.suffix not in {".pack", ".idx", ".rev"}:
+            continue
+        handle, name = tempfile.mkstemp(prefix="tmp-enforcement-", dir=destination)
+        try:
+            with os.fdopen(handle, "wb") as output, path.open("rb") as source:
+                shutil.copyfileobj(source, output)
+            os.chmod(name, 0o444)
+            try:
+                os.link(name, final)
+            except FileExistsError:
+                pass
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+
 def _publish(target: Git, candidate: Git, old_head: str, new_head: str, old_state: str | None, state: dict) -> None:
     data = json.dumps(state, ensure_ascii=False, sort_keys=True, indent=1).encode()
     state_sha = candidate.run("hash-object", "-w", "--stdin", input=data).decode().strip()
     candidate.run("update-ref", STATE_REF, state_sha)
     candidate.run("repack", "-q", "-a", "-d", "-l")
-    pack_dir = candidate.git_dir / "objects" / "pack"
-    destination = target.git_dir / "objects" / "pack"
-    names = sorted(pack_dir.iterdir(), key=lambda path: path.suffix == ".idx")
-    for path in names:
-        if path.suffix in {".pack", ".idx", ".rev"}:
-            temporary = destination / ("tmp-" + path.name)
-            shutil.copyfile(path, temporary)
-            os.replace(temporary, destination / path.name)
+    _copy_packs(candidate.git_dir / "objects" / "pack", target.git_dir / "objects" / "pack")
     commands = [f"update {MAIN} {new_head} {old_head}"]
     if new_head != old_head:
         commands.append(f"update {PREVIOUS_PREFIX}{old_head} {old_head}")

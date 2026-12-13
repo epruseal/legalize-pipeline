@@ -382,7 +382,7 @@ python -m core.enforcement_update --corpus laws \
 3. 새 원천의 식별자, 같은 경로 디렉터리(법령 `kr/{그룹}`, 행정규칙 `{기관}/{종류}`)의 식별자, 같은 시행일 또는 공포일 묶음의 식별자를 모아 같은 compiler로 부분 빌드합니다. 범위가 넓어지면 다시 빌드하고, 수렴하지 않으면 거부합니다.
 4. 부분 빌드의 기존 판본 결과가 기준본과 같아야 합니다. 묶음 안 순서는 부분 빌드에서 가져오고 기존 판본끼리의 순서도 대조합니다.
 5. 새 판본 자리와 순번이 바뀌는 기존 판본 가운데 가장 이른 시행일부터 이력을 `git fast-import`로 다시 만듭니다. 새 원천이 있는 식별자는 부분 빌드의 커밋과 date-index 파일을 씁니다. 다른 식별자는 기존 커밋을 옮기고 date-index의 순번과 `commit_sha`만 다시 계산합니다.
-6. 실행마다 작업 폴더 안에 새 `run-*` 임시 폴더를 만들고, 부분 빌드와 임시 bare를 그 안에만 둡니다. 실행이 끝나면 그 폴더만 지웁니다. 작업 폴더의 다른 파일은 지우지 않습니다. 임시 bare에서 후보를 만들고, 객체 pack을 옮긴 뒤 `update-ref --stdin` 트랜잭션 하나로 `refs/heads/main`(이전 SHA 대조), 보존 ref `refs/legalize/enforcement-previous/<이전 SHA>`, 상태 ref `refs/legalize/enforcement-state`를 함께 바꿉니다.
+6. 실행마다 작업 폴더 안에 새 `run-*` 임시 폴더를 만들고, 부분 빌드와 임시 bare를 그 안에만 둡니다. 실행이 끝나면 성공과 거부 모두 그 폴더만 지웁니다. 작업 폴더의 다른 파일은 지우지 않습니다. 강제 종료된 실행의 `run-*` 폴더는 남으므로 운영자가 확인하고 지웁니다. pack은 대상 `objects/pack`에 `mkstemp`로 만든 임시 파일에 복사한 뒤 hard link로 최종 이름을 붙입니다. 이미 있는 파일은 덮어쓰지 않습니다. 임시 bare에서 후보를 만들고, 객체 pack을 옮긴 뒤 `update-ref --stdin` 트랜잭션 하나로 `refs/heads/main`(이전 SHA 대조), 보존 ref `refs/legalize/enforcement-previous/<이전 SHA>`, 상태 ref `refs/legalize/enforcement-state`를 함께 바꿉니다.
 
 받아들임 기준은 같은 입력으로 만든 compiler 전체 빌드와 HEAD SHA, 날짜 묶음별 tree, date-index가 모두 같은 것입니다. 재현: `python -m pytest tests/test_core/test_enforcement_update.py --basetemp=<새 전용 경로>`. 실행 전에 위 compiler 기준본 인수 절의 세 환경 변수를 지정합니다.
 
@@ -397,8 +397,8 @@ python -m core.enforcement_update --corpus laws \
 파싱하지 못하는 새 원천은 corpus마다 다르게 처리합니다. compiler 전체 빌드의 동작과 같습니다.
 
 - 법령 `detail/*.xml`: compiler 전체 빌드는 그 파일을 건너뜁니다. 증분도 상태 ref에 digest로 기록하고, 바뀌기 전까지 다시 빌드하지 않습니다.
-- 행정규칙 현행 원천(`*.xml`): compiler 전체 빌드가 실패합니다. 증분도 부분 빌드 실패로 거부하고 저장소를 바꾸지 않습니다.
-- 행정규칙 `retired/*.xml` 사본이 같은 이름의 현행 원천에 가려지면 compiler가 그 사본을 처리합니다. 증분은 부분 빌드에 같은 이름의 현행 원천을 함께 넣고 판단을 compiler에 맡깁니다.
+- 행정규칙 현행 원천(`*.xml`)과 가려지지 않은 `retired/*.xml`: compiler 전체 빌드가 실패합니다. 증분도 부분 빌드 실패로 거부하고 저장소를 바꾸지 않습니다.
+- 행정규칙 `retired/*.xml` 사본이 같은 이름의 현행 원천에 가려지면 compiler가 그 사본을 처리합니다. 증분은 부분 빌드에 같은 이름의 현행 원천과 그 신원을 함께 넣고 판단을 compiler에 맡깁니다. 같은 날 다른 새 원천이 와도 같습니다.
 
 `--compiler-attachments`는 운영자 선언입니다. 저장소에서 첨부 ON 여부를 감지하지 않으므로 기준본 빌드에 쓴 값을 그대로 줍니다.
 
@@ -407,7 +407,7 @@ python -m core.enforcement_update --corpus laws \
 - 인수 시점의 history와 캐시가 빌드 시점과 같은지 확인할 수 없습니다. XML은 `copy_id`로 확인하지만 history는 확인하지 못합니다. 빌드에 쓴 캐시로 인수해야 합니다.
 - 첫 인수는 캐시 전량을 해시하고 manifest 전체를 읽는 운영 실행입니다.
 - 증분 뒤에도 compiler manifest와 `.label-date-applied.json`은 인수 시점 상태로 남습니다. 최신 상태는 `main`의 date-index와 상태 ref에 있습니다.
-- digest memo는 권위 자료가 아닙니다. 크기, 수정 시각, ctime, inode를 모두 되돌린 변경은 감지하지 못합니다. 시스템 시계 조작, 파일시스템 직접 편집, memo 파일 변조가 그런 경우입니다. 의심되면 memo를 지우고 실행해 전량을 해시합니다.
+- digest memo는 권위 자료가 아닙니다. 크기, 수정 시각, ctime, inode를 모두 되돌린 변경은 감지하지 못합니다. 시스템 시계 조작, 파일시스템 직접 편집, memo 파일 변조가 그런 경우입니다. ctime을 따로 기록하지 않는 파일시스템(FAT, exFAT 등)에서는 수정 시각을 되돌린 같은 크기 변경도 놓칠 수 있으므로 캐시를 그런 파일시스템에 두지 않습니다. 의심되면 memo를 지우고 실행해 전량을 해시합니다.
 - 실행마다 HEAD date-index의 revision 요약 전체와 first-parent 이력을 읽습니다. VM에 연결하기 전에 운영 사본에서 최대 RSS를 측정합니다.
 - 호출자는 실행 중 대상 저장소의 단일 작성자 조건을 지켜야 합니다. ref 트랜잭션은 이전 SHA를 대조하지만 자체 락은 없습니다.
 - 기존 미래 커밋 앞에 판본이 들어가면 시작일 뒤 커밋 SHA가 모두 바뀌어 `main`이 fast-forward가 아니게 됩니다. 원격 push 방식은 이 명령의 범위 밖이며 수동으로 결정합니다.
