@@ -382,13 +382,15 @@ python -m core.enforcement_update --corpus laws \
 3. 새 원천의 식별자, 같은 경로 디렉터리(법령 `kr/{그룹}`, 행정규칙 `{기관}/{종류}`)의 식별자, 같은 시행일 또는 공포일 묶음의 식별자를 모아 같은 compiler로 부분 빌드합니다. 범위가 넓어지면 다시 빌드하고, 수렴하지 않으면 거부합니다.
 4. 부분 빌드의 기존 판본 결과가 기준본과 같아야 합니다. 묶음 안 순서는 부분 빌드에서 가져오고 기존 판본끼리의 순서도 대조합니다.
 5. 새 판본 자리와 순번이 바뀌는 기존 판본 가운데 가장 이른 시행일부터 이력을 `git fast-import`로 다시 만듭니다. 새 원천이 있는 식별자는 부분 빌드의 커밋과 date-index 파일을 씁니다. 다른 식별자는 기존 커밋을 옮기고 date-index의 순번과 `commit_sha`만 다시 계산합니다.
-6. 실행마다 작업 폴더 안에 새 `run-*` 임시 폴더를 만들고, 부분 빌드와 임시 bare를 그 안에만 둡니다. 실행이 끝나면 성공과 거부 모두 그 폴더만 지웁니다. 작업 폴더의 다른 파일은 지우지 않습니다. 강제 종료된 실행의 `run-*` 폴더는 남으므로 운영자가 확인하고 지웁니다. pack은 대상 `objects/pack`에 `mkstemp`로 만든 임시 파일에 복사한 뒤 hard link로 최종 이름을 붙입니다. 이미 있는 파일은 덮어쓰지 않습니다. 임시 bare에서 후보를 만들고, 객체 pack을 옮긴 뒤 `update-ref --stdin` 트랜잭션 하나로 `refs/heads/main`(이전 SHA 대조), 보존 ref `refs/legalize/enforcement-previous/<이전 SHA>`, 상태 ref `refs/legalize/enforcement-state`를 함께 바꿉니다.
+6. 실행마다 작업 폴더 안에 새 `run-*` 임시 폴더를 만들고, 부분 빌드와 임시 bare를 그 안에만 둡니다. 실행이 끝나면 성공과 거부 모두 그 폴더만 지웁니다. 작업 폴더의 다른 파일은 지우지 않습니다. 강제 종료된 실행의 `run-*` 폴더는 남으므로 운영자가 확인하고 지웁니다. pack은 대상 `objects/pack`에 `mkstemp`로 만든 `tmp_` 임시 파일에 복사하고 fsync한 뒤 hard link로 최종 이름을 붙입니다. 이미 있는 파일은 덮어쓰지 않고, 폴더도 fsync한 뒤 ref를 바꿉니다. 대상 파일시스템은 hard link를 지원해야 하며, 지원하지 않으면 거부합니다. 강제 종료로 남은 `tmp_` 파일은 `git prune`이 지웁니다. 임시 bare에서 후보를 만들고, 객체 pack을 옮긴 뒤 `update-ref --stdin` 트랜잭션 하나로 `refs/heads/main`(이전 SHA 대조), 보존 ref `refs/legalize/enforcement-previous/<이전 SHA>`, 상태 ref `refs/legalize/enforcement-state`를 함께 바꿉니다.
 
 받아들임 기준은 같은 입력으로 만든 compiler 전체 빌드와 HEAD SHA, 날짜 묶음별 tree, date-index가 모두 같은 것입니다. 재현: `python -m pytest tests/test_core/test_enforcement_update.py --basetemp=<새 전용 경로>`. 실행 전에 위 compiler 기준본 인수 절의 세 환경 변수를 지정합니다.
 
 다음 입력은 저장소를 바꾸기 전에 거부합니다. compiler 전체 재빌드 뒤 다시 인수합니다.
 
 - 게시된 원천의 바이트 변경이나 삭제, 법령 `history/*.json`에서 게시된 MST의 제개정구분 변경
+- compiler가 파싱하지 못하는 법령 `history/*.json`. history 파일의 sha256이 상태 ref와 다르면 빈 detail과 실제 history로 compiler를 한 번 실행해 compiler의 판단을 따릅니다. 인수 뒤 첫 실행도 이 검사를 합니다.
+- 확장자가 `.xml`(행정규칙과 법령 원천) 또는 `.json`(history)인 디렉터리. compiler는 이름의 확장자로 원천을 고르고 읽기에서 실패합니다.
 - 새 원천 때문에 기존 판본의 경로, 본문, 날짜, 상태, 근거가 바뀌는 입력(계통 이름 변경, 경로 선점 변화, 다음 판본에 따른 해석 변화)
 - 새 현행 행정규칙 파일이 게시된 `retired/` 사본과 이름이 같은 입력
 - 날짜 미정(`undated`) 사본이 있는데 새 판본이 전체 첫 사건일을 앞당기는 입력, 사건일이 없는 새 판본

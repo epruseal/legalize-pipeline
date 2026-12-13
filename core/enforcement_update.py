@@ -246,21 +246,54 @@ def _rank_orders(index: Index) -> tuple[list, list]:
 # Cache sources
 
 
+def _compiler_files(directory: Path, extension: str) -> list[str]:
+    """List names as the compiler does: Rust ``Path::extension`` equals ``extension``.
+
+    The compiler also lists a directory with that extension and then fails to read it, so such an
+    entry is refused here.
+    """
+    names = sorted(name for name in os.listdir(directory) if Path(name).suffix == "." + extension)
+    for name in names:
+        if not (directory / name).is_file():
+            raise EnforcementUpdateError(f"A cache entry is not a file: {name}")
+    return names
+
+
+def _history_files(cache: Path) -> dict:
+    """Map each law history file to its SHA-256."""
+    directory = cache / "history"
+    if not directory.is_dir():
+        return {}
+    return {name: _file_sha256(directory / name) for name in _compiler_files(directory, "json")}
+
+
 def _laws_history(cache: Path) -> dict:
+    """Read history amendments after the compiler accepted the same files (see ``_check_history``)."""
     directory = cache / "history"
     amendments = {}
     if not directory.is_dir():
         return amendments
-    for name in sorted(os.listdir(directory)):
-        if not name.endswith(".json"):
-            continue
+    for name in _compiler_files(directory, "json"):
         try:
             entries = json.loads((directory / name).read_bytes())
             for entry in entries:
-                amendments[str(entry["법령일련번호"])] = str(entry.get("제개정구분명", ""))
-        except (OSError, ValueError, TypeError, KeyError) as exc:
+                amendments[entry["법령일련번호"]] = entry.get("제개정구분명", "")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             raise EnforcementUpdateError("Cannot read law history cache") from exc
     return amendments
+
+
+def _check_history(options, root: Path) -> None:
+    """Let the compiler parse the law history cache, and refuse what the compiler refuses.
+
+    The check builds an empty detail cache with the real history folder. The compiler reads the
+    history before the detail files, so a history it cannot parse fails the build. An accepted
+    history ends with the "no valid XML entries" error.
+    """
+    try:
+        compile_subset(options, {}, root, allow_empty=True)
+    except EnforcementUpdateError as exc:
+        raise EnforcementUpdateError("The compiler refuses the law history cache") from exc
 
 
 def list_sources(corpus: str, cache: Path) -> dict:
@@ -270,18 +303,15 @@ def list_sources(corpus: str, cache: Path) -> dict:
         detail = cache / "detail"
         if not detail.is_dir():
             raise EnforcementUpdateError("Law detail cache is missing")
-        for name in os.listdir(detail):
-            if name.endswith(".xml"):
-                found["detail/" + name] = detail / name
+        for name in _compiler_files(detail, "xml"):
+            found["detail/" + name] = detail / name
         return found
-    active = {name for name in os.listdir(cache) if name.endswith(".xml") and (cache / name).is_file()}
-    for name in active:
+    for name in _compiler_files(cache, "xml"):
         found[name] = cache / name
     retired = cache / "retired"
     if retired.is_dir():
-        for name in os.listdir(retired):
-            if name.endswith(".xml"):
-                found["retired/" + name] = retired / name
+        for name in _compiler_files(retired, "xml"):
+            found["retired/" + name] = retired / name
     return found
 
 
@@ -459,15 +489,22 @@ class Plan:
     start: str
 
 
-def _with_copies(options, sources: dict) -> dict:
-    """Add the same-name active and retired copies, so the compiler sees the same shadowing."""
+def _with_copies(options, base: Index, sources: dict, copied: set) -> dict:
+    """Add the same-name active and retired copies, so the compiler sees the same shadowing.
+
+    The identity of each added published copy goes into ``copied``. Every subset round calls this
+    function, and the next round adds ``copied`` to its identities. Thus a copy that a later round
+    pulls in through a date or directory neighbor also joins the subset with its own neighbors.
+    """
     if options.corpus != "admrules":
         return sources
     result = dict(sources)
     for name in sources:
         other = name.removeprefix("retired/") if name.startswith("retired/") else "retired/" + name
-        if other in options.sources:
+        if other in options.sources and other not in sources:
             result[other] = options.sources[other]
+            if other in base.sources:
+                copied.add(base.sources[other][0])
     return result
 
 
@@ -486,10 +523,9 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     for source, key in base.sources.items():
         by_identity[key[0]][source] = options.sources[source]
 
-    first_sources = _with_copies(options, new_sources)
-    # A published same-name copy joins the subset build, so its identity joins the subset too.
-    copied = {base.sources[name][0] for name in first_sources if name in base.sources}
-    build = compile_subset(options, first_sources, work / "subset-0", allow_empty=True)
+    copied = set()
+    build = compile_subset(options, _with_copies(options, base, new_sources, copied), work / "subset-0",
+                           allow_empty=True)
     if build is None:
         return None
     seen = (set(), set(), set())
@@ -510,7 +546,7 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
         sources = dict(new_sources)
         for identity in members:
             sources.update(by_identity[identity])
-        sources = _with_copies(options, sources)
+        sources = _with_copies(options, base, sources, copied)
         build = compile_subset(options, sources, work / f"subset-{round_number}")
     else:
         raise EnforcementUpdateError("Subset build range does not converge")
@@ -782,26 +818,38 @@ def _read_state(git: Git) -> tuple[str | None, dict | None]:
 def _copy_packs(pack_dir: Path, destination: Path) -> None:
     """Copy pack files without replacing any file that is already in ``destination``.
 
-    Each copy goes to a new temporary file, then gets a hard link to its final name. A hard link
-    never replaces an existing file. Git names a pack by its content, so an existing pack with the
-    same name holds the same objects and stays. The index files go last, so Git never sees an index
-    before its pack.
+    Each copy goes to a new temporary file, gets an fsync, then gets a hard link to its final name.
+    A hard link never replaces an existing file. Git names a pack by its content, so an existing
+    pack with the same name holds the same objects and stays. The index files go last, so Git never
+    sees an index before its pack. The folder gets an fsync before the reference transaction. The
+    temporary prefix is ``tmp_``, which ``git prune`` removes when a killed run leaves a file.
     """
+    linked = False
     for path in sorted(pack_dir.iterdir(), key=lambda path: path.suffix == ".idx"):
-        final = destination / path.name
         if path.suffix not in {".pack", ".idx", ".rev"}:
             continue
-        handle, name = tempfile.mkstemp(prefix="tmp-enforcement-", dir=destination)
+        handle, name = tempfile.mkstemp(prefix="tmp_enforcement_", dir=destination)
         try:
             with os.fdopen(handle, "wb") as output, path.open("rb") as source:
                 shutil.copyfileobj(source, output)
+                output.flush()
+                os.fsync(output.fileno())
             os.chmod(name, 0o444)
             try:
-                os.link(name, final)
+                os.link(name, destination / path.name)
+                linked = True
             except FileExistsError:
                 pass
+            except OSError as exc:
+                raise EnforcementUpdateError("The target pack folder does not support hard links") from exc
         finally:
             Path(name).unlink(missing_ok=True)
+    if linked:
+        folder = os.open(destination, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
 
 
 def _publish(target: Git, candidate: Git, old_head: str, new_head: str, old_state: str | None, state: dict) -> None:
@@ -899,8 +947,13 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
         for source in new_sources:
             if not source.startswith("retired/") and "retired/" + source in base.sources:
                 raise EnforcementUpdateError("A new active source shadows a published retired source")
-    history = state.get("history", {})
+    history, history_files = state.get("history", {}), state.get("history_files", {})
     if options.corpus == "laws":
+        history_files = _history_files(options.cache)
+        if history_files != state.get("history_files"):
+            # The state has no history digests until the first run after adoption, so that run
+            # also lets the compiler parse the history.
+            _check_history(options, run_dir / "history-check")
         history = _laws_history(options.cache)
         published = {key[1] for key in base.revisions}
         for mst in published:
@@ -911,7 +964,7 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
     for source in new_sources:
         if source not in used:
             ignored[source] = digests.fresh[source][-1]
-    new_state = {**state, "history": history, "ignored": ignored}
+    new_state = {**state, "history": history, "history_files": history_files, "ignored": ignored}
     stats = {"new_sources": len(used), "ignored_sources": len(new_sources) - len(used),
              "hashed_sources": digests.hashed, "head": head}
     candidate_dir = run_dir / "candidate.git"

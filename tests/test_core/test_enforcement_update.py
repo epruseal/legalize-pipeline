@@ -287,7 +287,7 @@ def test_reference_transaction_refuses_concurrent_main_change(root, monkeypatch)
         update(options(root, 'laws', repo, cache, manifest))
     assert git(repo, 'rev-parse', 'refs/heads/main').strip() == moved
     assert 'refs/legalize/' not in git(repo, 'for-each-ref')
-
+    assert not list((root / 'work').glob('run-*'))
 
 
 def test_reference_transaction_refuses_concurrent_state_change(root, monkeypatch):
@@ -310,6 +310,7 @@ def test_reference_transaction_refuses_concurrent_state_change(root, monkeypatch
     assert git(repo, 'rev-parse', 'refs/heads/main').strip() == head
     assert git(repo, 'rev-parse', enforcement_update.STATE_REF).strip() == other
     assert enforcement_update.PREVIOUS_PREFIX not in git(repo, 'for-each-ref')
+    assert not list((root / 'work').glob('run-*'))
 
 
 def test_merge_refuses_a_subset_order_that_differs_from_the_baseline():
@@ -512,7 +513,6 @@ def test_laws_far_future_group_equals_full_build(root, case):
     assert_same_as_full(root, 'laws', repo, {**FAR_BASE, **FAR_CASES[case]}, 'full')
 
 
-
 def test_admrules_shadowed_copy_and_unrelated_new_source_equal_full_build(root):
     repo, cache = adopted(root, 'admrules', RULES)
     additions = {'retired/2001': b'<html>error</html>',
@@ -567,3 +567,114 @@ def test_copy_packs_does_not_replace_existing_files(tmp_path):
     assert (destination / 'pack-a.pack').stat().st_ino == inode
     assert sorted(path.name for path in destination.iterdir()) == ['pack-a.idx', 'pack-a.pack', 'pack-b.idx', 'pack-b.pack']
     assert (destination / 'pack-b.pack').read_bytes() == b'new pack-b.pack'
+
+
+def test_admrules_copy_found_by_date_neighbor_equals_full_build(root):
+    sources = {
+        '2001': RULES['2001'],
+        'retired/2001': rule('R3', '2001', '보관 지침', '20210301', '20210401', '보관', ministry='법무부'),
+    }
+    new = {'9001': rule('R9', '9001', '새 지침', '20200220', '20200301', '추가', ministry='국토교통부')}
+    repo, cache = adopted(root, 'admrules', sources)
+    stats = run_day(root, 'admrules', repo, cache, new)
+    assert stats['new_sources'] == 1
+    assert_same_as_full(root, 'admrules', repo, {**sources, **new}, 'full')
+    before = repository_state(repo)
+    assert update(options(root, 'admrules', repo, cache))['new_sources'] == 0
+    assert repository_state(repo) == before
+
+
+HISTORY_CASES = {
+    'integer_serial_for_new_revision': [{'법령일련번호': 999, '제개정구분명': '제정'}],
+    'integer_serial_for_published_revision': [{'법령일련번호': 601, '제개정구분명': '일부개정'}],
+    'null_amendment': [{'법령일련번호': '999', '제개정구분명': None}],
+    'object_instead_of_list': {'법령일련번호': '999'},
+}
+
+
+@pytest.mark.parametrize('case', sorted(HISTORY_CASES))
+def test_laws_history_that_the_compiler_refuses_is_refused(root, case):
+    repo, manifest, cache = baseline(root, 'laws', LAWS, history=[{'법령일련번호': '601', '제개정구분명': '일부개정'}])
+    update(options(root, 'laws', repo, cache, manifest))
+    (cache / 'history' / 'new.json').write_text(json.dumps(HISTORY_CASES[case], ensure_ascii=False))
+    binary, _ = compiler('laws')
+    full = subprocess.run([str(binary), str(cache), '-o', str(root / 'full.git'), '--manifest', str(root / 'full.json'),
+                           '--commit-date-basis', 'enforcement'], capture_output=True)
+    assert full.returncode != 0
+    refused(root, 'laws', repo, cache, 'compiler refuses the law history')
+
+
+def test_laws_history_duplicate_field_is_refused(root):
+    repo, manifest, cache = baseline(root, 'laws', LAWS, history=[{'법령일련번호': '601', '제개정구분명': '일부개정'}])
+    update(options(root, 'laws', repo, cache, manifest))
+    (cache / 'history' / 'new.json').write_text('[{"법령일련번호": "999", "법령일련번호": "998"}]')
+    refused(root, 'laws', repo, cache, 'compiler refuses the law history')
+
+
+def test_laws_valid_history_change_is_accepted_once_checked(root, monkeypatch):
+    repo, manifest, cache = baseline(root, 'laws', LAWS, history=[{'법령일련번호': '601', '제개정구분명': '일부개정'}])
+    update(options(root, 'laws', repo, cache, manifest))
+    head = git(repo, 'rev-parse', 'refs/heads/main')
+    (cache / 'history' / 'new.json').write_text(json.dumps([{'법령일련번호': '999', '제개정구분명': '제정'}],
+                                                           ensure_ascii=False))
+    checks = []
+    original = enforcement_update._check_history
+    monkeypatch.setattr(enforcement_update, '_check_history', lambda *args: checks.append(1) or original(*args))
+    update(options(root, 'laws', repo, cache))
+    update(options(root, 'laws', repo, cache))
+    assert checks == [1] and git(repo, 'rev-parse', 'refs/heads/main') == head
+
+
+def test_source_listing_follows_the_compiler_extension_rule(root):
+    repo, cache = adopted(root, 'laws', LAWS)
+    (cache / 'detail' / '.xml').write_bytes(b'not a source for the compiler')
+    stats = update(options(root, 'laws', repo, cache))
+    assert (stats['new_sources'], stats['ignored_sources']) == (0, 0)
+    (cache / 'detail' / '.xml').unlink()
+    (cache / 'detail' / '998.xml').mkdir()
+    refused(root, 'laws', repo, cache, 'not a file')
+
+
+def test_copy_packs_order_mode_fsync_and_prefix(tmp_path, monkeypatch):
+    source, destination = tmp_path / 'source', tmp_path / 'destination'
+    source.mkdir()
+    destination.mkdir()
+    for name in ('pack-a.idx', 'pack-a.pack', 'pack-a.rev'):
+        (source / name).write_bytes(name.encode())
+    events = []
+    link, fsync = os.link, os.fsync
+
+    def record_link(name, final):
+        events.append(('link', Path(name).name.startswith('tmp_'), Path(final).name))
+        return link(name, final)
+
+    def record_fsync(handle):
+        events.append(('fsync', os.path.isdir(f'/proc/self/fd/{handle}')))
+        return fsync(handle)
+
+    monkeypatch.setattr(os, 'link', record_link)
+    monkeypatch.setattr(os, 'fsync', record_fsync)
+    enforcement_update._copy_packs(source, destination)
+    links = [event[2] for event in events if event[0] == 'link']
+    assert links[-1] == 'pack-a.idx' and sorted(links) == ['pack-a.idx', 'pack-a.pack', 'pack-a.rev']
+    assert all(event[1] for event in events if event[0] == 'link')
+    assert [event for event in events if event[0] == 'fsync'] == [('fsync', False)] * 3 + [('fsync', True)]
+    assert events.index(('fsync', False)) < events.index(next(e for e in events if e[0] == 'link'))
+    assert all((destination / name).stat().st_mode & 0o777 == 0o444 for name in links)
+    assert sorted(path.name for path in destination.iterdir()) == sorted(links)
+
+
+def test_copy_packs_refuses_a_folder_without_hard_links(tmp_path, monkeypatch):
+    source, destination = tmp_path / 'source', tmp_path / 'destination'
+    source.mkdir()
+    destination.mkdir()
+    (source / 'pack-a.pack').write_bytes(b'pack')
+
+    def refuse(*args):
+        raise PermissionError('hard links are not supported')
+
+    monkeypatch.setattr(os, 'link', refuse)
+    with pytest.raises(EnforcementUpdateError, match='does not support hard links'):
+        enforcement_update._copy_packs(source, destination)
+    assert list(destination.iterdir()) == []
+
