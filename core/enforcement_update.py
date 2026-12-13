@@ -187,6 +187,7 @@ class Index:
     undated: set = field(default_factory=set)  # occurrence keys
     paths: dict = field(default_factory=lambda: defaultdict(set))  # identity -> canonical paths
     bodies: dict = field(default_factory=dict)  # (path, blob) -> commit
+    ties: dict = field(default_factory=dict)  # occurrence key -> (raw promulgation date, name)
 
     def add(self, identity: str, revision: dict) -> None:
         key = (identity, revision["revision"], revision["copy_id"])
@@ -205,6 +206,7 @@ class Index:
             okey = (identity, revision["revision"], source)
             self.events[okey] = (_event(occurrence), occurrence.get("promulgation_date"))
             self.ranks[okey] = (occurrence.get("enforcement_rank"), occurrence.get("promulgation_rank"))
+            self.ties[okey] = (occurrence.get("raw_promulgation_date"), revision.get("name"))
             if occurrence.get("status") == "undated" or _event(occurrence) is None:
                 self.undated.add(okey)
 
@@ -253,6 +255,52 @@ def _rank_orders(index: Index) -> tuple[list, list]:
 # exit code decides. The README section "캐시 입력 경계" has the table of decision points.
 
 
+def check_input_domain(corpus: str, cache: Path) -> None:
+    """Refuse a cache outside the supported input domain, before any change.
+
+    The domain: the caller passes the real path of the cache (``update`` resolves it). Each
+    folder that the compiler reads is a real folder: ``detail`` and an optional ``history`` for
+    laws, the cache root and an optional ``retired`` for admrules. Each entry in these folders is
+    a regular file or a folder with a UTF-8 name. Each entry with a source extension (``.xml``,
+    or ``.json`` in ``history``) is a regular file. Links and special files are outside the
+    domain. The check reads one ``lstat`` listing of these folders.
+    """
+    if corpus == "laws":
+        folders = ((cache / "detail", True, ".xml"), (cache / "history", False, ".json"))
+    else:
+        folders = ((cache, True, ".xml"), (cache / "retired", False, ".xml"))
+    for folder, required, extension in folders:
+        relative = os.path.relpath(folder, cache)
+        prefix = "" if relative == "." else relative + "/"
+        try:
+            mode = os.lstat(folder).st_mode
+        except FileNotFoundError:
+            if required:
+                raise EnforcementUpdateError(f"Unsupported cache input: {relative} is missing") from None
+            continue
+        except OSError as exc:
+            raise EnforcementUpdateError(f"Unsupported cache input: cannot read {relative}") from exc
+        if not stat.S_ISDIR(mode):
+            raise EnforcementUpdateError(f"Unsupported cache input: {relative} is not a real folder")
+        try:
+            names = os.listdir(os.fsencode(folder))
+        except OSError as exc:
+            raise EnforcementUpdateError(f"Unsupported cache input: cannot list {relative}") from exc
+        for raw in names:
+            try:
+                name = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raise EnforcementUpdateError(f"Unsupported cache input: a name in {relative} is not UTF-8") from None
+            try:
+                mode = os.lstat(os.path.join(os.fsencode(folder), raw)).st_mode
+            except OSError as exc:
+                raise EnforcementUpdateError(f"Unsupported cache input: cannot read {prefix}{name}") from exc
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                raise EnforcementUpdateError(f"Unsupported cache input: {prefix}{name} is a link or special file")
+            if Path(name).suffix == extension and not stat.S_ISREG(mode):
+                raise EnforcementUpdateError(f"Unsupported cache input: {prefix}{name} is not a regular file")
+
+
 def _fingerprint(path: Path) -> str:
     """Return the SHA-256 of a regular file, or a ``kind:`` marker for any other entry.
 
@@ -276,7 +324,11 @@ def _fingerprint(path: Path) -> str:
 
 
 def _compiler_names(directory: Path, extension: str) -> list[str]:
-    """List every entry whose Rust ``Path::extension`` equals ``extension``, of any file type."""
+    """List every entry whose Rust ``Path::extension`` equals ``extension``, of any file type.
+
+    ``check_input_domain`` admits only UTF-8 names, and code point order of UTF-8 text is its
+    byte order, so this order equals the compiler ``PathBuf`` order.
+    """
     return sorted(name for name in os.listdir(directory) if Path(name).suffix == "." + extension)
 
 
@@ -288,9 +340,7 @@ def _history_files(cache: Path) -> dict:
     directory = cache / "history"
     if not directory.is_dir():
         return {}
-    # The compiler does not record history names, so an escaped key keeps any name in the state.
-    return {os.fsencode(name).decode("utf-8", "backslashreplace"): _fingerprint(directory / name)
-            for name in _compiler_names(directory, "json")}
+    return {name: _fingerprint(directory / name) for name in _compiler_names(directory, "json")}
 
 
 def _laws_history(cache: Path) -> dict:
@@ -305,7 +355,9 @@ def _laws_history(cache: Path) -> dict:
         return amendments
     for name in _compiler_names(directory, "json"):
         try:
-            entries = json.loads((directory / name).read_bytes())
+            # serde does not check the text or the number size of fields that it ignores.
+            raw = (directory / name).read_bytes().decode("utf-8", "surrogateescape")
+            entries = json.loads(raw, parse_int=str, parse_float=str)
             for entry in entries:
                 if isinstance(entry, dict):
                     mst, amendment = entry["법령일련번호"], entry.get("제개정구분명", "")
@@ -317,7 +369,7 @@ def _laws_history(cache: Path) -> dict:
     return amendments
 
 
-def _anchor(options, base: "Index", avoid: dict) -> dict:
+def _anchor(options, base: "Index") -> dict:
     """Return one published regular file that keeps a compiler run from having no valid entry.
 
     The compiler parsed this file in the baseline build, so the run succeeds unless another
@@ -326,7 +378,7 @@ def _anchor(options, base: "Index", avoid: dict) -> dict:
     """
     for name in sorted(base.sources):
         path = options.sources.get(name)
-        if name not in avoid and path is not None and _fingerprint(path) == base.sources[name][2]:
+        if path is not None and _fingerprint(path) == base.sources[name][2]:
             return {name: path}
     raise EnforcementUpdateError("No published source can anchor a compiler run")
 
@@ -338,7 +390,7 @@ def _check_history(options, base: "Index", root: Path) -> None:
     files before any detail file, so the exit code is the decision.
     """
     try:
-        compile_subset(options, _anchor(options, base, {}), root)
+        compile_subset(options, _anchor(options, base), root)
     except EnforcementUpdateError as exc:
         raise EnforcementUpdateError("The compiler refuses the law history cache") from exc
 
@@ -363,9 +415,8 @@ def _check_published_history(options, base: "Index", changed: set, root: Path) -
 def list_sources(corpus: str, cache: Path) -> dict:
     """Map compiler source paths to cache entries, as the compiler lists them.
 
-    Entries of every file type are listed. For admrules, a ``retired`` entry that exists
-    (``Path::exists`` follows links) but is not a folder is listed as the source ``retired``. The
-    compiler fails to read it, and the subset build passes it on unchanged.
+    ``check_input_domain`` already refused links, special files and folders with a source name,
+    and an admrules ``retired`` entry that is not a real folder.
     """
     found = {}
     if corpus == "laws":
@@ -381,15 +432,6 @@ def list_sources(corpus: str, cache: Path) -> dict:
         if retired.is_dir():
             for name in _compiler_names(retired, "xml"):
                 found["retired/" + name] = retired / name
-        elif retired.exists():
-            found["retired"] = retired
-    for name in found:
-        try:
-            name.encode("utf-8")
-        except UnicodeEncodeError:
-            # The date index records source paths as UTF-8 text with lossy replacement, so it
-            # cannot identify this file. The laws compiler fails on such a name.
-            raise EnforcementUpdateError("A cache entry name is not valid UTF-8") from None
     return found
 
 
@@ -531,6 +573,13 @@ def _directory(corpus: str, path: str) -> str:
     return path.rsplit("/", 1 if corpus == "laws" else 2)[0]
 
 
+def _without_commits(revision: dict) -> dict:
+    """Return the revision summary without the body commit SHA; ranks and paths stay."""
+    value = json.loads(json.dumps(revision))
+    (value.get("body") or {}).pop("commit_sha", None)
+    return value
+
+
 def _normalized(revision: dict, strict: bool) -> dict:
     """Return the revision summary without ranks and commit SHAs.
 
@@ -550,7 +599,12 @@ def _normalized(revision: dict, strict: bool) -> dict:
 
 
 def _merge(order: list, events: dict, position: int, subset_order: list, subset_events: dict, new: set) -> list:
-    """Insert new occurrences into the baseline order with the subset in-group order."""
+    """Insert new occurrences into the baseline order with the subset in-group order.
+
+    This is a policy refusal: when the subset build orders the existing occurrences of one date
+    group differently from the baseline, the full build also moves an existing revision, so the
+    update refuses. A new source without a promulgation date can do this.
+    """
     groups = defaultdict(list)
     for key in order:
         groups[events[key][position]].append(key)
@@ -604,13 +658,19 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
         for kind, date in (("e", event), ("p", promulgation)):
             if date is not None:
                 by_date[(kind, date)].add(key[0])
+    # The laws compiler sorts by the raw promulgation date and the name, then parses the
+    # promulgation number, and panics when that number is not numeric. Identities with the same
+    # raw date and name join the subset, so the subset build meets the same comparison.
+    by_tie = defaultdict(set)
+    for key, tie in base.ties.items():
+        by_tie[tie].add(key[0])
     by_identity = defaultdict(dict)
     for source, key in base.sources.items():
         by_identity[key[0]][source] = options.sources[source]
 
     copied = set()
     first = _with_copies(options, base, new_sources, copied)
-    build = compile_subset(options, {**first, **_anchor(options, base, first)}, work / "subset-0")
+    build = compile_subset(options, {**_anchor(options, base), **first}, work / "subset-0")
     seen = (set(), set(), set())
     for round_number in range(1, 6):
         new = {key for key in build.index.events if key[2] in new_sources}
@@ -619,13 +679,15 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
                        for path in build.index.paths[identity] | base.paths.get(identity, set())}
         dates = {(kind, build.index.events[key][position]) for key in new
                  for position, kind in ((0, "e"), (1, "p")) if build.index.events[key][position] is not None}
+        dates |= {("tie", build.index.ties[key]) for key in new}
         if not new:
             return None
         if identities <= seen[0] and directories <= seen[1] and dates <= seen[2]:
             break
         seen = (identities | seen[0], directories | seen[1], dates | seen[2])
         strict = seen[0] | {identity for directory in seen[1] for identity in by_directory[directory]}
-        members = strict | {identity for date in seen[2] for identity in by_date[date]}
+        members = strict | {identity for date in seen[2]
+                            for identity in (by_tie[date[1]] if date[0] == "tie" else by_date[date])}
         sources = dict(new_sources)
         for identity in members:
             sources.update(by_identity[identity])
@@ -871,11 +933,15 @@ def adopt(options, git: Git, head: str) -> dict:
     if ledger is not None and digest != ledger.get("sha256"):
         raise EnforcementUpdateError("LLM ledger differs from the compiler build")
     current = read_index(git, head, options.corpus)
-    declared = {(item["identity"], item["revision"], item["copy_id"]): item for item in index.get("revisions", [])}
-    if set(declared) != set(current.revisions):
+    items = index.get("revisions", [])
+    try:
+        declared = {(item["identity"], item["revision"], item["copy_id"]): item for item in items}
+    except (KeyError, TypeError) as exc:
+        raise EnforcementUpdateError("Compiler manifest revisions differ from the repository date index") from exc
+    if len(declared) != len(items) or set(declared) != set(current.revisions):
         raise EnforcementUpdateError("Compiler manifest revisions differ from the repository date index")
     for key, item in declared.items():
-        if _normalized(item, True) != _normalized(current.revisions[key], True):
+        if _without_commits(item) != _without_commits(current.revisions[key]):
             raise EnforcementUpdateError("Compiler manifest revision differs from the repository date index")
     return {
         "schema_version": STATE_SCHEMA, "corpus": options.corpus, "basis": "enforcement",
@@ -976,6 +1042,8 @@ def update(options: Options) -> dict:
         raise EnforcementUpdateError("Attachment-rendering effective-date baselines are not supported (#22)")
     if _file_sha256(options.compiler) != options.compiler_sha256:
         raise EnforcementUpdateError("Compiler binary differs from the declared SHA-256")
+    options.cache = Path(os.path.realpath(options.cache))
+    check_input_domain(options.corpus, options.cache)
     target = Git(options.repo)
     _require_bare(target)
     head = target.ref(MAIN)

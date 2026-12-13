@@ -633,7 +633,7 @@ def test_source_listing_follows_the_compiler_extension_rule(root):
     assert (stats['new_sources'], stats['ignored_sources']) == (0, 0)
     (cache / 'detail' / '.xml').unlink()
     (cache / 'detail' / '998.xml').mkdir()
-    refused(root, 'laws', repo, cache, 'Compiler subset build failed')
+    refused(root, 'laws', repo, cache, 'Unsupported cache input: detail/998.xml is not a regular file')
 
 
 def test_copy_packs_order_mode_fsync_and_prefix(tmp_path, monkeypatch):
@@ -679,3 +679,116 @@ def test_copy_packs_refuses_a_folder_without_hard_links(tmp_path, monkeypatch):
         enforcement_update._copy_packs(source, destination)
     assert list(destination.iterdir()) == []
 
+
+
+def edited_manifest(manifest, change):
+    value = json.loads(manifest.read_text())
+    change(value['date_index']['revisions'])
+    manifest.write_text(json.dumps(value, ensure_ascii=False))
+    return manifest
+
+
+def change_rank(items):
+    occurrence = items[0]['occurrences'][0]
+    occurrence['enforcement_rank'] = occurrence['enforcement_rank'] + 100
+
+
+def change_path(items):
+    items[0]['canonical_path'] = items[0]['canonical_path'] + '.other'
+
+
+@pytest.mark.parametrize('change', [lambda items: items.append(dict(items[0])), change_rank, change_path],
+                         ids=['duplicate_revision', 'changed_rank', 'changed_path'])
+def test_adoption_compares_manifest_revisions_with_the_date_index(root, change):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    edited_manifest(manifest, change)
+    refused(root, 'laws', repo, cache, 'Compiler manifest revision', manifest)
+    assert subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', '-q', enforcement_update.STATE_REF],
+                          capture_output=True).returncode != 0
+
+
+def test_adoption_accepts_a_manifest_whose_commit_points_differ(root):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    commit = '0' * 40
+
+    def change(items):
+        items[0]['body']['commit_sha'] = commit
+    update(options(root, 'laws', repo, cache, edited_manifest(manifest, change)))
+    assert git(repo, 'rev-parse', enforcement_update.STATE_REF)
+
+
+def test_laws_refuses_a_new_source_that_makes_the_compiler_panic_outside_the_subset(root):
+    # The compiler sorts sources by raw promulgation date and law name, then parses the
+    # promulgation number. Two sources with the same date and name and a number that is not
+    # numeric make the full build panic, so the update must not publish the new source.
+    sources = {**LAWS,
+               '8601': law('000030', '사법', '8601', '2020011', '20200401', 'x 본문1'),
+               '8602': law('000030', '사법개정', '8602', '20210601', '20210701', 'x 본문2')}
+    repo, cache = adopted(root, 'laws', sources)
+    new = law('000031', '사법', 'abc', '2020011', '20261218', 'y 본문')
+    full = cache_dir(root / 'full', 'laws', {**sources, '999': new})
+    binary, _ = compiler('laws')
+    result = subprocess.run([str(binary), str(full), '-o', str(root / 'full.git'), '--manifest', str(root / 'full.json'),
+                             '--commit-date-basis', 'enforcement'], capture_output=True)
+    assert result.returncode == 101
+    (cache / 'detail' / '999.xml').write_bytes(new)
+    refused(root, 'laws', repo, cache, 'Compiler subset build failed')
+
+
+def test_cache_path_is_resolved_before_the_compiler_and_the_update_read_it(root):
+    # The kernel resolves "portal/.." through the link, so the cache that the compiler reads is
+    # the copy under "other". A lexical path would name the adopted cache, which has no new source.
+    repo, cache = adopted(root, 'laws', LAWS)
+    (root / 'other' / 'deep').mkdir(parents=True)
+    (root / 'portal').symlink_to(root / 'other' / 'deep')
+    shutil.copytree(cache, root / 'other' / 'base' / 'cache')
+    sources = {**LAWS, '602': law('000002', '나법', '602', '20261201', '20261215', '나 본문2')}
+    (root / 'other' / 'base' / 'cache' / 'detail' / '602.xml').write_bytes(sources['602'])
+    stats = update(options(root, 'laws', repo, root / 'portal' / '..' / 'base' / 'cache'))
+    assert stats['new_sources'] == 1
+    assert_same_as_full(root, 'laws', repo, sources, 'expected')
+
+
+def test_admrules_single_source_baseline_with_an_unparsable_shadowed_copy(root):
+    sources = {'2001': RULES['2001']}
+    repo, cache = adopted(root, 'admrules', sources)
+    (cache / 'retired').mkdir()
+    (cache / 'retired' / '2001.xml').write_bytes(b'<html>error</html>')
+    stats = update(options(root, 'admrules', repo, cache))
+    assert stats['new_sources'] == 0
+
+
+def test_admrules_every_active_source_with_an_unparsable_retired_copy(root):
+    repo, cache = adopted(root, 'admrules', RULES)
+    (cache / 'retired').mkdir()
+    for name in RULES:
+        (cache / 'retired' / f'{name}.xml').write_bytes(b'<html>error</html>')
+    add(cache, 'admrules', {'7001': rule('R7', '7001', '경계 지침', '20261202', '20261218', '경계 본문')})
+    stats = update(options(root, 'admrules', repo, cache))
+    assert stats['new_sources'] == 1
+    binary, _ = compiler('admrules')
+    subprocess.run([str(binary), str(cache), '-o', str(root / 'expected.git'), '--manifest', str(root / 'expected.json'),
+                    '--commit-date-basis', 'enforcement'],
+                   check=True, capture_output=True)
+    assert history_log(repo) == history_log(root / 'expected.git')
+
+
+@pytest.mark.parametrize('corpus', ['laws', 'admrules'])
+def test_new_source_without_promulgation_date_that_reorders_a_group_is_a_policy_refusal(root, corpus):
+    # The full build places a source without a promulgation date before the dated sources of the
+    # same enforcement date, so existing revisions change their rank order. The update refuses.
+    if corpus == 'laws':
+        sources = {**LAWS, '401': law('000004', '라법', '401', '20210101', '20270101', '라 본문1')}
+        new = {'999': law('000021', '경계법', '999', '', '20270101', '경계 본문')}
+    else:
+        sources = {**RULES, '3001': rule('R3', '3001', '다 지침', '20201231', '20270101', '다 지침 본문')}
+        new = {'7001': rule('R7', '7001', '경계 지침', '00000000', '20270101', '경계 본문')}
+    repo, cache = adopted(root, corpus, sources)
+    expected, _, _ = full_build(root / 'expected', corpus, {**sources, **new})
+    base = enforcement_update.read_index(enforcement_update.Git(repo), 'refs/heads/main', corpus)
+    full = enforcement_update.read_index(enforcement_update.Git(expected), 'refs/heads/main', corpus)
+    before = enforcement_update._rank_orders(base)[0]
+    after = [key for key in enforcement_update._rank_orders(full)[0] if key in base.ranks]
+    assert before != after
+    add(cache, corpus, new)
+    refused(root, corpus, repo, cache, 'Subset order differs from the baseline date group')

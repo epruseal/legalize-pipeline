@@ -1,16 +1,20 @@
 """Differential tests for the cache input boundary of core.enforcement_update.
 
 Each case changes an adopted cache, then runs the real compiler full build and the incremental
-update on the same cache. The incremental update accepts exactly when the full build succeeds,
-with the same history. A refusal leaves the repository and the state reference unchanged. A
-refusal of an input that the full build accepts is allowed only for the documented policy
-refusals, and only when the full build really changes an existing revision.
+update on the same cache. A case outside the supported input domain (links, special files,
+non-UTF-8 names, a folder with a source name, a folder that is not a real folder or cannot be
+listed) must be refused before any change. Inside the domain, the incremental update accepts
+exactly when the full build succeeds, with the same history. A refusal leaves the repository and
+the state reference unchanged. Inside the domain, a refusal of an input that the full build
+accepts is allowed only for the documented policy refusals, and only when the full build really
+changes an existing revision or the order of existing revisions.
 
 Set LEGALIZE_BOUNDARY_LOG to a file path to record one JSON line per case.
 """
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 
 import pytest
@@ -30,10 +34,9 @@ POLICY = ('A published source changed', 'missing from the cache', 'changes the e
           'shadows a published retired source', 'Law history changed for a published revision',
           'A new source changes an existing revision', 'An existing source changes its revision copy',
           'A new source removes an existing revision')
-# The admrules compiler records a non-UTF-8 name with lossy replacement in the date index, so the
-# name cannot identify the file. The update refuses it; README documents this one exception.
-NAME_POLICY = 'A cache entry name is not valid UTF-8'
+ORDER_POLICY = 'Subset order differs from the baseline date group'
 COMPILER_REFUSALS = ('Compiler subset build failed', 'The compiler refuses the law history cache')
+DOMAIN_REFUSAL = 'Unsupported cache input'
 
 
 def write(path, data):
@@ -59,6 +62,29 @@ def unreadable(path, data):
 
 def history(cache, name, data):
     write(cache / 'history' / name, data if isinstance(data, (bytes, str)) else json.dumps(data, ensure_ascii=False))
+
+
+def unix_socket(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A socket address is short, so bind a relative name inside the parent folder.
+    here = os.getcwd()
+    os.chdir(path.parent)
+    try:
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(path.name)
+        server.close()
+    finally:
+        os.chdir(here)
+
+
+def label(mst, amendment):
+    return [{'법령일련번호': mst, '제개정구분명': amendment}]
+
+
+def replace_with_link(path):
+    target = path.parent / (path.name + '-real')
+    path.rename(target)
+    link(path, target)
 
 
 def replace_with_file(path):
@@ -123,6 +149,30 @@ LAW_CASES = {
     'history_broken_link': lambda c: link(c / 'history/b.json', c / 'nowhere.json'),
     'history_unreadable': lambda c: unreadable(c / 'history/u.json', b'[]'),
     'history_folder_becomes_file': lambda c: replace_with_file(c / 'history'),
+    'socket_named_xml': lambda c: unix_socket(c / 'detail/993.xml'),
+    'detail_folder_is_link': lambda c: replace_with_link(c / 'detail'),
+    'detail_folder_unreadable': lambda c: (c / 'detail').chmod(0o300),
+    'history_folder_is_link': lambda c: replace_with_link(c / 'history'),
+    'history_folder_unreadable': lambda c: (c / 'history').chmod(0o300),
+    'history_socket': lambda c: unix_socket(c / 'history/s.json'),
+    'history_non_utf8_name_order': lambda c: (
+        write(Path(os.fsdecode(bytes(c / 'history') + b'/\xff.json')), json.dumps(label('601', '폐지'), ensure_ascii=False)),
+        history(c, 'Ａ.json', label('601', '일부개정'))),
+    'history_two_files_last_one_wins_repeal': lambda c: (history(c, 'z.json', label('601', '폐지'))),
+    'history_two_files_last_one_wins_same': lambda c: (history(c, 'a.json', label('601', '폐지'))),
+    'history_utf8_name_order_fullwidth': lambda c: (
+        history(c, 'x.json', label('601', '폐지')), history(c, 'Ａ.json', label('601', '일부개정'))),
+    'history_invalid_utf8_in_unknown_value': lambda c: history(
+        c, 'n.json', '[{"법령일련번호": "999", "제개정구분명": "제정", "x": "'.encode() + b'\xff"}]'),
+    'history_long_integer_in_unknown_field': lambda c: history(c, 'n.json', '[{"법령일련번호": "999", "x": ' + '1' * 5000 + '}]'),
+    'history_long_float_in_unknown_field': lambda c: history(c, 'n.json', '[{"법령일련번호": "999", "x": 1.' + '5' * 5000 + 'e3}]'),
+    'history_published_label_whole_revision': lambda c: history(c, 'h.json', label('601', '전부개정')),
+    'history_published_label_other_law': lambda c: history(c, 'h.json', label('601', '타법개정')),
+    'history_published_label_enactment': lambda c: history(c, 'h.json', label('601', '제정')),
+    'history_published_label_empty': lambda c: history(c, 'h.json', label('601', '')),
+    'new_copy_of_published_bytes': lambda c: write(c / 'detail/999.xml', LAWS['601']),
+    'new_source_without_publication_date': lambda c: write(
+        c / 'detail/999.xml', law('000021', '경계법', '999', '', '20270101', '경계 본문')),
     'history_with_new_source': lambda c: (write(c / 'detail/999.xml', NEW_LAW),
                                          history(c, 'n.json', [['999', '제정']])),
     'history_bad_with_new_source': lambda c: (write(c / 'detail/999.xml', NEW_LAW),
@@ -154,9 +204,31 @@ RULE_CASES = {
     'retired_shadowed_same_copy': lambda c: write(c / 'retired/1001.xml', RULES['1001']),
     'retired_nested_folder': lambda c: folder(c / 'retired/sub', ('7001.xml', HTML)),
     'retired_shadowed_with_unrelated_source': lambda c: (write(c / 'retired/2001.xml', HTML), write(c / '7001.xml', NEW_RULE)),
+    'socket_named_xml': lambda c: unix_socket(c / '7005.xml'),
+    'retired_unreadable': lambda c: folder(c / 'retired') or (c / 'retired').chmod(0o300),
+    'retired_unparsable_copy_of_every_active': lambda c: [write(c / f'retired/{n}.xml', HTML) for n in ('1001', '1003', '2001')],
+    'current_snapshot_file': lambda c: write(c / 'current_snapshot.json', b'{"schema_version": 1}'),
+    'other_regular_file_in_root': lambda c: write(c / 'notes.txt', b'x'),
     'published_active_becomes_folder': lambda c: ((c / '2001.xml').unlink(), folder(c / '2001.xml')),
     'published_active_unparsable': lambda c: write(c / '2001.xml', HTML),
     'published_active_removed': lambda c: (c / '2001.xml').unlink(),
+}
+
+
+OUT_OF_DOMAIN = {
+    ('laws', name) for name in (
+        'new_folder_named_xml', 'new_folder_named_xml_with_file', 'broken_link', 'link_to_valid_file',
+        'link_to_folder', 'non_utf8_name', 'published_source_becomes_folder', 'socket_named_xml',
+        'detail_folder_is_link', 'detail_folder_unreadable', 'history_folder_named_json', 'history_non_utf8_name',
+        'history_broken_link', 'history_folder_becomes_file', 'history_folder_is_link', 'history_folder_unreadable',
+        'history_socket', 'history_non_utf8_name_order', 'accepted_history_becomes_folder',
+        'ignored_empty_file_becomes_folder', 'ignored_unparsable_file_becomes_broken_link')
+} | {
+    ('admrules', name) for name in (
+        'new_folder_named_xml', 'broken_link_active', 'non_utf8_name', 'retired_regular_file', 'retired_broken_link',
+        'retired_link_to_folder', 'retired_unshadowed_folder', 'retired_shadowed_folder',
+        'retired_shadowed_broken_link', 'published_active_becomes_folder', 'socket_named_xml', 'retired_unreadable',
+        'ignored_shadowed_copy_becomes_folder')
 }
 
 
@@ -177,6 +249,14 @@ def existing_revision_changed(repo, full, corpus):
                for key, value in base.revisions.items())
 
 
+def existing_order_changed(repo, full, corpus):
+    base = enforcement_update.read_index(enforcement_update.Git(repo), 'refs/heads/main', corpus)
+    other = enforcement_update.read_index(enforcement_update.Git(full), 'refs/heads/main', corpus)
+    orders = enforcement_update._rank_orders(base), enforcement_update._rank_orders(other)
+    return any([key for key in after if key in base.ranks] != before
+               for before, after in zip(orders[0], orders[1]))
+
+
 def record(entry):
     path = os.environ.get('LEGALIZE_BOUNDARY_LOG')
     if path:
@@ -195,33 +275,43 @@ def compare(root, repo, cache, corpus, case):
     """Run the full build and the update on one cache, record both and check that they agree."""
     binary, _ = compiler(corpus)
     full_dir = root / 'full.git'
-    full = subprocess.run([str(binary), str(cache), '-o', str(full_dir), '--manifest', str(root / 'full.json'),
-                           '--commit-date-basis', 'enforcement'], capture_output=True)
-    before = repository_state(repo)
     try:
-        stats = update(options(root, corpus, repo, cache))
-        outcome, message = 'accepted', json.dumps({k: v for k, v in stats.items() if k != 'head'})
-    except EnforcementUpdateError as exc:
-        outcome, message = 'refused', str(exc)
-    entry = {'corpus': corpus, 'case': case, 'full_exit': full.returncode,
+        full = subprocess.run([str(binary), str(cache), '-o', str(full_dir), '--manifest', str(root / 'full.json'),
+                               '--commit-date-basis', 'enforcement'], capture_output=True)
+        before = repository_state(repo)
+        try:
+            stats = update(options(root, corpus, repo, cache))
+            outcome, message = 'accepted', json.dumps({k: v for k, v in stats.items() if k != 'head'})
+        except EnforcementUpdateError as exc:
+            outcome, message = 'refused', str(exc)
+    finally:
+        subprocess.run(['chmod', '-R', 'u+rwX', str(cache)], check=False)
+    domain = 'outside' if (corpus, case) in OUT_OF_DOMAIN else 'inside'
+    entry = {'corpus': corpus, 'case': case, 'domain': domain, 'full_exit': full.returncode,
              'full_error': full.stderr.decode(errors='replace').strip().splitlines()[-1:] if full.returncode else [],
              'incremental': outcome, 'message': message}
+    if outcome == 'refused':
+        entry['repository_unchanged'] = repository_state(repo) == before
+    if domain == 'outside':
+        record(entry)
+        assert outcome == 'refused' and message.startswith(DOMAIN_REFUSAL) and entry['repository_unchanged']
+        assert not list((root / 'work').glob('run-*'))
+        return
     if outcome == 'accepted':
         entry['same_history'] = full.returncode == 0 and history_log(repo) == history_log(full_dir)
         record(entry)
         assert entry['same_history']
         return
-    entry['repository_unchanged'] = repository_state(repo) == before
     if full.returncode == 0:
-        entry['policy_refusal'] = message == NAME_POLICY or (
-            any(text in message for text in POLICY) and existing_revision_changed(repo, full_dir, corpus))
+        entry['policy_refusal'] = (any(text in message for text in POLICY)
+                                   and existing_revision_changed(repo, full_dir, corpus)) or \
+            (message == ORDER_POLICY and existing_order_changed(repo, full_dir, corpus))
     record(entry)
     assert entry['repository_unchanged']
     assert full.returncode != 0 or entry['policy_refusal']
-    # The pipeline does not judge an input itself: a refusal comes from a compiler run or a policy.
-    assert message in COMPILER_REFUSALS or message == NAME_POLICY or any(text in message for text in POLICY)
-    work = root / 'work'
-    assert not list(work.glob('run-*'))
+    # Inside the domain, a refusal comes from a compiler run or a policy, never from the domain check.
+    assert message in COMPILER_REFUSALS or message == ORDER_POLICY or any(text in message for text in POLICY)
+    assert not list((root / 'work').glob('run-*'))
 
 
 SEQUENCES = {
