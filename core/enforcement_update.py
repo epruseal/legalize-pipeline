@@ -205,7 +205,10 @@ class Index:
             self.sources[source] = key
             okey = (identity, revision["revision"], source)
             self.events[okey] = (_event(occurrence), occurrence.get("promulgation_date"))
-            self.ranks[okey] = (occurrence.get("enforcement_rank"), occurrence.get("promulgation_rank"))
+            ranks = (occurrence.get("enforcement_rank"), occurrence.get("promulgation_rank"))
+            if any(rank is not None and type(rank) is not int for rank in ranks):
+                raise EnforcementUpdateError("Compiler date rank is not an integer")
+            self.ranks[okey] = ranks
             self.ties[okey] = (occurrence.get("raw_promulgation_date"), revision.get("name"))
             if occurrence.get("status") == "undated" or _event(occurrence) is None:
                 self.undated.add(okey)
@@ -566,6 +569,11 @@ def _directory(corpus: str, path: str) -> str:
     return path.rsplit("/", 1 if corpus == "laws" else 2)[0]
 
 
+def _is_int(value, expected: int) -> bool:
+    """Return True for the JSON integer ``expected``. JSON ``true`` is a Python ``bool`` and equals 1."""
+    return type(value) is int and value == expected
+
+
 def _canonical(value) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
@@ -623,6 +631,7 @@ class Plan:
     enforcement: list
     promulgation: list
     start: str
+    paths: set  # paths that only commits from the subset build may change
 
 
 def _with_copies(options, base: Index, sources: dict, copied: set) -> dict:
@@ -675,32 +684,37 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     for source, key in base.sources.items():
         by_identity[key[0]][source] = options.sources[source]
 
+    def touched(identity: str) -> set:
+        return build.index.paths[identity] | base.paths.get(identity, set())
+
     copied = set()
     first = _with_copies(options, base, new_sources, copied)
     build = compile_subset(options, {**_anchor(options, base), **first}, work / "subset-0")
-    seen = (set(), set(), set())
-    # A round that does not converge either adds a member identity, or compiles the same input
-    # again and converges in the next round. Thus the identity count bounds the rounds.
+    members = set()
+    # The members are computed here only. A round that does not converge either adds a member
+    # identity, or compiles the same input again and converges in the next round. Thus the
+    # identity count bounds the rounds.
     for round_number in range(1, len(base.paths) + len(new_sources) + 3):
         new = {key for key in build.index.events if key[2] in new_sources}
-        identities = {key[0] for key in new} | copied
-        paths = {path for identity in identities
-                 for path in build.index.paths[identity] | base.paths.get(identity, set())}
-        directories = {_directory(corpus, path) for path in paths}
-        conflicts = {identity for path in paths for identity in by_ancestor[path]}
-        conflicts |= {identity for path in paths for end in range(1, path.count("/") + 1)
-                      for identity in by_path[path.rsplit("/", end)[0]]}
-        dates = {(kind, build.index.events[key][position]) for key in new
-                 for position, kind in ((0, "e"), (1, "p")) if build.index.events[key][position] is not None}
-        dates |= {("tie", build.index.ties[key]) for key in new}
         if not new:
             return None
-        if identities | conflicts <= seen[0] and directories <= seen[1] and dates <= seen[2]:
+        identities = {key[0] for key in new} | copied
+        paths = {path for identity in identities for path in touched(identity)}
+        dates = {(kind, build.index.events[key][position]) for key in new
+                 for position, kind in ((0, "e"), (1, "p")) if build.index.events[key][position] is not None}
+        core = set(identities)
+        core |= {identity for path in paths for identity in by_ancestor[path]}
+        core |= {identity for path in paths for end in range(1, path.count("/") + 1)
+                 for identity in by_path[path.rsplit("/", end)[0]]}
+        core |= {identity for date in dates for identity in by_date[date]}
+        core |= {identity for key in new for identity in by_tie[build.index.ties[key]]}
+        # Every member brings its directory, so the compiler assigns the same qualified paths and
+        # the same in-group order (the order uses the path when the serials are equal).
+        wanted = core | {identity for member in core for path in touched(member)
+                         for identity in by_directory[_directory(corpus, path)]}
+        if wanted <= members:
             break
-        seen = (identities | conflicts | seen[0], directories | seen[1], dates | seen[2])
-        strict = seen[0] | {identity for directory in seen[1] for identity in by_directory[directory]}
-        members = strict | {identity for date in seen[2]
-                            for identity in (by_tie[date[1]] if date[0] == "tie" else by_date[date])}
+        members |= wanted
         sources = dict(new_sources)
         for identity in members:
             sources.update(by_identity[identity])
@@ -708,6 +722,19 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
         build = compile_subset(options, sources, work / f"subset-{round_number}")
     else:
         raise EnforcementUpdateError("Subset build range does not converge")
+
+    # Identities that write or delete a path of a rebuilt identity replay from the subset too,
+    # so every commit on that path comes from one compiler run.
+    rebuilt = set(identities)
+    while True:
+        grown = rebuilt | {identity for member in rebuilt for path in touched(member)
+                           for identity in by_path[path]}
+        if grown == rebuilt:
+            break
+        rebuilt = grown
+    if not rebuilt <= members | identities:
+        raise EnforcementUpdateError("A shared path reaches outside the subset build")
+    rebuilt_paths = {path for identity in rebuilt for path in touched(identity)}
 
     subset = build.index
     for key in subset.events:
@@ -723,7 +750,7 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
             continue
         if key not in base.revisions:
             raise EnforcementUpdateError("An existing source changes its revision copy")
-        if _normalized(revision, key[0] in strict) != _normalized(base.revisions[key], key[0] in strict):
+        if _normalized(revision, True) != _normalized(base.revisions[key], True):
             raise EnforcementUpdateError(f"A new source changes the existing revision {key[1]} of {key[0]}")
     for key in base.revisions:
         if key[0] in members and key not in subset.revisions:
@@ -747,7 +774,7 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     first = min((event for event, _ in base.events.values() if event), default=None)
     if base.undated and (first is None or start < first):
         raise EnforcementUpdateError("A new source moves the first event date of undated copies")
-    return Plan(new, identities, build, enforcement, promulgation, start)
+    return Plan(new, rebuilt, build, enforcement, promulgation, start, rebuilt_paths)
 
 
 # ----------------------------------------------------------------------------
@@ -869,6 +896,8 @@ def replay(options, target: Git, head: str, base: Index, plan: Plan, candidate: 
             for key in groups[date]:
                 source = build if key[0] in plan.identities else None
                 commit = (build.revision_commits if source else revisions)[key]
+                if not source and any(path in plan.paths for _, path, _ in commit.changes):
+                    raise EnforcementUpdateError("A baseline commit changes a path of a rebuilt identity")
                 changes = []
                 for status, path, blob in commit.changes:
                     data = build.git.blob(blob) if source and blob else blob
@@ -933,14 +962,14 @@ def adopt(options, git: Git, head: str) -> dict:
     except (OSError, ValueError, RecursionError) as exc:
         raise EnforcementUpdateError("Cannot read compiler manifest") from exc
     index = value.get("date_index") if isinstance(value, dict) else None
-    if (not isinstance(index, dict) or value.get("schema_version") != 1 or value.get("output_kind") != "bare"
+    if (not isinstance(index, dict) or not _is_int(value.get("schema_version"), 1) or value.get("output_kind") != "bare"
             or value.get("commit_date_basis") != "enforcement" or value.get("source_date_field") != "시행일자"
             or index.get("basis") != "enforcement" or index.get("dataset") != options.corpus
             or value.get("head_commit_sha") != head or index.get("head_commit_sha") != head):
         raise EnforcementUpdateError("Compiler manifest mode, dataset or build HEAD differs")
     ledger = index.get("llm_ledger")
     expected_schema = 2 if ledger is not None else 1
-    if index.get("schema_version") != expected_schema or (ledger is None) != (options.llm_ledger is None):
+    if not _is_int(index.get("schema_version"), expected_schema) or (ledger is None) != (options.llm_ledger is None):
         raise EnforcementUpdateError("Compiler date-index schema or LLM ledger differs")
     digest = _ledger_digest(options, ledger.get("ledger") if ledger else None)
     if ledger is not None and digest != ledger.get("sha256"):
@@ -1069,7 +1098,7 @@ def update(options: Options) -> dict:
             raise EnforcementUpdateError("The first effective-date update requires --compiler-manifest")
         state = adopt(options, target, head)
     else:
-        if (state.get("schema_version") != STATE_SCHEMA or state.get("corpus") != options.corpus
+        if (not _is_int(state.get("schema_version"), STATE_SCHEMA) or state.get("corpus") != options.corpus
                 or state.get("head") != head):
             raise EnforcementUpdateError("Effective-date state differs from the repository main branch")
         if state.get("compiler_sha256") != options.compiler_sha256:

@@ -804,3 +804,22 @@ def test_new_source_without_promulgation_date_that_reorders_a_group_is_a_policy_
     assert before != after
     add(cache, corpus, new)
     refused(root, corpus, repo, cache, 'Subset order differs from the baseline date group')
+
+
+@pytest.mark.parametrize('field', ['outer', 'index'])
+def test_adoption_refuses_a_boolean_schema_version(root, field):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    value = json.loads(manifest.read_bytes())
+    (value if field == 'outer' else value['date_index'])['schema_version'] = True
+    manifest.write_text(json.dumps(value))
+    refused(root, 'laws', repo, cache, 'differs', manifest)
+    assert subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', '-q', enforcement_update.STATE_REF],
+                          capture_output=True).returncode != 0
+
+
+def test_date_index_refuses_a_rank_that_is_not_an_integer():
+    index = enforcement_update.Index()
+    revision = {'revision': '1', 'copy_id': 'a', 'canonical_path': 'kr/a/법률.md', 'occurrences': [
+        {'source_path': 'detail/1.xml', 'enforcement_date': '2020-01-01', 'enforcement_rank': True}]}
+    with pytest.raises(EnforcementUpdateError, match='not an integer'):
+        index.add('000001', revision)

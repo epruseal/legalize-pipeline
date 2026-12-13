@@ -6,8 +6,11 @@ non-UTF-8 names, a folder with a source name, a folder that is not a real folder
 listed) must be refused before any change. Inside the domain, the incremental update accepts
 exactly when the full build succeeds, with the same history. A refusal leaves the repository and
 the state reference unchanged. Inside the domain, a refusal of an input that the full build
-accepts is allowed only for the documented policy refusals, and only when the full build really
-changes an existing revision or the order of existing revisions.
+accepts is allowed only for the documented policy refusals (README):
+
+- the full build changes an existing revision or the order of existing revisions;
+- an event-date refusal, and the full build changes the commit SHAs of existing revisions;
+- history nesting beyond the Python JSON reader limit.
 
 Set LEGALIZE_BOUNDARY_LOG to a file path to record one JSON line per case.
 """
@@ -458,3 +461,36 @@ def test_laws_tie_with_a_published_non_numeric_number(root):
     write(cache / 'detail/999.xml', law('000031', '사법', '999', '20200111', '20261218', 'y 본문'))
     entry = compare(root, repo, cache, 'laws', 'tie_published_non_numeric')
     assert entry['full_exit'] == 101 and entry['incremental'] == 'refused'
+
+
+# A date neighbor has a qualified path in the baseline. Without the claimant of the plain path in
+# the subset build, the neighbor would get the plain path there. The laws compiler orders a date
+# group by the path when the serials tie and one source of the group has no promulgation date.
+@pytest.mark.parametrize('variant', ['qualified_neighbor', 'plain_neighbor', 'all_published'])
+def test_date_neighbor_brings_its_directory(root, variant):
+    name = '마법' if variant == 'plain_neighbor' else '가법'
+    sources = {**LAWS, '951': law('000007', name, '951', '20261201', '20261220', '다른 본문')}
+    repo, manifest, cache = baseline(root, 'laws', sources, history=HISTORY)
+    update(options(root, 'laws', repo, cache, manifest))
+    date = '20261201' if variant == 'all_published' else ''
+    write(cache / 'detail/0951.xml', law('000050', name + '/법률-x', '77', date, '20261220', 'N 본문'))
+    entry = compare(root, repo, cache, 'laws', 'date_neighbor_' + variant)
+    assert entry['incremental'] == 'accepted'
+
+
+# The laws compiler can give one qualified path to several identities. A new revision that writes
+# that path between two commits of other identities changes what the later repeal deletes, so
+# every identity on that path replays from the subset build.
+def test_identities_on_a_shared_path_replay_from_the_subset(root):
+    def entry(identity, serial, day, amendment='일부개정'):
+        date = f'202101{day:02d}'
+        return law(identity, '공통법', serial, date, date, serial, amendment=amendment)
+
+    sources = {'101': entry('000001', '101', 1), '201': entry('000002', '201', 2), '301': entry('000003', '301', 3),
+               '202': entry('000002', '202', 4, '폐지'), '302': entry('000003', '302', 6, '폐지')}
+    repo, manifest, cache = baseline(root, 'laws', sources)
+    update(options(root, 'laws', repo, cache, manifest))
+    write(cache / 'detail/401.xml', entry('000004', '401', 5))
+    entry_ = compare(root, repo, cache, 'laws', 'shared_qualified_path')
+    assert entry_['incremental'] == 'accepted'
+    assert not git(repo, 'ls-tree', '-r', 'refs/heads/main', '--', 'kr/공통법/법률(법률).md').strip()
