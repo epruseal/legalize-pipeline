@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -246,72 +247,157 @@ def _rank_orders(index: Index) -> tuple[list, list]:
 # Cache sources
 
 
-def _compiler_files(directory: Path, extension: str) -> list[str]:
-    """List names as the compiler does: Rust ``Path::extension`` equals ``extension``.
+# Cache input boundary. The pipeline never decides whether the compiler accepts a cache entry.
+# It lists the entries that the compiler lists, keeps a fingerprint of each entry for change
+# detection, and passes every new or changed entry unchanged to a compiler run. Only the compiler
+# exit code decides. The README section "캐시 입력 경계" has the table of decision points.
 
-    The compiler also lists a directory with that extension and then fails to read it, so such an
-    entry is refused here.
+
+def _fingerprint(path: Path) -> str:
+    """Return the SHA-256 of a regular file, or a ``kind:`` marker for any other entry.
+
+    The compiler reads each listed entry as a file. A folder, a broken link, a special file or
+    an unreadable file gets a marker. The marker only detects a change; the compiler run decides.
     """
-    names = sorted(name for name in os.listdir(directory) if Path(name).suffix == "." + extension)
-    for name in names:
-        if not (directory / name).is_file():
-            raise EnforcementUpdateError(f"A cache entry is not a file: {name}")
-    return names
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        return "kind:missing-target"
+    except OSError:
+        return "kind:unreadable"
+    if stat.S_ISDIR(mode):
+        return "kind:directory"
+    if not stat.S_ISREG(mode):
+        return "kind:special"
+    try:
+        return _file_sha256(path)
+    except OSError:
+        return "kind:unreadable"
+
+
+def _compiler_names(directory: Path, extension: str) -> list[str]:
+    """List every entry whose Rust ``Path::extension`` equals ``extension``, of any file type."""
+    return sorted(name for name in os.listdir(directory) if Path(name).suffix == "." + extension)
 
 
 def _history_files(cache: Path) -> dict:
-    """Map each law history file to its SHA-256."""
+    """Map each law history entry that the compiler lists to its fingerprint.
+
+    The compiler reads history only when ``history`` is a folder (``Path::is_dir``).
+    """
     directory = cache / "history"
     if not directory.is_dir():
         return {}
-    return {name: _file_sha256(directory / name) for name in _compiler_files(directory, "json")}
+    # The compiler does not record history names, so an escaped key keeps any name in the state.
+    return {os.fsencode(name).decode("utf-8", "backslashreplace"): _fingerprint(directory / name)
+            for name in _compiler_names(directory, "json")}
 
 
 def _laws_history(cache: Path) -> dict:
-    """Read history amendments after the compiler accepted the same files (see ``_check_history``)."""
+    """Read the amendments of a history cache that the compiler accepted (``_check_history``).
+
+    serde reads a ``HistoryEntry`` from an object or from an array in field order, and the
+    amendment has a default. Both forms give the same values here.
+    """
     directory = cache / "history"
     amendments = {}
     if not directory.is_dir():
         return amendments
-    for name in _compiler_files(directory, "json"):
+    for name in _compiler_names(directory, "json"):
         try:
             entries = json.loads((directory / name).read_bytes())
             for entry in entries:
-                amendments[entry["법령일련번호"]] = entry.get("제개정구분명", "")
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                if isinstance(entry, dict):
+                    mst, amendment = entry["법령일련번호"], entry.get("제개정구분명", "")
+                else:
+                    mst, amendment = entry[0], entry[1] if len(entry) > 1 else ""
+                amendments[mst] = amendment
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
             raise EnforcementUpdateError("Cannot read law history cache") from exc
     return amendments
 
 
-def _check_history(options, root: Path) -> None:
+def _anchor(options, base: "Index", avoid: dict) -> dict:
+    """Return one published regular file that keeps a compiler run from having no valid entry.
+
+    The compiler parsed this file in the baseline build, so the run succeeds unless another
+    input fails. Thus the exit code alone decides, and no diagnostic text is read. The anchor
+    and its same-name copy are unchanged published sources and are not in ``avoid``.
+    """
+    def unchanged(name: str) -> bool:
+        path = options.sources.get(name)
+        return name in base.sources and path is not None and _fingerprint(path) == base.sources[name][2]
+
+    for name in sorted(base.sources):
+        group = [name]
+        if options.corpus == "admrules":
+            other = name.removeprefix("retired/") if name.startswith("retired/") else "retired/" + name
+            if other in options.sources or other in avoid:
+                group.append(other)
+        if not any(item in avoid for item in group) and all(unchanged(item) for item in group):
+            return {item: options.sources[item] for item in group}
+    raise EnforcementUpdateError("No published source can anchor a compiler run")
+
+
+def _check_history(options, base: "Index", root: Path) -> None:
     """Let the compiler parse the law history cache, and refuse what the compiler refuses.
 
-    The check builds an empty detail cache with the real history folder. The compiler reads the
-    history before the detail files, so a history it cannot parse fails the build. An accepted
-    history ends with the "no valid XML entries" error.
+    The run uses one anchor source and the real history folder. The compiler reads all history
+    files before any detail file, so the exit code is the decision.
     """
     try:
-        compile_subset(options, {}, root, allow_empty=True)
+        compile_subset(options, _anchor(options, base, {}), root)
     except EnforcementUpdateError as exc:
         raise EnforcementUpdateError("The compiler refuses the law history cache") from exc
 
 
+def _check_published_history(options, base: "Index", changed: set, root: Path) -> None:
+    """Refuse a history change only when the compiler output of a published revision changes.
+
+    The compiler rebuilds every identity with a changed history label from its published sources.
+    Each revision summary, without path and ranks, must equal the baseline. A label that the XML
+    also holds, for example, does not change the output.
+    """
+    identities = {key[0] for key in base.revisions if key[1] in changed}
+    sources = {name: options.sources[name] for name, key in base.sources.items() if key[0] in identities}
+    build = compile_subset(options, sources, root)
+    expected = {key: value for key, value in base.revisions.items() if key[0] in identities}
+    if set(build.index.revisions) != set(expected) or any(
+            _normalized(build.index.revisions[key], False) != _normalized(value, False)
+            for key, value in expected.items()):
+        raise EnforcementUpdateError(f"Law history changed for a published revision: {sorted(changed)[0]}")
+
+
 def list_sources(corpus: str, cache: Path) -> dict:
-    """Map compiler source paths to files, as the compiler lists them."""
+    """Map compiler source paths to cache entries, as the compiler lists them.
+
+    Entries of every file type are listed. For admrules, a ``retired`` entry that exists
+    (``Path::exists`` follows links) but is not a folder is listed as the source ``retired``. The
+    compiler fails to read it, and the subset build passes it on unchanged.
+    """
     found = {}
     if corpus == "laws":
         detail = cache / "detail"
         if not detail.is_dir():
             raise EnforcementUpdateError("Law detail cache is missing")
-        for name in _compiler_files(detail, "xml"):
+        for name in _compiler_names(detail, "xml"):
             found["detail/" + name] = detail / name
-        return found
-    for name in _compiler_files(cache, "xml"):
-        found[name] = cache / name
-    retired = cache / "retired"
-    if retired.is_dir():
-        for name in _compiler_files(retired, "xml"):
-            found["retired/" + name] = retired / name
+    else:
+        for name in _compiler_names(cache, "xml"):
+            found[name] = cache / name
+        retired = cache / "retired"
+        if retired.is_dir():
+            for name in _compiler_names(retired, "xml"):
+                found["retired/" + name] = retired / name
+        elif retired.exists():
+            found["retired"] = retired
+    for name in found:
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError:
+            # The date index records source paths as UTF-8 text with lossy replacement, so it
+            # cannot identify this file. The laws compiler fails on such a name.
+            raise EnforcementUpdateError("A cache entry name is not valid UTF-8") from None
     return found
 
 
@@ -333,13 +419,20 @@ class SourceDigests:
         self.hashed = 0
 
     def digest(self, source: str, path: Path) -> str:
-        stat = path.stat()
+        try:
+            info = os.stat(path)
+        except OSError:
+            info = None
+        if info is None or not stat.S_ISREG(info.st_mode):
+            value = _fingerprint(path)
+            self.fresh[source] = [None, None, None, None, value]
+            return value
         known = self.memo.get(source)
-        fields = [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino]
+        fields = [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino]
         if known and known[:4] == fields:
             value = known[4]
         else:
-            value = _file_sha256(path)
+            value = _fingerprint(path)
             self.hashed += 1
         self.fresh[source] = [*fields, value]
         return value
@@ -408,15 +501,17 @@ def _subset_cache(corpus: str, cache: Path, sources: dict, root: Path) -> Path:
     subset = root / "cache"
     (subset / ("detail" if corpus == "laws" else "")).mkdir(parents=True, exist_ok=True)
     if corpus == "laws" and (cache / "history").is_dir():
-        os.symlink((cache / "history").resolve(), subset / "history")
+        os.symlink(os.path.abspath(cache / "history"), subset / "history")
     for source, path in sources.items():
         target = subset / source
         target.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(Path(path).resolve(), target)
+        # A link to the cache entry itself keeps its file type, so the compiler sees the same entry.
+        os.symlink(os.path.abspath(path), target)
     return subset
 
 
-def compile_subset(options, sources: dict, root: Path, allow_empty: bool = False) -> Build | None:
+def compile_subset(options, sources: dict, root: Path) -> Build:
+    """Run the compiler on a subset cache. Any nonzero exit code refuses the update."""
     subset = _subset_cache(options.corpus, options.cache, sources, root)
     output, manifest = root / "out.git", root / "manifest.json"
     command = [str(options.compiler), str(subset), "-o", str(output), "--manifest", str(manifest),
@@ -426,8 +521,6 @@ def compile_subset(options, sources: dict, root: Path, allow_empty: bool = False
     result = subprocess.run(command, capture_output=True)
     (root / "compiler.stderr").write_bytes(result.stderr)
     if result.returncode:
-        if allow_empty and b"no valid XML entries" in result.stderr:
-            return None
         raise EnforcementUpdateError("Compiler subset build failed")
     git = Git(output)
     head = git.text("rev-parse", MAIN)
@@ -524,10 +617,8 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
         by_identity[key[0]][source] = options.sources[source]
 
     copied = set()
-    build = compile_subset(options, _with_copies(options, base, new_sources, copied), work / "subset-0",
-                           allow_empty=True)
-    if build is None:
-        return None
+    first = _with_copies(options, base, new_sources, copied)
+    build = compile_subset(options, {**first, **_anchor(options, base, first)}, work / "subset-0")
     seen = (set(), set(), set())
     for round_number in range(1, 6):
         new = {key for key in build.index.events if key[2] in new_sources}
@@ -953,12 +1044,11 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
         if history_files != state.get("history_files"):
             # The state has no history digests until the first run after adoption, so that run
             # also lets the compiler parse the history.
-            _check_history(options, run_dir / "history-check")
+            _check_history(options, base, run_dir / "history-check")
         history = _laws_history(options.cache)
-        published = {key[1] for key in base.revisions}
-        for mst in published:
-            if state["history"].get(mst) != history.get(mst):
-                raise EnforcementUpdateError(f"Law history changed for a published revision: {mst}")
+        changed = {key[1] for key in base.revisions if state["history"].get(key[1]) != history.get(key[1])}
+        if changed:
+            _check_published_history(options, base, changed, run_dir / "history-revisions")
     plan = plan_update(options, base, new_sources, run_dir) if new_sources else None
     used = {key[2] for key in plan.new} if plan else set()
     for source in new_sources:

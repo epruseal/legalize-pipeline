@@ -542,7 +542,8 @@ def test_pack_publication_keeps_existing_files(root, monkeypatch):
     def plant(pack_dir, destination):
         for path in pack_dir.iterdir():
             planted[destination / ('tmp-' + path.name)] = b'other writer ' + path.name.encode()
-        planted[destination / 'tmp-enforcement-other'] = b'other writer'
+            planted[destination / ('tmp_' + path.name)] = b'other writer ' + path.name.encode()
+        planted[destination / 'tmp_enforcement_other'] = b'other writer'
         for path, data in planted.items():
             path.write_bytes(data)
         return original(pack_dir, destination)
@@ -550,7 +551,7 @@ def test_pack_publication_keeps_existing_files(root, monkeypatch):
     monkeypatch.setattr(enforcement_update, '_copy_packs', plant)
     update(options(root, 'laws', repo, cache, manifest))
     assert planted and all(path.read_bytes() == data for path, data in planted.items())
-    assert not [path for path in pack.iterdir() if path.name.startswith('tmp-') and path not in planted]
+    assert not [path for path in pack.iterdir() if path.name.startswith(('tmp-', 'tmp_')) and path not in planted]
     assert_same_as_full(root, 'laws', repo, {**LAWS, **LAW_CASES['insert_before_future_commit']}, 'full')
 
 
@@ -632,7 +633,7 @@ def test_source_listing_follows_the_compiler_extension_rule(root):
     assert (stats['new_sources'], stats['ignored_sources']) == (0, 0)
     (cache / 'detail' / '.xml').unlink()
     (cache / 'detail' / '998.xml').mkdir()
-    refused(root, 'laws', repo, cache, 'not a file')
+    refused(root, 'laws', repo, cache, 'Compiler subset build failed')
 
 
 def test_copy_packs_order_mode_fsync_and_prefix(tmp_path, monkeypatch):

@@ -388,19 +388,42 @@ python -m core.enforcement_update --corpus laws \
 
 다음 입력은 저장소를 바꾸기 전에 거부합니다. compiler 전체 재빌드 뒤 다시 인수합니다.
 
-- 게시된 원천의 바이트 변경이나 삭제, 법령 `history/*.json`에서 게시된 MST의 제개정구분 변경
-- compiler가 파싱하지 못하는 법령 `history/*.json`. history 파일의 sha256이 상태 ref와 다르면 빈 detail과 실제 history로 compiler를 한 번 실행해 compiler의 판단을 따릅니다. 인수 뒤 첫 실행도 이 검사를 합니다.
-- 확장자가 `.xml`(행정규칙과 법령 원천) 또는 `.json`(history)인 디렉터리. compiler는 이름의 확장자로 원천을 고르고 읽기에서 실패합니다.
+- 게시된 원천의 바이트 변경, 종류 변경, 삭제
+- 법령 `history/*.json`의 게시 MST 표지 변경 가운데 compiler 결과를 바꾸는 변경. 해당 신원을 compiler로 다시 빌드해 판본 요약이 같으면 받아들입니다.
 - 새 원천 때문에 기존 판본의 경로, 본문, 날짜, 상태, 근거가 바뀌는 입력(계통 이름 변경, 경로 선점 변화, 다음 판본에 따른 해석 변화)
 - 새 현행 행정규칙 파일이 게시된 `retired/` 사본과 이름이 같은 입력
 - 날짜 미정(`undated`) 사본이 있는데 새 판본이 전체 첫 사건일을 앞당기는 입력, 사건일이 없는 새 판본
+- 이름이 UTF-8이 아닌 원천. date-index는 원천 경로를 손실 치환한 UTF-8로 적으므로 파일을 식별할 수 없습니다. 행정규칙 compiler는 이 이름을 받지만 증분은 거부하는 유일한 예외입니다(법령 compiler는 실패).
+- compiler가 실패하는 모든 입력
 - 첨부 ON 기준본(#22), 다른 binary sha256, 바뀐 LLM 원장, 상태 ref와 다른 `main`, bare가 아닌 저장소
 
-파싱하지 못하는 새 원천은 corpus마다 다르게 처리합니다. compiler 전체 빌드의 동작과 같습니다.
+### 캐시 입력 경계
 
-- 법령 `detail/*.xml`: compiler 전체 빌드는 그 파일을 건너뜁니다. 증분도 상태 ref에 digest로 기록하고, 바뀌기 전까지 다시 빌드하지 않습니다.
-- 행정규칙 현행 원천(`*.xml`)과 가려지지 않은 `retired/*.xml`: compiler 전체 빌드가 실패합니다. 증분도 부분 빌드 실패로 거부하고 저장소를 바꾸지 않습니다.
-- 행정규칙 `retired/*.xml` 사본이 같은 이름의 현행 원천에 가려지면 compiler가 그 사본을 처리합니다. 증분은 부분 빌드에 같은 이름의 현행 원천과 그 신원을 함께 넣고 판단을 compiler에 맡깁니다. 같은 날 다른 새 원천이 와도 같습니다.
+pipeline은 캐시 항목을 compiler가 받을지 스스로 판단하지 않습니다. compiler가 나열하는 항목을 같은 규칙으로 나열하고, 항목마다 지문(일반 파일은 sha256, 그 밖은 `kind:` 표지)을 두어 변경만 감지합니다. 새 항목이나 바뀐 항목은 같은 파일 종류를 유지하는 링크로 부분 빌드에 그대로 넘기고, compiler 종료 코드로만 판단합니다. 진단 문자열은 읽지 않습니다. 모든 부분 빌드와 history 검사에는 게시된 원천 하나(앵커)를 넣어, 입력이 정상일 때 빌드가 성공으로 끝나게 합니다.
+
+| 지점 | 코드 | 분류 | 내용 |
+|---|---|---|---|
+| 법령 `detail` 폴더 | `list_sources` | 계약 일치 | compiler는 `is_dir()`이 거짓이면 실패합니다. 증분도 거부합니다. |
+| 원천 이름 선택 | `_compiler_names` | 계약 일치 | Rust `Path::extension`과 Python `Path.suffix`가 같은 이름을 고릅니다(`.xml`, `..xml`, 대문자 확장자, 끝 점). 파일 종류는 보지 않습니다. |
+| 원천 항목의 종류와 내용 | `_fingerprint`, `_subset_cache` | compiler 판단 | 폴더, 끊긴 링크, 읽을 수 없는 파일, 빈 파일, 파싱 불가 파일을 그대로 넘깁니다. |
+| 행정규칙 가림 | `_with_copies` | compiler 판단 | 같은 이름의 현행 원천과 `retired/` 사본, 그 신원을 함께 넘깁니다. |
+| 행정규칙 `retired` 항목 | `list_sources` | compiler 판단 | 폴더면 안을 나열합니다. 존재하지만(링크를 따름) 폴더가 아니면 원천 `retired`로 넘깁니다. 존재하지 않으면 없는 것으로 봅니다. compiler `exists()`와 같습니다. |
+| 원천 이름의 UTF-8 여부 | `list_sources` | 계약 일치(예외) | date-index가 이름을 손실 치환하므로 거부합니다. |
+| 법령 `history` 폴더 | `_history_files` | 계약 일치 | compiler는 `is_dir()`이 거짓이면 history가 없는 것으로 봅니다. 증분도 같습니다. |
+| history 항목의 종류와 내용 | `_history_files`, `_check_history` | compiler 판단 | 항목 지문이 상태 ref와 다르면(인수 뒤 첫 실행 포함) 앵커와 실제 history 폴더로 compiler를 실행합니다. 이름은 이스케이프해 상태에 둡니다. |
+| history 값 읽기 | `_laws_history` | 계약 일치 | compiler가 받은 뒤에만 읽습니다. serde가 받는 두 형식(객체, 필드 순서 배열과 기본값)을 같은 값으로 읽습니다. |
+| 게시 판본의 history 표지 | `_check_published_history` | compiler 판단 | 해당 신원을 다시 빌드해 판본 요약이 같으면 받아들입니다. |
+| 빈 입력 판정 | `_anchor` | compiler 판단 | 진단 문자열 대조를 없앴습니다. 앵커가 있으므로 종료 코드 0이 유일한 성공 신호입니다. |
+| LLM 원장 | `_ledger_digest` | 변경 감지 | sha256이 상태와 다르면 거부합니다(다시 인수). |
+| manifest, date-index | `adopt`, `read_index` | compiler 출력 | 엄격한 형식과 왕복 검사를 합니다. |
+
+차등 시험 `tests/test_core/test_enforcement_boundary.py`는 위 지점마다 형식 변형을 만들어, 같은 캐시에서 compiler 전체 빌드와 증분의 수용 여부가 같은지 실제 binary로 대조합니다. 수용하면 이력이 같고, 거부하면 저장소와 상태 ref가 그대로입니다. 전체 빌드가 받는 입력을 증분이 거부하는 경우는 위 정책 거부(전체 빌드가 기존 판본을 실제로 바꿀 때)와 UTF-8 이름 예외뿐입니다.
+
+결과로 본 처리 예:
+
+- 법령 파싱 불가 새 원천: compiler가 건너뜁니다. 증분은 지문을 상태 ref에 기록하고, 바뀌기 전까지 다시 빌드하지 않습니다.
+- 행정규칙 현행 원천과 가려지지 않은 `retired/*.xml`의 파싱 불가, 폴더: compiler가 실패합니다. 증분도 거부합니다.
+- 가려진 `retired/*.xml`의 파싱 불가, 폴더, 끊긴 링크: compiler가 건너뜁니다. 증분도 받아들입니다.
 
 `--compiler-attachments`는 운영자 선언입니다. 저장소에서 첨부 ON 여부를 감지하지 않으므로 기준본 빌드에 쓴 값을 그대로 줍니다.
 
