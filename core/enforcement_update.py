@@ -302,21 +302,11 @@ def check_input_domain(corpus: str, cache: Path) -> None:
 
 
 def _fingerprint(path: Path) -> str:
-    """Return the SHA-256 of a regular file, or a ``kind:`` marker for any other entry.
+    """Return the SHA-256 of a source file, or a ``kind:unreadable`` marker.
 
-    The compiler reads each listed entry as a file. A folder, a broken link, a special file or
-    an unreadable file gets a marker. The marker only detects a change; the compiler run decides.
+    ``check_input_domain`` admits only regular source files. A file that cannot be read gets the
+    marker. The marker only detects a change; the compiler run decides.
     """
-    try:
-        mode = os.stat(path).st_mode
-    except FileNotFoundError:
-        return "kind:missing-target"
-    except OSError:
-        return "kind:unreadable"
-    if stat.S_ISDIR(mode):
-        return "kind:directory"
-    if not stat.S_ISREG(mode):
-        return "kind:special"
     try:
         return _file_sha256(path)
     except OSError:
@@ -357,13 +347,17 @@ def _laws_history(cache: Path) -> dict:
         try:
             # serde does not check the text or the number size of fields that it ignores.
             raw = (directory / name).read_bytes().decode("utf-8", "surrogateescape")
-            entries = json.loads(raw, parse_int=str, parse_float=str)
+            entries = json.loads(raw, parse_int=str)
             for entry in entries:
                 if isinstance(entry, dict):
                     mst, amendment = entry["법령일련번호"], entry.get("제개정구분명", "")
                 else:
                     mst, amendment = entry[0], entry[1] if len(entry) > 1 else ""
                 amendments[mst] = amendment
+        except RecursionError as exc:
+            # Policy refusal: the Python JSON reader has a nesting limit and serde has none for
+            # ignored values. The fetchers do not write such files.
+            raise EnforcementUpdateError("Law history nesting exceeds the reader limit") from exc
         except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
             raise EnforcementUpdateError("Cannot read law history cache") from exc
     return amendments
@@ -456,7 +450,7 @@ class SourceDigests:
             info = os.stat(path)
         except OSError:
             info = None
-        if info is None or not stat.S_ISREG(info.st_mode):
+        if info is None:
             value = _fingerprint(path)
             self.fresh[source] = [None, None, None, None, value]
             return value
@@ -572,6 +566,10 @@ def _directory(corpus: str, path: str) -> str:
     return path.rsplit("/", 1 if corpus == "laws" else 2)[0]
 
 
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
 def _without_commits(revision: dict) -> dict:
     """Return the revision summary without the body commit SHA; ranks and paths stay."""
     value = json.loads(json.dumps(revision))
@@ -663,6 +661,16 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     by_tie = defaultdict(set)
     for key, tie in base.ties.items():
         by_tie[tie].add(key[0])
+    # Git cannot hold a file and a folder at one path. A new path that has a published file as an
+    # ancestor, or that is an ancestor of a published file, makes the compiler fail. Identities
+    # on both sides of such a pair join the subset, so the subset build meets the same conflict.
+    by_path, by_ancestor = defaultdict(set), defaultdict(set)
+    for identity, paths in base.paths.items():
+        for path in paths:
+            by_path[path].add(identity)
+            parts = path.split("/")
+            for end in range(1, len(parts)):
+                by_ancestor["/".join(parts[:end])].add(identity)
     by_identity = defaultdict(dict)
     for source, key in base.sources.items():
         by_identity[key[0]][source] = options.sources[source]
@@ -671,19 +679,25 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     first = _with_copies(options, base, new_sources, copied)
     build = compile_subset(options, {**_anchor(options, base), **first}, work / "subset-0")
     seen = (set(), set(), set())
-    for round_number in range(1, 6):
+    # A round that does not converge either adds a member identity, or compiles the same input
+    # again and converges in the next round. Thus the identity count bounds the rounds.
+    for round_number in range(1, len(base.paths) + len(new_sources) + 3):
         new = {key for key in build.index.events if key[2] in new_sources}
         identities = {key[0] for key in new} | copied
-        directories = {_directory(corpus, path) for identity in identities
-                       for path in build.index.paths[identity] | base.paths.get(identity, set())}
+        paths = {path for identity in identities
+                 for path in build.index.paths[identity] | base.paths.get(identity, set())}
+        directories = {_directory(corpus, path) for path in paths}
+        conflicts = {identity for path in paths for identity in by_ancestor[path]}
+        conflicts |= {identity for path in paths for end in range(1, path.count("/") + 1)
+                      for identity in by_path[path.rsplit("/", end)[0]]}
         dates = {(kind, build.index.events[key][position]) for key in new
                  for position, kind in ((0, "e"), (1, "p")) if build.index.events[key][position] is not None}
         dates |= {("tie", build.index.ties[key]) for key in new}
         if not new:
             return None
-        if identities <= seen[0] and directories <= seen[1] and dates <= seen[2]:
+        if identities | conflicts <= seen[0] and directories <= seen[1] and dates <= seen[2]:
             break
-        seen = (identities | seen[0], directories | seen[1], dates | seen[2])
+        seen = (identities | conflicts | seen[0], directories | seen[1], dates | seen[2])
         strict = seen[0] | {identity for directory in seen[1] for identity in by_directory[directory]}
         members = strict | {identity for date in seen[2]
                             for identity in (by_tie[date[1]] if date[0] == "tie" else by_date[date])}
@@ -916,7 +930,7 @@ def adopt(options, git: Git, head: str) -> dict:
     try:
         raw = Path(options.compiler_manifest).read_bytes()
         value = json.loads(raw)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise EnforcementUpdateError("Cannot read compiler manifest") from exc
     index = value.get("date_index") if isinstance(value, dict) else None
     if (not isinstance(index, dict) or value.get("schema_version") != 1 or value.get("output_kind") != "bare"
@@ -940,7 +954,8 @@ def adopt(options, git: Git, head: str) -> dict:
     if len(declared) != len(items) or set(declared) != set(current.revisions):
         raise EnforcementUpdateError("Compiler manifest revisions differ from the repository date index")
     for key, item in declared.items():
-        if _without_commits(item) != _without_commits(current.revisions[key]):
+        # JSON text comparison keeps the types apart: Python treats ``0 == False`` as true.
+        if _canonical(_without_commits(item)) != _canonical(_without_commits(current.revisions[key])):
             raise EnforcementUpdateError("Compiler manifest revision differs from the repository date index")
     return {
         "schema_version": STATE_SCHEMA, "corpus": options.corpus, "basis": "enforcement",
@@ -1093,10 +1108,6 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
                 raise EnforcementUpdateError(f"A published source changed: {source}")
         elif ignored.get(source) != digest:
             new_sources[source] = path
-    if options.corpus == "admrules":
-        for source in new_sources:
-            if not source.startswith("retired/") and "retired/" + source in base.sources:
-                raise EnforcementUpdateError("A new active source shadows a published retired source")
     history, history_files = state.get("history", {}), state.get("history_files", {})
     if options.corpus == "laws":
         history_files = _history_files(options.cache)

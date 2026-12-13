@@ -366,12 +366,14 @@ def test_admrules_refuses_undated_first_event(root):
     assert_same_as_full(root, 'admrules', repo, {**undated, **RULE_CASES['insert_before_future_commit']}, 'full')
 
 
-def test_admrules_refuses_new_active_copy_of_retired_source(root):
+def test_admrules_new_active_copy_with_the_bytes_of_a_retired_source_is_refused(root):
+    # The full build turns the published retired copy into a shadowed copy of the new active file,
+    # so the published revision moves to another source. The compiler comparison refuses it.
     sources = {**RULES, 'retired/2001': RULES['2001']}
     del sources['2001']
     repo, cache = adopted(root, 'admrules', sources)
     add(cache, 'admrules', {'2001': RULES['2001']})
-    refused(root, 'admrules', repo, cache, 'shadows a published retired source')
+    refused(root, 'admrules', repo, cache, 'A new source changes an existing revision')
 
 
 def ledger_dir(root, model='fixture-model'):
@@ -693,12 +695,22 @@ def change_rank(items):
     occurrence['enforcement_rank'] = occurrence['enforcement_rank'] + 100
 
 
+def change_rank_to_boolean(items):
+    for item in items:
+        for occurrence in item['occurrences']:
+            if occurrence.get('enforcement_rank') == 0:
+                occurrence['enforcement_rank'] = False
+                return
+    raise AssertionError('no occurrence with rank 0')
+
+
 def change_path(items):
     items[0]['canonical_path'] = items[0]['canonical_path'] + '.other'
 
 
-@pytest.mark.parametrize('change', [lambda items: items.append(dict(items[0])), change_rank, change_path],
-                         ids=['duplicate_revision', 'changed_rank', 'changed_path'])
+@pytest.mark.parametrize('change', [lambda items: items.append(dict(items[0])), change_rank, change_rank_to_boolean,
+                                    change_path],
+                         ids=['duplicate_revision', 'changed_rank', 'boolean_rank', 'changed_path'])
 def test_adoption_compares_manifest_revisions_with_the_date_index(root, change):
     repo, manifest, cache = baseline(root, 'laws', LAWS)
     edited_manifest(manifest, change)

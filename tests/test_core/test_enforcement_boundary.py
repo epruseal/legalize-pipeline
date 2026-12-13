@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import unicodedata
 
 import pytest
 
@@ -31,10 +32,15 @@ NEW_LAW = law('000021', '경계법', '999', '20261202', '20261218', '경계 본�
 NEW_RULE = rule('R7', '7001', '경계 지침', '20261202', '20261218', '경계 본문', ministry='법무부')
 HTML = b'<html>error</html>'
 POLICY = ('A published source changed', 'missing from the cache', 'changes the existing revision',
-          'shadows a published retired source', 'Law history changed for a published revision',
+          'Law history changed for a published revision',
           'A new source changes an existing revision', 'An existing source changes its revision copy',
           'A new source removes an existing revision')
 ORDER_POLICY = 'Subset order differs from the baseline date group'
+# Event-date refusals: the full build puts the preservation commit of undated copies elsewhere, so
+# it changes the commit SHAs of existing revisions.
+EVENT_POLICY = ('A new source has no event date', 'A new source moves the first event date of undated copies')
+# The Python JSON reader has a nesting limit; serde has none for ignored values.
+NESTING_POLICY = 'Law history nesting exceeds the reader limit'
 COMPILER_REFUSALS = ('Compiler subset build failed', 'The compiler refuses the law history cache')
 DOMAIN_REFUSAL = 'Unsupported cache input'
 
@@ -175,6 +181,15 @@ LAW_CASES = {
     'new_copy_of_published_bytes': lambda c: write(c / 'detail/999.xml', LAWS['601']),
     'new_source_without_publication_date': lambda c: write(
         c / 'detail/999.xml', law('000021', '경계법', '999', '', '20270101', '경계 본문')),
+    'history_deep_nesting_in_unknown_field': lambda c: history(
+        c, 'n.json', '[{"법령일련번호": "999", "x": ' + '[' * 12000 + ']' * 12000 + '}]'),
+    'new_undated_revision': lambda c: write(c / 'detail/999.xml', law('000040', '미정법', '999', '', '', '미정 본문')),
+    'new_name_in_nfd_of_published_name': lambda c: write(
+        c / 'detail/999.xml', law('000041', unicodedata.normalize('NFD', '나법'), '999', '20261202', '20261218', 'NFD 본문')),
+    'new_name_differs_only_in_case': lambda c: write(c / 'detail/999.xml', law('000042', 'Abc법', '999', '20261202',
+                                                                              '20261218', '대소문자 본문')),
+    'new_path_under_a_published_file': lambda c: write(
+        c / 'detail/999.xml', law('000043', '나법/법률.md/별표', '999', '20261202', '20261218', '조상 본문')),
     'history_with_new_source': lambda c: (write(c / 'detail/999.xml', NEW_LAW),
                                          history(c, 'n.json', [['999', '제정']])),
     'history_bad_with_new_source': lambda c: (write(c / 'detail/999.xml', NEW_LAW),
@@ -206,6 +221,10 @@ RULE_CASES = {
     'retired_shadowed_same_copy': lambda c: write(c / 'retired/1001.xml', RULES['1001']),
     'retired_nested_folder': lambda c: folder(c / 'retired/sub', ('7001.xml', HTML)),
     'retired_shadowed_with_unrelated_source': lambda c: (write(c / 'retired/2001.xml', HTML), write(c / '7001.xml', NEW_RULE)),
+    'new_undated_revision': lambda c: write(
+        c / '6001.xml', rule('R6', '6001', '미정 지침', '00000000', '99991231', '내용', ministry='법무부')),
+    'new_name_in_nfd_of_published_name': lambda c: write(
+        c / '7006.xml', rule('R8', '7006', unicodedata.normalize('NFD', '나 지침'), '20261202', '20261218', 'NFD 본문')),
     'socket_named_xml': lambda c: unix_socket(c / '7005.xml'),
     'retired_link_with_other_name': lambda c: link(c / 'retired/notes', c / '2001.xml'),
     'retired_unreadable': lambda c: folder(c / 'retired') or (c / 'retired').chmod(0o300),
@@ -262,6 +281,12 @@ def existing_order_changed(repo, full, corpus):
                for before, after in zip(orders[0], orders[1]))
 
 
+def existing_commits_changed(repo, full):
+    """Return True when the full build lacks a commit SHA of the baseline history."""
+    before = {line.split()[0] for line in history_log(repo).splitlines()}
+    return not before <= {line.split()[0] for line in history_log(full).splitlines()}
+
+
 def record(entry):
     path = os.environ.get('LEGALIZE_BOUNDARY_LOG')
     if path:
@@ -301,22 +326,26 @@ def compare(root, repo, cache, corpus, case):
         record(entry)
         assert outcome == 'refused' and message.startswith(DOMAIN_REFUSAL) and entry['repository_unchanged']
         assert not list((root / 'work').glob('run-*'))
-        return
+        return entry
     if outcome == 'accepted':
         entry['same_history'] = full.returncode == 0 and history_log(repo) == history_log(full_dir)
         record(entry)
         assert entry['same_history']
-        return
+        return entry
     if full.returncode == 0:
-        entry['policy_refusal'] = (any(text in message for text in POLICY)
-                                   and existing_revision_changed(repo, full_dir, corpus)) or \
-            (message == ORDER_POLICY and existing_order_changed(repo, full_dir, corpus))
+        entry['policy_refusal'] = (
+            (any(text in message for text in POLICY) and existing_revision_changed(repo, full_dir, corpus))
+            or (message == ORDER_POLICY and existing_order_changed(repo, full_dir, corpus))
+            or (message in EVENT_POLICY and existing_commits_changed(repo, full_dir))
+            or message == NESTING_POLICY)
     record(entry)
     assert entry['repository_unchanged']
     assert full.returncode != 0 or entry['policy_refusal']
     # Inside the domain, a refusal comes from a compiler run or a policy, never from the domain check.
-    assert message in COMPILER_REFUSALS or message == ORDER_POLICY or any(text in message for text in POLICY)
+    assert (message in COMPILER_REFUSALS or message in (ORDER_POLICY, NESTING_POLICY, *EVENT_POLICY)
+            or any(text in message for text in POLICY))
     assert not list((root / 'work').glob('run-*'))
+    return entry
 
 
 SEQUENCES = {
@@ -350,3 +379,82 @@ def test_second_day_change_of_an_accepted_entry_matches_the_compiler(root, corpu
     second(cache)
     compare(root, repo, cache, corpus, case)
 
+
+
+def test_new_file_at_an_ancestor_of_a_published_path_is_refused_like_the_full_build(root):
+    # The baseline holds kr/차법/법률.md/법률.md. A new law at kr/차법/법률.md needs a file where a
+    # folder is, so the full build fails. The update must refuse without a change.
+    repo, manifest, cache = baseline(root, 'laws', {**LAWS, '901': law('000044', '차법/법률.md', '901', '20200110',
+                                                                       '20200210', '자손 본문')}, history=HISTORY)
+    update(options(root, 'laws', repo, cache, manifest))
+    write(cache / 'detail/999.xml', law('000045', '차법', '999', '20261202', '20261218', '조상 본문'))
+    entry = compare(root, repo, cache, 'laws', 'new_file_at_an_ancestor_of_a_published_path')
+    assert entry['full_exit'] != 0 and entry['incremental'] == 'refused'
+
+
+def test_new_path_under_a_published_file_is_refused_like_the_full_build(root):
+    repo, cache = adopt(root, 'laws')
+    LAW_CASES['new_path_under_a_published_file'](cache)
+    entry = compare(root, repo, cache, 'laws', 'new_path_under_a_published_file')
+    assert entry['full_exit'] != 0 and entry['incremental'] == 'refused'
+
+
+# An admrules fetch run archives a withdrawn rule to retired/ (admrules.cache.prune_details). A
+# later refresh fetch writes the same serial at the cache root (put_detail), and the archived copy
+# stays. The baseline holds the archived copy only.
+RETIRED = rule('RA', '2001', '같은 지침', '20200115', '20200301', 'A 본문')
+REFETCH = {
+    'same_bytes': (RETIRED, 'refused'),
+    'other_bytes_same_identity': (rule('RA', '2001', '같은 지침', '20200115', '20200301', 'A 본문 변경'), 'accepted'),
+    'other_identity': (rule('R9', '2001', '새 지침', '20261202', '20261218', '새 본문', ministry='법무부'), 'accepted'),
+    'moves_the_path_claim': (rule('RC', '2001', '다른 지침', '20261202', '20261218', 'C 본문', ministry='법무부'), 'refused'),
+}
+
+
+@pytest.mark.parametrize('case', sorted(REFETCH))
+def test_admrules_refetch_of_an_archived_serial_matches_the_compiler(root, monkeypatch, case):
+    from admrules import cache as admrule_cache
+    sources = {'1001': RULES['1001'], '1003': RULES['1003'], 'retired/2001': RETIRED}
+    if case == 'moves_the_path_claim':
+        sources['3001'] = rule('RB', '3001', '같은 지침', '20200601', '20200701', 'B 본문')
+    repo, manifest, cache = baseline(root, 'admrules', sources)
+    update(options(root, 'admrules', repo, cache, manifest))
+    monkeypatch.setattr(admrule_cache, 'CACHE_DIR', cache)
+    raw, expected = REFETCH[case]
+    admrule_cache.put_detail('2001', raw)
+    assert admrule_cache.prune_details({'1001', '1003', '2001', '3001'}) == []
+    entry = compare(root, repo, cache, 'admrules', 'refetch_' + case)
+    assert entry['incremental'] == expected and entry['full_exit'] == 0
+
+
+MINISTRIES = ['행정안전부', '법무부', '국토교통부', '환경부', '교육부', '국방부']
+
+
+def copy_chain(pairs):
+    """Return same-name active and retired copies of other identities that link directories."""
+    sources = {}
+    for index in range(pairs):
+        serial = str(8101 + 100 * index)
+        sources[serial] = rule(f'B{index}', serial, f'B{index} 지침', f'2019{index + 1:02d}01',
+                               f'2019{index + 1:02d}15', f'B{index} 본문', ministry=MINISTRIES[index])
+        sources['retired/' + serial] = rule(f'C{index}', serial, f'C{index} 지침', f'2018{index + 1:02d}01',
+                                            f'2018{index + 1:02d}15', f'C{index} 본문', ministry=MINISTRIES[index + 1])
+    return sources
+
+
+@pytest.mark.parametrize('pairs', [2, 5])
+def test_admrules_subset_range_reaches_a_fixed_point(root, pairs):
+    repo, manifest, cache = baseline(root, 'admrules', {**RULES, **copy_chain(pairs)})
+    update(options(root, 'admrules', repo, cache, manifest))
+    write(cache / '9001.xml', rule('RN', '9001', '새 지침', '20261202', '20261218', '새 본문'))
+    entry = compare(root, repo, cache, 'admrules', f'copy_chain_{pairs}')
+    assert entry['incremental'] == 'accepted'
+
+
+def test_laws_tie_with_a_published_non_numeric_number(root):
+    sources = {**LAWS, '8601': law('000030', '사법', 'abc', '20200111', '20200401', 'x 본문1')}
+    repo, manifest, cache = baseline(root, 'laws', sources, history=HISTORY)
+    update(options(root, 'laws', repo, cache, manifest))
+    write(cache / 'detail/999.xml', law('000031', '사법', '999', '20200111', '20261218', 'y 본문'))
+    entry = compare(root, repo, cache, 'laws', 'tie_published_non_numeric')
+    assert entry['full_exit'] == 101 and entry['incremental'] == 'refused'

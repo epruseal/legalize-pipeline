@@ -379,7 +379,7 @@ python -m core.enforcement_update --corpus laws \
 
 1. 첫 실행은 manifest를 검사합니다. 대상은 `output_kind=bare`, `commit_date_basis=enforcement`, dataset, build HEAD와 `main`의 일치, date-index schema(LLM 원장이 있으면 2), LLM 원장 sha256, 사본별 revision의 전량 일치입니다. manifest 전체를 한 번 메모리에 읽습니다.
 2. HEAD의 `.legalize/date-index/` 파일에서 원천 경로별 신원, `copy_id`(원천 XML sha256)와 전역 순번을 읽습니다. 캐시와 대조해 새 원천만 고릅니다. 원천 digest는 작업 폴더의 memo(`source-digests-{corpus}.json`)에서 재사용합니다. 크기, 수정 시각, 변경 시각(ctime), inode가 모두 memo와 같은 파일만 재사용하고 나머지는 다시 해시합니다. 수정 시각을 되돌려도 쓰기는 ctime을 바꾸므로 바이트 변경을 놓치지 않습니다. memo가 없으면 전량을 해시합니다. 실행 결과의 `hashed_sources`가 해시한 파일 수입니다.
-3. 새 원천의 식별자, 같은 경로 디렉터리(법령 `kr/{그룹}`, 행정규칙 `{기관}/{종류}`)의 식별자, 같은 시행일 또는 공포일 묶음의 식별자, compiler 정렬 키(원문 공포일 문자열과 이름)가 같은 식별자를 모아 같은 compiler로 부분 빌드합니다. 범위가 넓어지면 다시 빌드하고, 수렴하지 않으면 거부합니다.
+3. 새 원천의 식별자, 같은 경로 디렉터리(법령 `kr/{그룹}`, 행정규칙 `{기관}/{종류}`)의 식별자, 같은 시행일 또는 공포일 묶음의 식별자, compiler 정렬 키(원문 공포일 문자열과 이름)가 같은 식별자, 새 경로의 상위 경로에 게시 파일이 있거나 새 경로 아래에 게시 파일이 있는 식별자를 모아 같은 compiler로 부분 빌드합니다. 범위가 넓어지면 고정점까지 다시 빌드합니다. 반복 상한은 신원 수에서 정하며, 넘으면 거부합니다.
 4. 부분 빌드의 기존 판본 결과가 기준본과 같아야 합니다. 묶음 안 순서는 부분 빌드에서 가져오고 기존 판본끼리의 순서도 대조합니다.
 5. 새 판본 자리와 순번이 바뀌는 기존 판본 가운데 가장 이른 시행일부터 이력을 `git fast-import`로 다시 만듭니다. 새 원천이 있는 식별자는 부분 빌드의 커밋과 date-index 파일을 씁니다. 다른 식별자는 기존 커밋을 옮기고 date-index의 순번과 `commit_sha`만 다시 계산합니다.
 6. 실행마다 작업 폴더 안에 새 `run-*` 임시 폴더를 만들고, 부분 빌드와 임시 bare를 그 안에만 둡니다. 실행이 끝나면 성공과 거부 모두 그 폴더만 지웁니다. 작업 폴더의 다른 파일은 지우지 않습니다. 강제 종료된 실행의 `run-*` 폴더는 남으므로 운영자가 확인하고 지웁니다. pack은 대상 `objects/pack`에 `mkstemp`로 만든 `tmp_` 임시 파일에 복사하고 fsync한 뒤 hard link로 최종 이름을 붙입니다. 이미 있는 파일은 덮어쓰지 않고, 폴더도 fsync한 뒤 ref를 바꿉니다. 대상 파일시스템은 hard link를 지원해야 하며, 지원하지 않으면 거부합니다. 강제 종료로 남은 `tmp_` 파일은 `git prune`이 지웁니다. 임시 bare에서 후보를 만들고, 객체 pack을 옮긴 뒤 `update-ref --stdin` 트랜잭션 하나로 `refs/heads/main`(이전 SHA 대조), 보존 ref `refs/legalize/enforcement-previous/<이전 SHA>`, 상태 ref `refs/legalize/enforcement-state`를 함께 바꿉니다.
@@ -392,8 +392,8 @@ python -m core.enforcement_update --corpus laws \
 - 게시된 원천의 바이트 변경, 종류 변경, 삭제
 - 법령 `history/*.json`의 게시 MST 표지 변경 가운데 compiler 결과를 바꾸는 변경. 해당 신원을 compiler로 다시 빌드해 판본 요약이 같으면 받아들입니다.
 - 새 원천 때문에 기존 판본의 경로, 본문, 날짜, 상태, 근거가 바뀌는 입력(계통 이름 변경, 경로 선점 변화, 다음 판본에 따른 해석 변화)
-- 새 현행 행정규칙 파일이 게시된 `retired/` 사본과 이름이 같은 입력
-- 날짜 미정(`undated`) 사본이 있는데 새 판본이 전체 첫 사건일을 앞당기는 입력, 사건일이 없는 새 판본
+- 날짜 미정(`undated`) 사본이 있는데 새 판본이 전체 첫 사건일을 앞당기는 입력, 사건일이 없는 새 판본. 정책 거부이며, 전체 빌드가 기존 커밋 SHA를 바꿀 때 해당합니다(보존 커밋이 앞에 들어가 이후 SHA가 모두 바뀜).
+- 법령 history JSON의 중첩이 Python 해석기 한도를 넘는 입력. 정책 거부입니다. serde는 무시하는 값의 중첩 한도가 없지만 수집기는 이런 파일을 만들지 않습니다.
 - 새 원천 때문에 같은 날짜 묶음 안 기존 판본끼리의 순서가 바뀌는 입력. 공포일이 없는 새 원천이 같은 시행일의 공포일 있는 판본 앞에 놓이면 이렇게 됩니다.
 - compiler가 실패하는 모든 입력
 - 첨부 ON 기준본(#22), 다른 binary sha256, 바뀐 LLM 원장, 상태 ref와 다른 `main`, bare가 아닌 저장소
@@ -409,11 +409,11 @@ python -m core.enforcement_update --corpus laws \
 - 읽을 수 없는 일반 파일, 빈 파일, 파싱 불가 파일은 영역 안입니다. compiler 판단을 따릅니다.
 - 행정규칙 `current_snapshot.json`은 compiler 공포일 경로만 읽습니다. 시행일 경로(`compile_enforcement`)는 읽지 않고 manifest에 `current_snapshot_applied: false`를 적으므로 증분도 보지 않습니다.
 
-운영 캐시 한 벌(rpi 로컬 `WORKSPACE_ROOT/.cache`의 `detail`, `history`, `admrule`)을 읽기 전용 `lstat`으로 한 번 조사한 결과 영역 밖 항목은 0건입니다. VM 캐시는 조사하지 않았으므로 VM 연결 전에 같은 조사를 합니다.
+정상 수집기는 링크와 특수 파일을 만들지 않습니다. 강제 종료로 남는 `core/atomic_io.py`의 `tmp*.tmp`는 일반 파일이고 원천 확장자가 아니므로 영역 안이며 compiler도 읽지 않습니다. 운영 캐시 조사 결과는 #21에 있습니다. VM에 연결하기 전에 VM 캐시를 같은 방법으로 조사합니다.
 
 ### 캐시 입력 경계
 
-pipeline은 캐시 항목을 compiler가 받을지 스스로 판단하지 않습니다. compiler가 나열하는 항목을 같은 규칙으로 나열하고, 항목마다 지문(일반 파일은 sha256, 그 밖은 `kind:` 표지)을 두어 변경만 감지합니다. 새 항목이나 바뀐 항목은 링크로 부분 빌드에 그대로 넘기고, compiler 종료 코드로만 판단합니다. 진단 문자열은 읽지 않습니다. 모든 부분 빌드와 history 검사에는 게시된 원천 하나(앵커)를 넣어, 입력이 정상일 때 빌드가 성공으로 끝나게 합니다.
+pipeline은 캐시 항목을 compiler가 받을지 스스로 판단하지 않습니다. compiler가 나열하는 항목을 같은 규칙으로 나열하고, 항목마다 지문(sha256, 읽을 수 없으면 `kind:unreadable` 표지)을 두어 변경만 감지합니다. 새 항목이나 바뀐 항목은 링크로 부분 빌드에 그대로 넘기고, compiler 종료 코드로만 판단합니다. 진단 문자열은 읽지 않습니다. 첫 부분 빌드와 history 검사에는 게시된 원천 하나(앵커)를 넣어, 입력이 정상일 때 빌드가 성공으로 끝나게 합니다. 다음 회차의 부분 빌드에는 새 원천의 이웃인 게시 원천이 들어갑니다.
 
 | 지점 | 코드 | 분류 | 내용 |
 |---|---|---|---|
@@ -422,7 +422,7 @@ pipeline은 캐시 항목을 compiler가 받을지 스스로 판단하지 않습
 | 법령 `detail` 폴더 | `check_input_domain` | 계약 일치 | compiler는 `is_dir()`이 거짓이면 실패합니다. 증분도 거부합니다. |
 | 원천 이름 선택 | `_compiler_names` | 계약 일치 | Rust `Path::extension`과 Python `Path.suffix`가 같은 이름을 고릅니다(`.xml`, `..xml`, 대문자 확장자, 끝 점). 파일 종류는 보지 않습니다. |
 | 원천 항목의 내용 | `_fingerprint`, `_subset_cache` | compiler 판단 | 읽을 수 없는 파일, 빈 파일, 파싱 불가 파일을 그대로 넘깁니다. |
-| 행정규칙 가림 | `_with_copies` | compiler 판단 | 같은 이름의 현행 원천과 `retired/` 사본, 그 신원을 함께 넘깁니다. |
+| 행정규칙 가림 | `_with_copies` | compiler 판단 | 같은 이름의 현행 원천과 `retired/` 사본, 그 신원을 함께 넘깁니다. 게시된 `retired/` 사본과 이름이 같은 새 현행 원천(철회 뒤 재수집)도 이름만으로 거부하지 않고 compiler 결과로 판단합니다. |
 | 행정규칙 `retired` 폴더 | `check_input_domain`, `list_sources` | 계약 일치 | 실제 폴더면 안을 나열하고, 없으면 없는 것으로 봅니다. 그 밖은 영역 밖입니다. |
 | 행정규칙 `current_snapshot.json` | 없음 | 계약 일치 | 시행일 경로의 compiler가 읽지 않으므로 증분도 읽지 않습니다. |
 | 법령 `history` 폴더 | `check_input_domain`, `_history_files` | 계약 일치 | 없으면 history가 없는 것으로 봅니다(compiler `is_dir()`과 같음). 그 밖은 영역 밖입니다. |
@@ -432,10 +432,12 @@ pipeline은 캐시 항목을 compiler가 받을지 스스로 판단하지 않습
 | 빈 입력 판정 | `_anchor` | compiler 판단 | 진단 문자열 대조를 없앴습니다. 앵커가 있으므로 종료 코드 0이 유일한 성공 신호입니다. 앵커는 지문이 `copy_id`와 같은 첫 게시 원천입니다. |
 | compiler 정렬 이웃 | `plan_update` | 계약 일치 | compiler는 원문 공포일 문자열과 이름이 같은 원천끼리 공포번호와 MST를 숫자로 비교하고, 숫자가 아니면 중단(panic)합니다. 같은 키의 기존 식별자를 부분 빌드에 넣어 전체 빌드의 실패를 그대로 재현합니다. |
 | 묶음 안 순서 | `_merge` | 정책 거부 | 부분 빌드가 기존 판본끼리의 순서를 바꾸면 거부합니다. |
+| 경로 조상과 자손 | `plan_update` | 계약 일치 | git은 한 경로에 파일과 폴더를 함께 둘 수 없어 compiler가 실패합니다. 양쪽 식별자를 부분 빌드에 넣어 같은 실패를 재현합니다. 경로는 바이트로 비교합니다. compiler는 대소문자를 접지 않습니다. 법령 compiler는 이름을 NFC로 바꾸지 않으므로 NFC/NFD만 다른 법령 경로는 서로 다른 경로입니다. 행정규칙 compiler는 이름을 NFC로 바꾸므로 같은 경로가 됩니다. 같은 경로를 다른 신원이 차지하는 경우는 같은 디렉터리 이웃으로 다룹니다. |
+| 범위 반복 | `plan_update` | 계약 일치 | 수렴하지 않는 회차는 구성원을 늘리거나 같은 입력을 다시 빌드해 다음 회차에 수렴합니다. 그래서 신원 수가 반복 상한입니다. |
 | LLM 원장 | `_ledger_digest` | 변경 감지 | sha256이 상태와 다르면 거부합니다(다시 인수). |
-| manifest, date-index | `adopt`, `read_index` | compiler 출력 | 엄격한 형식과 왕복 검사를 합니다. 인수는 manifest revision의 중복을 거부하고, `commit_sha`만 뺀 revision 전체(순번, 경로 포함)를 date-index와 직접 비교합니다. |
+| manifest, date-index | `adopt`, `read_index` | compiler 출력 | 엄격한 형식과 왕복 검사를 합니다. 인수는 manifest revision의 중복을 거부하고, `commit_sha`만 뺀 revision 전체(순번, 경로 포함)를 date-index와 JSON 타입까지 직접 비교합니다. |
 
-차등 시험 `tests/test_core/test_enforcement_boundary.py`는 위 지점마다 형식 변형을 만들어 실제 binary로 대조합니다. 영역 밖 변형은 `Unsupported cache input`으로 먼저 거부하고 저장소와 상태 ref가 그대로여야 합니다. 영역 안 변형은 같은 캐시에서 compiler 전체 빌드와 증분의 수용 여부가 같아야 합니다. 수용하면 이력이 같고, 거부하면 저장소와 상태 ref가 그대로입니다. 영역 안에서 전체 빌드가 받는 입력을 증분이 거부하는 경우는 위 정책 거부(전체 빌드가 기존 판본이나 그 순서를 실제로 바꿀 때)뿐입니다.
+차등 시험 `tests/test_core/test_enforcement_boundary.py`는 위 지점마다 형식 변형을 만들어 실제 binary로 대조합니다. 영역 밖 변형은 `Unsupported cache input`으로 먼저 거부하고 저장소와 상태 ref가 그대로여야 합니다. 영역 안 변형은 같은 캐시에서 compiler 전체 빌드와 증분의 수용 여부가 같아야 합니다. 수용하면 이력이 같고, 거부하면 저장소와 상태 ref가 그대로입니다. 영역 안에서 전체 빌드가 받는 입력을 증분이 거부하는 경우는 위 정책 거부뿐입니다. 조건은 전체 빌드가 기존 판본이나 그 순서를 바꿀 때, 사건일 관련 거부에서는 전체 빌드가 기존 커밋 SHA를 바꿀 때, 그리고 history 중첩 한도입니다.
 
 결과로 본 처리 예:
 
