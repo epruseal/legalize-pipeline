@@ -150,6 +150,8 @@ LAW_CASES = {
     'history_unreadable': lambda c: unreadable(c / 'history/u.json', b'[]'),
     'history_folder_becomes_file': lambda c: replace_with_file(c / 'history'),
     'socket_named_xml': lambda c: unix_socket(c / 'detail/993.xml'),
+    'socket_with_other_name': lambda c: unix_socket(c / 'detail/sock'),
+    'link_with_other_name': lambda c: link(c / 'detail/notes', c / 'detail/601.xml'),
     'detail_folder_is_link': lambda c: replace_with_link(c / 'detail'),
     'detail_folder_unreadable': lambda c: (c / 'detail').chmod(0o300),
     'history_folder_is_link': lambda c: replace_with_link(c / 'history'),
@@ -205,6 +207,7 @@ RULE_CASES = {
     'retired_nested_folder': lambda c: folder(c / 'retired/sub', ('7001.xml', HTML)),
     'retired_shadowed_with_unrelated_source': lambda c: (write(c / 'retired/2001.xml', HTML), write(c / '7001.xml', NEW_RULE)),
     'socket_named_xml': lambda c: unix_socket(c / '7005.xml'),
+    'retired_link_with_other_name': lambda c: link(c / 'retired/notes', c / '2001.xml'),
     'retired_unreadable': lambda c: folder(c / 'retired') or (c / 'retired').chmod(0o300),
     'retired_unparsable_copy_of_every_active': lambda c: [write(c / f'retired/{n}.xml', HTML) for n in ('1001', '1003', '2001')],
     'current_snapshot_file': lambda c: write(c / 'current_snapshot.json', b'{"schema_version": 1}'),
@@ -219,7 +222,8 @@ OUT_OF_DOMAIN = {
     ('laws', name) for name in (
         'new_folder_named_xml', 'new_folder_named_xml_with_file', 'broken_link', 'link_to_valid_file',
         'link_to_folder', 'non_utf8_name', 'published_source_becomes_folder', 'socket_named_xml',
-        'detail_folder_is_link', 'detail_folder_unreadable', 'history_folder_named_json', 'history_non_utf8_name',
+        'socket_with_other_name', 'link_with_other_name', 'detail_folder_is_link', 'detail_folder_unreadable',
+        'history_folder_named_json', 'history_non_utf8_name',
         'history_broken_link', 'history_folder_becomes_file', 'history_folder_is_link', 'history_folder_unreadable',
         'history_socket', 'history_non_utf8_name_order', 'accepted_history_becomes_folder',
         'ignored_empty_file_becomes_folder', 'ignored_unparsable_file_becomes_broken_link')
@@ -228,6 +232,7 @@ OUT_OF_DOMAIN = {
         'new_folder_named_xml', 'broken_link_active', 'non_utf8_name', 'retired_regular_file', 'retired_broken_link',
         'retired_link_to_folder', 'retired_unshadowed_folder', 'retired_shadowed_folder',
         'retired_shadowed_broken_link', 'published_active_becomes_folder', 'socket_named_xml', 'retired_unreadable',
+        'retired_link_with_other_name',
         'ignored_shadowed_copy_becomes_folder')
 }
 

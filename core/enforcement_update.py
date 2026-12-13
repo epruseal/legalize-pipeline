@@ -370,16 +370,15 @@ def _laws_history(cache: Path) -> dict:
 
 
 def _anchor(options, base: "Index") -> dict:
-    """Return one published regular file that keeps a compiler run from having no valid entry.
+    """Return one published source that keeps a compiler run from having no valid entry.
 
-    The compiler parsed this file in the baseline build, so the run succeeds unless another
+    ``_update_in`` checks every published source against its ``copy_id`` before any compiler
+    run. The compiler parsed this file in the baseline build, so the run succeeds unless another
     input fails. Thus the exit code alone decides, and no diagnostic text is read. A published
     source parses alone too, so a same-name copy of the anchor is not needed.
     """
     for name in sorted(base.sources):
-        path = options.sources.get(name)
-        if path is not None and _fingerprint(path) == base.sources[name][2]:
-            return {name: path}
+        return {name: options.sources[name]}
     raise EnforcementUpdateError("No published source can anchor a compiler run")
 
 
