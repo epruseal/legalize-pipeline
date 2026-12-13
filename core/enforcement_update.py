@@ -1,0 +1,923 @@
+"""Update a compiler effective-date repository with new cache sources.
+
+The compiler stays the only interpreter of effective dates. This module runs the
+same compiler binary on a small subset cache. It then rewrites the history from
+the earliest affected date group so that the result equals a full compiler build
+of the same cache. Inputs that change an existing revision are refused before
+the target repository changes.
+
+Usage (from legalize-pipeline root):
+    python -m core.enforcement_update --corpus laws --repo legalize-kr-enforcement.git \
+        --cache "$LEGALIZE_CACHE_DIR" --compiler BIN --compiler-sha256 HEX \
+        --compiler-attachments off --work-dir DIR [--compiler-manifest MANIFEST]
+"""
+
+import argparse
+from collections import defaultdict
+from dataclasses import dataclass, field
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+from .atomic_io import atomic_write_bytes
+from .compiler_handoff import CompilerHandoffError
+
+logger = logging.getLogger(__name__)
+
+MAIN = "refs/heads/main"
+STATE_REF = "refs/legalize/enforcement-state"
+PREVIOUS_PREFIX = "refs/legalize/enforcement-previous/"
+STATE_SCHEMA = 1
+ZERO = "0" * 40
+BINARIES = {"laws": "legalize-kr-compiler", "admrules": "admrule-kr-compiler"}
+SNAPSHOT = re.compile(r"Record date snapshot (\d{4}-\d{2}-\d{2})\n\nEffective-Date: \1\Z")
+EVENT = re.compile(r"^event_date: (.+)$", re.M)
+REVISION = re.compile(r"^revision: (.+)$", re.M)
+TRAILER = re.compile(r"\nEffective-Date: \d{4}-\d{2}-\d{2}\Z")
+
+
+class EnforcementUpdateError(CompilerHandoffError):
+    """The input is outside the supported incremental contract."""
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _dump(value) -> bytes:
+    """Serialize like serde_json::to_vec_pretty for compiler index files."""
+    return json.dumps(value, ensure_ascii=False, indent=2).encode()
+
+
+def _strict_json(raw: bytes):
+    value = json.loads(raw)
+    if _dump(value) != raw:
+        raise EnforcementUpdateError("Compiler date-index bytes do not round-trip")
+    return value
+
+
+class Git:
+    """Run Git in one repository directory."""
+
+    def __init__(self, git_dir: Path, env: dict | None = None):
+        self.git_dir = Path(git_dir)
+        self.env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", **(env or {})}
+        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR"):
+            self.env.pop(name, None)
+
+    def run(self, *args: str, input: bytes | None = None, check: bool = True) -> bytes:
+        result = subprocess.run(["git", *args], input=input, capture_output=True, env=self.env,
+                                cwd=self.git_dir)
+        if check and result.returncode:
+            raise EnforcementUpdateError(f"Git command failed: git {args[0]}")
+        return result.stdout
+
+    def text(self, *args: str) -> str:
+        return self.run(*args).decode().strip()
+
+    def ref(self, name: str) -> str | None:
+        out = self.run("rev-parse", "--verify", "--quiet", name, check=False).decode().strip()
+        return out or None
+
+    def objects(self, names: list[str]) -> list[tuple[str, bytes]]:
+        """Read objects in one batch, in request order."""
+        if not names:
+            return []
+        out = self.run("cat-file", "--batch", input=("\n".join(names) + "\n").encode())
+        found, at = [], 0
+        for _ in names:
+            end = out.index(b"\n", at)
+            header = out[at:end].split()
+            if len(header) != 3:
+                raise EnforcementUpdateError("Git object is missing")
+            size = int(header[2])
+            found.append((header[1].decode(), out[end + 1:end + 1 + size]))
+            at = end + 2 + size
+        return found
+
+    def blob(self, name: str) -> bytes:
+        kind, data = self.objects([name])[0]
+        if kind != "blob":
+            raise EnforcementUpdateError("Git object is not a blob")
+        return data
+
+
+@dataclass
+class Commit:
+    sha: str
+    author: bytes
+    committer: bytes
+    message: bytes
+    changes: list = field(default_factory=list)  # (status, path, blob or None)
+
+
+def _parse_commit(sha: str, raw: bytes) -> Commit:
+    header, _, message = raw.partition(b"\n\n")
+    author = committer = None
+    for line in header.split(b"\n"):
+        key, _, value = line.partition(b" ")
+        if key == b"author":
+            author = value
+        elif key == b"committer":
+            committer = value
+        elif key not in {b"tree", b"parent"}:
+            raise EnforcementUpdateError("Compiler commit has an unsupported header")
+    if author is None or committer is None:
+        raise EnforcementUpdateError("Compiler commit has no author")
+    return Commit(sha, author, committer, message)
+
+
+def _commits(git: Git, shas: list[str]) -> list[Commit]:
+    """Read commits with their raw tree changes against the first parent."""
+    commits = [_parse_commit(sha, raw) for sha, (kind, raw) in zip(shas, git.objects(shas))]
+    if not commits:
+        return commits
+    out = git.run("diff-tree", "--stdin", "-r", "-z", "--raw", "--no-renames", "--root",
+                  input=("\n".join(shas) + "\n").encode())
+    by_sha = {commit.sha: commit for commit in commits}
+    fields = out.split(b"\0")
+    current = None
+    index = 0
+    while index < len(fields):
+        item = fields[index]
+        if not item:
+            index += 1
+            continue
+        if not item.startswith(b":"):
+            current = by_sha[item.decode()]
+            index += 1
+            continue
+        meta = item[1:].split()
+        path = fields[index + 1].decode()
+        index += 2
+        status = meta[4].decode()
+        if status not in {"A", "M", "D"} or (status != "D" and meta[1] != b"100644"):
+            raise EnforcementUpdateError("Compiler commit has an unsupported tree change")
+        current.changes.append((status, path, None if status == "D" else meta[3].decode()))
+    return commits
+
+
+def _event(occurrence: dict) -> str | None:
+    return occurrence.get("enforcement_date") or occurrence.get("exposure_date")
+
+
+@dataclass
+class Index:
+    """The compiler date index of one commit, keyed by occurrence."""
+
+    files: dict = field(default_factory=dict)  # identity -> index path
+    revisions: dict = field(default_factory=dict)  # (identity, revision, copy_id) -> revision summary
+    sources: dict = field(default_factory=dict)  # source_path -> (identity, revision, copy_id)
+    events: dict = field(default_factory=dict)  # occurrence key -> (event, promulgation)
+    ranks: dict = field(default_factory=dict)  # occurrence key -> (enforcement rank, promulgation rank)
+    undated: set = field(default_factory=set)  # occurrence keys
+    paths: dict = field(default_factory=lambda: defaultdict(set))  # identity -> canonical paths
+    bodies: dict = field(default_factory=dict)  # (path, blob) -> commit
+    inline: set = field(default_factory=set)  # (identity, sha256)
+
+    def add(self, identity: str, revision: dict) -> None:
+        key = (identity, revision["revision"], revision["copy_id"])
+        if key in self.revisions:
+            raise EnforcementUpdateError("Compiler date index repeats one revision copy")
+        self.revisions[key] = revision
+        self.paths[identity].add(revision["canonical_path"])
+        body = revision.get("body") or {}
+        if body.get("kind") == "git":
+            self.bodies[(body["path"], body["blob_sha"])] = body["commit_sha"]
+        elif body.get("kind") == "inline":
+            self.inline.add((identity, body["sha256"]))
+        for occurrence in revision["occurrences"]:
+            source = occurrence["source_path"]
+            if source in self.sources and self.sources[source] != key:
+                raise EnforcementUpdateError("Compiler date index repeats one source")
+            self.sources[source] = key
+            okey = (identity, revision["revision"], source)
+            self.events[okey] = (_event(occurrence), occurrence.get("promulgation_date"))
+            self.ranks[okey] = (occurrence.get("enforcement_rank"), occurrence.get("promulgation_rank"))
+            if occurrence.get("status") == "undated" or _event(occurrence) is None:
+                self.undated.add(okey)
+
+
+def _index_prefix(corpus: str) -> str:
+    return f".legalize/date-index/{corpus}/"
+
+
+def read_index(git: Git, commit: str, corpus: str) -> Index:
+    index = Index()
+    listing = git.run("ls-tree", "-r", "-z", commit, "--", _index_prefix(corpus)).split(b"\0")
+    entries = []
+    for item in listing:
+        if item:
+            meta, path = item.split(b"\t", 1)
+            entries.append((path.decode(), meta.split()[2].decode()))
+    for start in range(0, len(entries), 512):
+        chunk = entries[start:start + 512]
+        for (path, _), (_, raw) in zip(chunk, git.objects([blob for _, blob in chunk])):
+            value = json.loads(raw)
+            if value.get("basis") != "enforcement" or value.get("dataset") != corpus:
+                raise EnforcementUpdateError("Compiler date index has another basis or dataset")
+            index.files[value["identity"]] = path
+            for revision in value["revisions"]:
+                index.add(value["identity"], revision)
+    return index
+
+
+def _rank_orders(index: Index) -> tuple[list, list]:
+    orders = []
+    for position in (0, 1):
+        ranked = sorted((rank[position], key) for key, rank in index.ranks.items() if rank[position] is not None)
+        if [rank for rank, _ in ranked] != list(range(len(ranked))):
+            raise EnforcementUpdateError("Compiler date ranks are not one dense order")
+        orders.append([key for _, key in ranked])
+    return orders[0], orders[1]
+
+
+# ----------------------------------------------------------------------------
+# Cache sources
+
+
+def _laws_history(cache: Path) -> dict:
+    directory = cache / "history"
+    amendments = {}
+    if not directory.is_dir():
+        return amendments
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith(".json"):
+            continue
+        try:
+            entries = json.loads((directory / name).read_bytes())
+            for entry in entries:
+                amendments[str(entry["법령일련번호"])] = str(entry.get("제개정구분명", ""))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise EnforcementUpdateError("Cannot read law history cache") from exc
+    return amendments
+
+
+def list_sources(corpus: str, cache: Path) -> dict:
+    """Map compiler source paths to files, as the compiler lists them."""
+    found = {}
+    if corpus == "laws":
+        detail = cache / "detail"
+        if not detail.is_dir():
+            raise EnforcementUpdateError("Law detail cache is missing")
+        for name in os.listdir(detail):
+            if name.endswith(".xml"):
+                found["detail/" + name] = detail / name
+        return found
+    active = {name for name in os.listdir(cache) if name.endswith(".xml") and (cache / name).is_file()}
+    for name in active:
+        found[name] = cache / name
+    retired = cache / "retired"
+    if retired.is_dir():
+        for name in os.listdir(retired):
+            if name.endswith(".xml"):
+                found["retired/" + name] = retired / name
+    return found
+
+
+class SourceDigests:
+    """Non-authoritative digest memo keyed by file size and modification time."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        try:
+            self.memo = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            self.memo = {}
+        self.fresh = {}
+
+    def digest(self, source: str, path: Path) -> str:
+        stat = path.stat()
+        known = self.memo.get(source)
+        if known and known[0] == stat.st_size and known[1] == stat.st_mtime_ns:
+            value = known[2]
+        else:
+            value = _file_sha256(path)
+        self.fresh[source] = [stat.st_size, stat.st_mtime_ns, value]
+        return value
+
+    def save(self) -> None:
+        atomic_write_bytes(self.path, json.dumps(self.fresh, ensure_ascii=False, sort_keys=True).encode())
+
+
+# ----------------------------------------------------------------------------
+# Subset builds
+
+
+@dataclass
+class Build:
+    git: Git
+    head: str
+    index: Index
+    snapshots: dict  # date -> Commit
+    revision_commits: dict  # occurrence key -> Commit
+
+
+def _replay_commits(git: Git, head: str, stop) -> tuple[str | None, list[Commit]]:
+    """Return the newest commit for which ``stop`` is true and the commits after it."""
+    out = git.run("log", "--first-parent", "--format=%H%x1f%B%x1e", head)
+    shas = []
+    parent = None
+    for record in out.split(b"\x1e"):
+        record = record.lstrip(b"\n")
+        if not record:
+            continue
+        sha, _, message = record.partition(b"\x1f")
+        message = message[:-1] if message.endswith(b"\n") else message
+        if stop(message.decode()):
+            parent = sha.decode()
+            break
+        shas.append(sha.decode())
+    shas.reverse()
+    return parent, _commits(git, shas)
+
+
+def _classify(commits: list, order: list, events: dict) -> tuple[dict, dict]:
+    """Assign revision commits to occurrence keys in rank order."""
+    position = 0
+    snapshots, revisions = {}, {}
+    for commit in commits:
+        text = commit.message.decode()
+        snapshot = SNAPSHOT.fullmatch(text)
+        if snapshot:
+            snapshots[snapshot.group(1)] = commit
+            continue
+        if not TRAILER.search(text) or position >= len(order):
+            raise EnforcementUpdateError("Compiler history has an unexpected commit")
+        key = order[position]
+        position += 1
+        event = EVENT.search(text)
+        revision = REVISION.search(text)
+        if not event or not revision or event.group(1) != events[key][0] or revision.group(1) != key[1]:
+            raise EnforcementUpdateError("Compiler history order differs from the date index")
+        revisions[key] = commit
+    if position != len(order):
+        raise EnforcementUpdateError("Compiler history misses date-index events")
+    return snapshots, revisions
+
+
+def _subset_cache(corpus: str, cache: Path, sources: dict, root: Path) -> Path:
+    if root.exists():
+        shutil.rmtree(root)
+    subset = root / "cache"
+    (subset / ("detail" if corpus == "laws" else "")).mkdir(parents=True, exist_ok=True)
+    if corpus == "laws" and (cache / "history").is_dir():
+        os.symlink((cache / "history").resolve(), subset / "history")
+    for source, path in sources.items():
+        target = subset / source
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(Path(path).resolve(), target)
+    return subset
+
+
+def compile_subset(options, sources: dict, root: Path, allow_empty: bool = False) -> Build | None:
+    subset = _subset_cache(options.corpus, options.cache, sources, root)
+    output, manifest = root / "out.git", root / "manifest.json"
+    command = [str(options.compiler), str(subset), "-o", str(output), "--manifest", str(manifest),
+               "--commit-date-basis", "enforcement"]
+    if options.llm_ledger is not None:
+        command += ["--llm-ledger", str(options.llm_ledger)]
+    result = subprocess.run(command, capture_output=True)
+    (root / "compiler.stderr").write_bytes(result.stderr)
+    if result.returncode:
+        if allow_empty and b"no valid XML entries" in result.stderr:
+            return None
+        raise EnforcementUpdateError("Compiler subset build failed")
+    git = Git(output)
+    head = git.text("rev-parse", MAIN)
+    index = read_index(git, head, options.corpus)
+    order, _ = _rank_orders(index)
+    _, commits = _replay_commits(git, head, lambda message: not TRAILER.search(message))
+    snapshots, revisions = _classify(commits, order, index.events)
+    return Build(git, head, index, snapshots, revisions)
+
+
+# ----------------------------------------------------------------------------
+# Planning
+
+
+def _directory(corpus: str, path: str) -> str:
+    return path.rsplit("/", 1 if corpus == "laws" else 2)[0]
+
+
+def _normalized(revision: dict, strict: bool) -> dict:
+    value = json.loads(json.dumps(revision))
+    body = value.get("body") or {}
+    body.pop("commit_sha", None)
+    if not strict:
+        value.pop("canonical_path", None)
+        body.pop("path", None)
+    for occurrence in value["occurrences"]:
+        occurrence.pop("enforcement_rank", None)
+        occurrence.pop("promulgation_rank", None)
+    return value
+
+
+def _merge(order: list, events: dict, position: int, subset_order: list, subset_events: dict, new: set) -> list:
+    """Insert new occurrences into the baseline order with the subset in-group order."""
+    groups = defaultdict(list)
+    for key in order:
+        groups[events[key][position]].append(key)
+    dates = {subset_events[key][position] for key in new if subset_events[key][position] is not None}
+    for date in dates:
+        members = [key for key in subset_order if subset_events[key][position] == date]
+        old = [key for key in members if key not in new]
+        if old != groups[date] or set(members) - set(old) != {key for key in new if subset_events[key][position] == date}:
+            raise EnforcementUpdateError("Subset order differs from the baseline date group")
+        groups[date] = members
+    return [key for date in sorted(groups) for key in groups[date]]
+
+
+@dataclass
+class Plan:
+    new: set
+    identities: set
+    build: Build
+    enforcement: list
+    promulgation: list
+    start: str
+
+
+def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | None:
+    """Select the subset, compile it and check that existing revisions stay the same."""
+    corpus = options.corpus
+    by_directory, by_date = defaultdict(set), defaultdict(set)
+    for identity, paths in base.paths.items():
+        for path in paths:
+            by_directory[_directory(corpus, path)].add(identity)
+    for key, (event, promulgation) in base.events.items():
+        for kind, date in (("e", event), ("p", promulgation)):
+            if date is not None:
+                by_date[(kind, date)].add(key[0])
+    by_identity = defaultdict(dict)
+    for source, key in base.sources.items():
+        by_identity[key[0]][source] = options.sources[source]
+
+    build = compile_subset(options, new_sources, work / "subset-0", allow_empty=True)
+    if build is None:
+        return None
+    seen = (set(), set(), set())
+    for round_number in range(1, 6):
+        new = {key for key in build.index.events if key[2] in new_sources}
+        identities = {key[0] for key in new}
+        directories = {_directory(corpus, path) for identity in identities
+                       for path in build.index.paths[identity] | base.paths.get(identity, set())}
+        dates = {(kind, build.index.events[key][position]) for key in new
+                 for position, kind in ((0, "e"), (1, "p")) if build.index.events[key][position] is not None}
+        if not new:
+            return None
+        if identities <= seen[0] and directories <= seen[1] and dates <= seen[2]:
+            break
+        seen = (identities | seen[0], directories | seen[1], dates | seen[2])
+        strict = seen[0] | {identity for directory in seen[1] for identity in by_directory[directory]}
+        members = strict | {identity for date in seen[2] for identity in by_date[date]}
+        sources = dict(new_sources)
+        for identity in members:
+            sources.update(by_identity[identity])
+        build = compile_subset(options, sources, work / f"subset-{round_number}")
+    else:
+        raise EnforcementUpdateError("Subset build range does not converge")
+
+    subset = build.index
+    for key in subset.events:
+        if key[2] not in new_sources and key[2] not in base.sources:
+            raise EnforcementUpdateError("Subset build has an unknown source")
+    for key, revision in subset.revisions.items():
+        if key[0] not in members:
+            raise EnforcementUpdateError("Subset build has an unexpected identity")
+        sources = {occurrence["source_path"] for occurrence in revision["occurrences"]}
+        if sources & set(new_sources):
+            if sources - set(new_sources) or key in base.revisions:
+                raise EnforcementUpdateError("A new source changes an existing revision")
+            continue
+        if key not in base.revisions:
+            raise EnforcementUpdateError("An existing source changes its revision copy")
+        if _normalized(revision, key[0] in strict) != _normalized(base.revisions[key], key[0] in strict):
+            raise EnforcementUpdateError(f"A new source changes the existing revision {key[1]} of {key[0]}")
+    for key in base.revisions:
+        if key[0] in members and key not in subset.revisions:
+            raise EnforcementUpdateError("A new source removes an existing revision")
+    for identity in identities:
+        for key in subset.revisions:
+            if key[0] == identity and key not in base.revisions:
+                body = subset.revisions[key].get("body") or {}
+                if (identity, body.get("sha256")) in base.inline:
+                    raise EnforcementUpdateError("A new body equals an existing inline body")
+    if any(key in subset.undated for key in new):
+        raise EnforcementUpdateError("A new source has no event date")
+
+    base_e, base_p = _rank_orders(base)
+    sub_e, sub_p = _rank_orders(subset)
+    events = {**base.events, **{key: subset.events[key] for key in new}}
+    enforcement = _merge(base_e, base.events, 0, sub_e, subset.events, new)
+    promulgation = _merge(base_p, base.events, 1, sub_p, subset.events, new)
+    changed = set(new)
+    for order, position in ((enforcement, 0), (promulgation, 1)):
+        for rank, key in enumerate(order):
+            if key not in new and base.ranks[key][position] != rank:
+                changed.add(key)
+    if changed & base.undated:
+        raise EnforcementUpdateError("A new source changes the undated preservation commit")
+    start = min(events[key][0] for key in changed)
+    first = min((event for event, _ in base.events.values() if event), default=None)
+    if base.undated and (first is None or start < first):
+        raise EnforcementUpdateError("A new source moves the first event date of undated copies")
+    return Plan(new, identities, build, enforcement, promulgation, start)
+
+
+# ----------------------------------------------------------------------------
+# Replay
+
+
+class FastImport:
+    """Write commits with git fast-import and read their object names."""
+
+    def __init__(self, git: Git):
+        read, write = os.pipe()
+        self.reader = os.fdopen(read, "rb")
+        self.process = subprocess.Popen(
+            ["git", "fast-import", "--quiet", "--done", f"--cat-blob-fd={write}"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            env=git.env, cwd=git.git_dir, pass_fds=(write,))
+        os.close(write)
+        self.mark = 0
+        self.error = ""
+
+    def commit(self, ref: str, commit: Commit, parent: str | None, changes: list) -> str:
+        self.mark += 1
+        out = [f"commit {ref}\nmark :{self.mark}\n".encode(),
+               b"author " + commit.author + b"\n", b"committer " + commit.committer + b"\n",
+               f"data {len(commit.message)}\n".encode(), commit.message, b"\n"]
+        if self.mark == 1:
+            out.append(f"from {parent}\n".encode())
+        for status, path, data in sorted(changes, key=lambda item: item[0] != "D"):
+            if "\n" in path or path.startswith('"'):
+                raise EnforcementUpdateError("Compiler path cannot be written")
+            if status == "D":
+                out.append(f"D {path}\n".encode())
+            elif isinstance(data, bytes):
+                out.append(f"M 100644 inline {path}\ndata {len(data)}\n".encode() + data + b"\n")
+            else:
+                out.append(f"M 100644 {data} {path}\n".encode())
+        out.append(f"\nget-mark :{self.mark}\n".encode())
+        try:
+            self.process.stdin.write(b"".join(out))
+            self.process.stdin.flush()
+        except BrokenPipeError:
+            pass
+        line = self.reader.readline().strip().decode()
+        if not re.fullmatch(r"[0-9a-f]{40}", line):
+            self.abort()
+            raise EnforcementUpdateError("git fast-import did not return a commit: " + self.error)
+        return line
+
+    def abort(self) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+        self.error = self.process.stderr.read().decode(errors="replace")[-300:]
+
+    def close(self) -> None:
+        if self.process.poll() is not None or self.process.stdin.closed:
+            self.reader.close()
+            return
+        try:
+            self.process.stdin.write(b"done\n")
+            self.process.stdin.close()
+        except BrokenPipeError:
+            pass
+        error = self.process.stderr.read()
+        self.reader.close()
+        if self.process.wait():
+            raise EnforcementUpdateError("git fast-import failed: " + error.decode(errors="replace")[-300:])
+
+
+def _rewrite(raw: bytes, ranks: dict, bodies: dict) -> bytes:
+    value = _strict_json(raw)
+    identity = value["identity"]
+    for revision in value["revisions"]:
+        body = revision.get("body") or {}
+        if body.get("kind") == "git":
+            try:
+                body["commit_sha"] = bodies[(body["path"], body["blob_sha"])]
+            except KeyError as exc:
+                raise EnforcementUpdateError("A date-index body has no committed source") from exc
+        for occurrence in revision["occurrences"]:
+            key = (identity, revision["revision"], occurrence["source_path"])
+            for position, name in enumerate(("enforcement_rank", "promulgation_rank")):
+                if occurrence.get(name) is not None:
+                    occurrence[name] = ranks[key][position]
+    return _dump(value)
+
+
+def replay(options, target: Git, head: str, base: Index, plan: Plan, candidate: Git) -> str:
+    """Rewrite the history from the plan start date into the candidate repository."""
+    base_e, _ = _rank_orders(base)
+    parent, commits = _replay_commits(
+        target, head, lambda message: not TRAILER.search(message)
+        or bool((match := SNAPSHOT.fullmatch(message)) and match.group(1) < plan.start))
+    if parent is None:
+        raise EnforcementUpdateError("Compiler history has no initial commit")
+    suffix_keys = [key for key in base_e if base.events[key][0] >= plan.start]
+    snapshots, revisions = _classify(commits, suffix_keys, base.events)
+    suffix = {commit.sha for commit in commits}
+    build = plan.build
+    for key, commit in build.revision_commits.items():
+        if key not in plan.new and key in revisions:
+            old = revisions[key]
+            if (commit.message, commit.author, commit.committer) != (old.message, old.author, old.committer):
+                raise EnforcementUpdateError("Subset commit differs from the existing revision commit")
+    ranks = {key: [None, None] for key in plan.enforcement + plan.promulgation}
+    for position, order in ((0, plan.enforcement), (1, plan.promulgation)):
+        for rank, key in enumerate(order):
+            ranks[key][position] = rank
+    bodies = {key: commit for key, commit in base.bodies.items() if commit not in suffix}
+    events = {**base.events, **{key: build.index.events[key] for key in plan.new}}
+    groups = defaultdict(list)
+    for key in plan.enforcement:
+        if events[key][0] >= plan.start:
+            groups[events[key][0]].append(key)
+    writer = FastImport(candidate)
+    ref = "refs/heads/candidate"
+    try:
+        for date in sorted(groups):
+            for key in groups[date]:
+                source = build if key[0] in plan.identities else None
+                commit = (build.revision_commits if source else revisions)[key]
+                changes = []
+                for status, path, blob in commit.changes:
+                    data = build.git.blob(blob) if source and blob else blob
+                    changes.append((status, path, data))
+                parent = writer.commit(ref, commit, parent, changes)
+                for status, path, blob in commit.changes:
+                    if status != "D":
+                        bodies.setdefault((path, blob), parent)
+            identities = sorted({key[0] for key in groups[date]})
+            changes = []
+            for identity in identities:
+                if identity in plan.identities:
+                    path = build.index.files[identity]
+                    raw = build.git.blob(f"{build.snapshots[date].sha}:{path}")
+                else:
+                    path = base.files[identity]
+                    raw = target.blob(f"{snapshots[date].sha}:{path}")
+                changes.append(("M", path, _rewrite(raw, ranks, bodies)))
+            template = snapshots.get(date) or build.snapshots[date]
+            parent = writer.commit(ref, template, parent, changes)
+    finally:
+        writer.close()
+    return parent
+
+
+# ----------------------------------------------------------------------------
+# State and publication
+
+
+def _require_bare(git: Git) -> None:
+    if git.text("rev-parse", "--is-bare-repository") != "true":
+        raise EnforcementUpdateError("Effective-date updates require a bare repository")
+    if git.text("rev-parse", "--is-shallow-repository") != "false":
+        raise EnforcementUpdateError("Effective-date updates require complete Git history")
+    config = git.run("config", "--list").decode().lower().splitlines()
+    if any(line.startswith("extensions.partialclone=")
+           or re.match(r"remote\..*\.(promisor|partialclonefilter)=", line) for line in config):
+        raise EnforcementUpdateError("Effective-date updates refuse partial or promisor repositories")
+    if (git.git_dir / "info" / "grafts").exists() or (git.git_dir / "shallow").exists():
+        raise EnforcementUpdateError("Effective-date updates refuse alternate ancestry")
+    if git.run("for-each-ref", "--format=%(refname)", "refs/replace").strip():
+        raise EnforcementUpdateError("Effective-date updates refuse replace references")
+
+
+def _ledger_digest(options, ledger_name: str | None) -> str | None:
+    if options.llm_ledger is None:
+        return None
+    path = Path(options.llm_ledger) / (ledger_name or f"ledger/{options.corpus}.json")
+    try:
+        return _file_sha256(path)
+    except OSError as exc:
+        raise EnforcementUpdateError("Cannot read the LLM ledger") from exc
+
+
+def adopt(options, git: Git, head: str) -> dict:
+    """Check the explicit compiler manifest and return the first state."""
+    try:
+        raw = Path(options.compiler_manifest).read_bytes()
+        value = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        raise EnforcementUpdateError("Cannot read compiler manifest") from exc
+    index = value.get("date_index") if isinstance(value, dict) else None
+    if (not isinstance(index, dict) or value.get("schema_version") != 1 or value.get("output_kind") != "bare"
+            or value.get("commit_date_basis") != "enforcement" or value.get("source_date_field") != "시행일자"
+            or index.get("basis") != "enforcement" or index.get("dataset") != options.corpus
+            or value.get("head_commit_sha") != head or index.get("head_commit_sha") != head):
+        raise EnforcementUpdateError("Compiler manifest mode, dataset or build HEAD differs")
+    ledger = index.get("llm_ledger")
+    expected_schema = 2 if ledger is not None else 1
+    if index.get("schema_version") != expected_schema or (ledger is None) != (options.llm_ledger is None):
+        raise EnforcementUpdateError("Compiler date-index schema or LLM ledger differs")
+    digest = _ledger_digest(options, ledger.get("ledger") if ledger else None)
+    if ledger is not None and digest != ledger.get("sha256"):
+        raise EnforcementUpdateError("LLM ledger differs from the compiler build")
+    current = read_index(git, head, options.corpus)
+    declared = {(item["identity"], item["revision"], item["copy_id"]): item for item in index.get("revisions", [])}
+    if set(declared) != set(current.revisions):
+        raise EnforcementUpdateError("Compiler manifest revisions differ from the repository date index")
+    for key, item in declared.items():
+        if _normalized(item, True) != _normalized(current.revisions[key], True):
+            raise EnforcementUpdateError("Compiler manifest revision differs from the repository date index")
+    return {
+        "schema_version": STATE_SCHEMA, "corpus": options.corpus, "basis": "enforcement",
+        "origin": {"manifest_sha256": _sha256(raw), "head": head},
+        "compiler_sha256": options.compiler_sha256, "attachments": "off",
+        "llm_ledger": None if ledger is None else {"path": ledger.get("ledger"), "sha256": digest},
+        "history": _laws_history(options.cache) if options.corpus == "laws" else {},
+        "ignored": {}, "head": head,
+    }
+
+
+def _read_state(git: Git) -> tuple[str | None, dict | None]:
+    sha = git.ref(STATE_REF)
+    if sha is None:
+        return None, None
+    try:
+        state = json.loads(git.blob(sha))
+    except ValueError as exc:
+        raise EnforcementUpdateError("Effective-date state is unreadable") from exc
+    return sha, state
+
+
+def _publish(target: Git, candidate: Git, old_head: str, new_head: str, old_state: str | None, state: dict) -> None:
+    data = json.dumps(state, ensure_ascii=False, sort_keys=True, indent=1).encode()
+    state_sha = candidate.run("hash-object", "-w", "--stdin", input=data).decode().strip()
+    candidate.run("update-ref", STATE_REF, state_sha)
+    candidate.run("repack", "-q", "-a", "-d", "-l")
+    pack_dir = candidate.git_dir / "objects" / "pack"
+    destination = target.git_dir / "objects" / "pack"
+    names = sorted(pack_dir.iterdir(), key=lambda path: path.suffix == ".idx")
+    for path in names:
+        if path.suffix in {".pack", ".idx", ".rev"}:
+            temporary = destination / ("tmp-" + path.name)
+            shutil.copyfile(path, temporary)
+            os.replace(temporary, destination / path.name)
+    commands = [f"update {MAIN} {new_head} {old_head}"]
+    if new_head != old_head:
+        commands.append(f"update {PREVIOUS_PREFIX}{old_head} {old_head}")
+    commands.append(f"update {STATE_REF} {state_sha} {old_state or ZERO}")
+    script = "start\n" + "\n".join(commands) + "\nprepare\ncommit\n"
+    result = subprocess.run(["git", "update-ref", "--stdin"], input=script.encode(), capture_output=True,
+                            env=target.env, cwd=target.git_dir)
+    if result.returncode:
+        raise EnforcementUpdateError("Effective-date reference transaction failed: "
+                                     + result.stderr.decode(errors="replace")[-300:])
+
+
+@dataclass
+class Options:
+    corpus: str
+    repo: Path
+    cache: Path
+    compiler: Path
+    compiler_sha256: str
+    work_dir: Path
+    compiler_manifest: Path | None = None
+    compiler_attachments: str = "off"
+    llm_ledger: Path | None = None
+    dry_run: bool = False
+    sources: dict = field(default_factory=dict)
+
+
+def update(options: Options) -> dict:
+    """Run one incremental effective-date update and return its statistics."""
+    if options.corpus not in BINARIES:
+        raise EnforcementUpdateError("Unsupported effective-date corpus")
+    if options.compiler_attachments != "off":
+        raise EnforcementUpdateError("Attachment-rendering effective-date baselines are not supported (#22)")
+    if _file_sha256(options.compiler) != options.compiler_sha256:
+        raise EnforcementUpdateError("Compiler binary differs from the declared SHA-256")
+    target = Git(options.repo)
+    _require_bare(target)
+    head = target.ref(MAIN)
+    if head is None:
+        raise EnforcementUpdateError("Effective-date repository has no main branch")
+    state_sha, state = _read_state(target)
+    if state is None:
+        if options.compiler_manifest is None:
+            raise EnforcementUpdateError("The first effective-date update requires --compiler-manifest")
+        state = adopt(options, target, head)
+    else:
+        if (state.get("schema_version") != STATE_SCHEMA or state.get("corpus") != options.corpus
+                or state.get("head") != head):
+            raise EnforcementUpdateError("Effective-date state differs from the repository main branch")
+        if state.get("compiler_sha256") != options.compiler_sha256:
+            raise EnforcementUpdateError("Compiler binary differs from the adopted baseline")
+        if options.compiler_manifest is not None and \
+                _file_sha256(options.compiler_manifest) != state["origin"]["manifest_sha256"]:
+            raise EnforcementUpdateError("Compiler manifest differs from the adopted baseline")
+        ledger = state.get("llm_ledger")
+        if (ledger is None) != (options.llm_ledger is None) or \
+                (ledger and _ledger_digest(options, ledger["path"]) != ledger["sha256"]):
+            raise EnforcementUpdateError("LLM ledger differs from the adopted baseline")
+
+    base = read_index(target, head, options.corpus)
+    options.work_dir.mkdir(parents=True, exist_ok=True)
+    for stale in options.work_dir.glob("subset-*"):
+        shutil.rmtree(stale)
+    digests = SourceDigests(options.work_dir / f"source-digests-{options.corpus}.json")
+    options.sources = list_sources(options.corpus, options.cache)
+    missing = set(base.sources) - set(options.sources)
+    if missing:
+        raise EnforcementUpdateError(f"A published source is missing from the cache: {sorted(missing)[0]}")
+    new_sources = {}
+    ignored = dict(state.get("ignored", {}))
+    for source, path in sorted(options.sources.items()):
+        digest = digests.digest(source, path)
+        if source in base.sources:
+            if base.sources[source][2] != digest:
+                raise EnforcementUpdateError(f"A published source changed: {source}")
+        elif ignored.get(source) != digest:
+            new_sources[source] = path
+    if options.corpus == "admrules":
+        for source in new_sources:
+            if not source.startswith("retired/") and "retired/" + source in base.sources:
+                raise EnforcementUpdateError("A new active source shadows a published retired source")
+    history = state.get("history", {})
+    if options.corpus == "laws":
+        history = _laws_history(options.cache)
+        published = {key[1] for key in base.revisions}
+        for mst in published:
+            if state["history"].get(mst) != history.get(mst):
+                raise EnforcementUpdateError(f"Law history changed for a published revision: {mst}")
+    plan = plan_update(options, base, new_sources, options.work_dir) if new_sources else None
+    used = {key[2] for key in plan.new} if plan else set()
+    for source in new_sources:
+        if source not in used:
+            ignored[source] = digests.fresh[source][2]
+    new_state = {**state, "history": history, "ignored": ignored}
+    stats = {"new_sources": len(used), "ignored_sources": len(new_sources) - len(used), "head": head}
+    candidate_dir = options.work_dir / "candidate.git"
+    if candidate_dir.exists():
+        shutil.rmtree(candidate_dir)
+    subprocess.run(["git", "init", "-q", "--bare", str(candidate_dir)], check=True, capture_output=True)
+    (candidate_dir / "objects" / "info" / "alternates").write_text(
+        str((target.git_dir / "objects").resolve()) + "\n")
+    candidate = Git(candidate_dir)
+    new_head = head
+    if plan is not None:
+        new_head = replay(options, target, head, base, plan, candidate)
+        stats.update(start=plan.start, new_head=new_head)
+    new_state["head"] = new_head
+    if options.dry_run:
+        stats["dry_run"] = True
+        return stats
+    if new_head != head or new_state != state or state_sha is None:
+        _publish(target, candidate, head, new_head, state_sha, new_state)
+    digests.save()
+    shutil.rmtree(candidate_dir)
+    for stale in options.work_dir.glob("subset-*"):
+        shutil.rmtree(stale)
+    stats["head"] = new_head
+    return stats
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description="Incrementally update a compiler effective-date repository")
+    parser.add_argument("--corpus", choices=sorted(BINARIES), required=True)
+    parser.add_argument("--repo", type=Path, required=True, help="Bare effective-date repository")
+    parser.add_argument("--cache", type=Path, required=True,
+                        help="Compiler cache input: the shared .cache for laws, .cache/admrule for admrules")
+    parser.add_argument("--compiler", type=Path, required=True)
+    parser.add_argument("--compiler-sha256", required=True)
+    parser.add_argument("--compiler-manifest", type=Path, help="Compiler manifest for the first adoption")
+    parser.add_argument("--compiler-attachments", choices=("on", "off"), required=True)
+    parser.add_argument("--llm-ledger", type=Path, help="LLM judgment folder used by the compiler build")
+    parser.add_argument("--work-dir", type=Path, required=True)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    options = Options(corpus=args.corpus, repo=args.repo, cache=args.cache, compiler=args.compiler,
+                      compiler_sha256=args.compiler_sha256, work_dir=args.work_dir,
+                      compiler_manifest=args.compiler_manifest, compiler_attachments=args.compiler_attachments,
+                      llm_ledger=args.llm_ledger, dry_run=args.dry_run)
+    try:
+        stats = update(options)
+    except EnforcementUpdateError as exc:
+        raise SystemExit(f"Effective-date update refused: {exc}") from exc
+    print(json.dumps(stats, ensure_ascii=False, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

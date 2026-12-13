@@ -358,6 +358,52 @@ Markdown 변환 규칙:
 
 사용자는 커밋 실행 중 대상 저장소의 단일 작성자 조건을 승인했습니다. 호출자는 기존 수집 락을 수집 시작부터 후보 게시 및 checkout 후처리 종료까지 유지해야 합니다. 직접 API와 CLI는 자체 락을 제공하지 않으므로 호출자가 같은 조건을 보장합니다. 외부의 동시 checkout, commit과 파일 수정은 지원 범위 밖입니다. 감지한 ref, SHA와 dirty 변경은 거부합니다. 게시 ref의 예상 이전 SHA CAS와 작업 tree 전이는 별개이며 원자적이지 않습니다. CAS 뒤 checkout 실패는 새 ref를 보존하는 공개 오류로 남깁니다. 이때 원래 SHA와 새 SHA 및 작업 tree를 검사하고 단일 작성자 조건에서 `git read-tree -m -u <원래SHA> <새SHA>`로 안전 전이를 완료합니다. dirty 파일이 충돌하면 명령을 강제하거나 reset하지 않습니다. 후처리 복구 뒤 같은 update는 게시된 이력으로 중복을 거릅니다. compiler 소스의 빌드 후 Git 상태를 확인하지 못한 경우 그 한계를 별도로 기록합니다.
 
+## 시행일 기준본 일일 증분
+
+`python -m core.enforcement_update`는 compiler 시행일 빌드(`--commit-date-basis enforcement`)의 bare 저장소를 매일 갱신합니다. 공포일과 발령일 update는 시행일 저장소를 계속 거부합니다. 해석은 compiler binary만 합니다. pipeline은 새 시행일 규칙을 만들지 않습니다.
+
+```bash
+# 공포일 또는 발령일 update가 캐시를 갱신한 뒤 오프라인으로 실행합니다.
+python -m core.enforcement_update --corpus laws \
+  --repo "$WORKSPACE_ROOT/build-enforcement/legalize-kr-enforcement.git" \
+  --cache "$LEGALIZE_CACHE_DIR" \
+  --compiler /path/to/legalize-kr-compiler --compiler-sha256 <sha256> \
+  --compiler-attachments off --work-dir /path/to/work \
+  --compiler-manifest /path/to/legalize-kr-enforcement-manifest.json   # 첫 인수에만 필요
+
+# 행정규칙은 --cache "$LEGALIZE_CACHE_DIR/admrule"을 씁니다.
+# compiler 빌드에 --llm-ledger를 썼으면 같은 폴더를 --llm-ledger로 줍니다.
+```
+
+동작:
+
+1. 첫 실행은 manifest를 검사합니다. 대상은 `output_kind=bare`, `commit_date_basis=enforcement`, dataset, build HEAD와 `main`의 일치, date-index schema(LLM 원장이 있으면 2), LLM 원장 sha256, 사본별 revision의 전량 일치입니다. manifest 전체를 한 번 메모리에 읽습니다.
+2. HEAD의 `.legalize/date-index/` 파일에서 원천 경로별 신원, `copy_id`(원천 XML sha256)와 전역 순번을 읽습니다. 캐시와 대조해 새 원천만 고릅니다. 원천 digest는 작업 폴더의 memo가 파일 크기와 수정 시각으로 재사용합니다. memo가 없으면 전량을 해시합니다.
+3. 새 원천의 식별자, 같은 경로 디렉터리(법령 `kr/{그룹}`, 행정규칙 `{기관}/{종류}`)의 식별자, 같은 시행일 또는 공포일 묶음의 식별자를 모아 같은 compiler로 부분 빌드합니다. 범위가 넓어지면 다시 빌드하고, 수렴하지 않으면 거부합니다.
+4. 부분 빌드의 기존 판본 결과가 기준본과 같아야 합니다. 묶음 안 순서는 부분 빌드에서 가져오고 기존 판본끼리의 순서도 대조합니다.
+5. 새 판본 자리와 순번이 바뀌는 기존 판본 가운데 가장 이른 시행일부터 이력을 `git fast-import`로 다시 만듭니다. 새 원천이 있는 식별자는 부분 빌드의 커밋과 date-index 파일을 씁니다. 다른 식별자는 기존 커밋을 옮기고 date-index의 순번과 `commit_sha`만 다시 계산합니다.
+6. 작업 폴더의 임시 bare에서 후보를 만들고, 객체 pack을 옮긴 뒤 `update-ref --stdin` 트랜잭션 하나로 `refs/heads/main`(이전 SHA 대조), 보존 ref `refs/legalize/enforcement-previous/<이전 SHA>`, 상태 ref `refs/legalize/enforcement-state`를 함께 바꿉니다.
+
+받아들임 기준은 같은 입력으로 만든 compiler 전체 빌드와 HEAD SHA, 날짜 묶음별 tree, date-index가 모두 같은 것입니다. 재현: `python -m pytest tests/test_core/test_enforcement_update.py --basetemp=<새 전용 경로>`. 실행 전에 위 compiler 기준본 인수 절의 세 환경 변수를 지정합니다.
+
+다음 입력은 저장소를 바꾸기 전에 거부합니다. compiler 전체 재빌드 뒤 다시 인수합니다.
+
+- 게시된 원천의 바이트 변경이나 삭제, 법령 `history/*.json`에서 게시된 MST의 제개정구분 변경
+- 새 원천 때문에 기존 판본의 경로, 본문, 날짜, 상태, 근거가 바뀌는 입력(계통 이름 변경, 경로 선점 변화, 다음 판본에 따른 해석 변화)
+- 새 현행 행정규칙 파일이 게시된 `retired/` 사본과 이름이 같은 입력
+- 날짜 미정(`undated`) 사본이 있는데 새 판본이 전체 첫 사건일을 앞당기는 입력, 사건일이 없는 새 판본
+- 첨부 ON 기준본(#22), 다른 binary sha256, 바뀐 LLM 원장, 상태 ref와 다른 `main`, bare가 아닌 저장소
+
+compiler가 파싱하지 못한 새 원천은 상태 ref에 digest로 기록하고, 바뀌기 전까지 다시 빌드하지 않습니다.
+
+공개 제약:
+
+- 인수 시점의 history와 캐시가 빌드 시점과 같은지 확인할 수 없습니다. XML은 `copy_id`로 확인하지만 history는 확인하지 못합니다. 빌드에 쓴 캐시로 인수해야 합니다.
+- 첫 인수는 캐시 전량을 해시하는 운영 실행입니다.
+- 호출자는 실행 중 대상 저장소의 단일 작성자 조건을 지켜야 합니다. ref 트랜잭션은 이전 SHA를 대조하지만 자체 락은 없습니다.
+- 기존 미래 커밋 앞에 판본이 들어가면 시작일 뒤 커밋 SHA가 모두 바뀌어 `main`이 fast-forward가 아니게 됩니다. 원격 push 방식은 이 명령의 범위 밖이며 수동으로 결정합니다.
+- 공포일 update를 먼저 실행하고 시행일 update를 이어서 실행합니다. 이 순서를 VM 수집에 연결하는 일은 운영 변경입니다.
+
 ## 환경 설정
 
 ```bash
