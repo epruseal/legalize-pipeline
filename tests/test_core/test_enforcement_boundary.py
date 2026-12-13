@@ -545,29 +545,41 @@ def test_admrules_directory_member_with_a_suffix_path_elsewhere(root, monkeypatc
 
 # Round-9 counterexample (admrules): a refetch of the archived undated serial 2001 shadows the
 # retired copy. The compiler then lists the retired copy after the other undated copy 3001, so the
-# full build writes the preservation commits in another order and changes their SHAs. The subset
-# holds both undated copies in the new order, so the update refuses before publication. With one
-# undated copy, the order cannot change and the update matches the full build.
-@pytest.mark.parametrize('case', ['two_undated_copies', 'control_one_undated_copy'])
+# full build writes the preservation commits in another order and changes their SHAs. Every
+# undated identity is a subset member, so the subset shows the new order and the update refuses
+# before publication, also when 3001 is in another directory. The controls keep the order: the
+# other undated copy 1500 comes first in both builds, or the new rule shadows nothing.
+OTHER_UNDATED = {
+    'two_undated_copies': ('3001', '행정안전부'),
+    'two_undated_copies_other_ministry': ('3001', '교육부'),
+    'control_order_kept_by_shadow': ('1500', '행정안전부'),
+    'control_new_serial': ('3001', '행정안전부'),
+    'control_one_undated_copy': (None, None),
+}
+
+
+@pytest.mark.parametrize('case', sorted(OTHER_UNDATED))
 def test_admrules_refetch_that_reorders_undated_copies(root, monkeypatch, case):
     from admrules import cache as admrule_cache
     sources = {'1001': rule('RA', '1001', '기준 지침', '20200101', '20200201', '기준'),
                'retired/2001': rule('RB', '2001', '미정 지침', '00000000', '99991231', '미정')}
-    if case == 'two_undated_copies':
-        sources['3001'] = rule('RC', '3001', '다른 미정 지침', '00000000', '99991231', '다른 본문')
+    serial, ministry = OTHER_UNDATED[case]
+    if serial:
+        sources[serial] = rule('RC', serial, '다른 미정 지침', '00000000', '99991231', '다른 본문', ministry=ministry)
     repo, manifest, cache = baseline(root, 'admrules', sources)
     update(options(root, 'admrules', repo, cache, manifest))
     state = git(repo, 'rev-parse', 'refs/legalize/enforcement-state').strip()
     monkeypatch.setattr(admrule_cache, 'CACHE_DIR', cache)
-    admrule_cache.put_detail('2001', rule('RD', '2001', '새 지침', '20260101', '20260201', '새 본문', ministry='법무부'))
+    new = '9001' if case == 'control_new_serial' else '2001'
+    admrule_cache.put_detail(new, rule('RD', new, '새 지침', '20260101', '20260201', '새 본문', ministry='법무부'))
     entry = compare(root, repo, cache, 'admrules', 'undated_order_' + case)
     assert entry['full_exit'] == 0
-    if case == 'two_undated_copies':
+    if case.startswith('two_undated_copies'):
         assert entry['incremental'] == 'refused' and entry['message'] == 'A new source changes the order of undated copies'
         assert entry['repository_unchanged'] and entry['policy_refusal']
         assert git(repo, 'rev-parse', 'refs/legalize/enforcement-state').strip() == state
     else:
-        assert entry['incremental'] == 'accepted'
+        assert entry['incremental'] == 'accepted' and entry['same_history']
 
 
 # Round-9 counterexample (laws): the revision 201 has an empty law ID, so its identity is its MST

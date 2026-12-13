@@ -687,6 +687,9 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     def touched(identity: str) -> set:
         return build.index.paths[identity] | base.paths.get(identity, set())
 
+    # Every identity with an undated copy is a member, so the subset build lists all undated
+    # copies and _check_undated_order sees their whole preservation order.
+    undated = {key[0] for key in base.undated}
     copied = set()
     first = _with_copies(options, base, new_sources, copied)
     build = compile_subset(options, {**_anchor(options, base), **first}, work / "subset-0")
@@ -720,8 +723,8 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
         # Every core member brings each directory of its paths, so the compiler assigns the same
         # qualified paths there and the same in-group order (the order uses the path when the
         # serials are equal). A directory neighbor does not bring its other directories.
-        wanted = core | {identity for member in core for path in touched(member)
-                         for identity in by_directory[_directory(corpus, path)]}
+        wanted = core | undated | {identity for member in core for path in touched(member)
+                                   for identity in by_directory[_directory(corpus, path)]}
         if wanted <= members:
             break
         members |= wanted
@@ -801,7 +804,10 @@ def _undated_order(git: Git, index: Index) -> list:
             commits[okey[2]] = body["commit_sha"]
     if not commits:
         return []
-    listing = git.run("rev-list", "--first-parent", "--reverse", *sorted(set(commits.values()))).split()
+    # Commit dates are not monotonic here (the initial commit has the build date), so the walk
+    # needs the topological order.
+    listing = git.run("rev-list", "--first-parent", "--topo-order", "--reverse",
+                      *sorted(set(commits.values()))).split()
     position = {sha.decode(): rank for rank, sha in enumerate(listing)}
     return sorted(commits, key=lambda source: (position[commits[source]], source))
 
@@ -812,12 +818,12 @@ def _check_undated_order(target: Git, base: Index, build: Build) -> None:
     Event-date policy refusal: the full build then writes the preservation commits of existing
     undated copies in another order, so it changes the commit SHAs of existing revisions. A
     shadowing refetch of an admrules source can do this, because the compiler lists a shadowed
-    retired copy later. Sources keep their relative order when the compiler lists a subset, so
-    the subset order of the members decides.
+    retired copy later. Every identity with an undated copy is a subset member (plan_update), and
+    sources keep their relative order when the compiler lists a subset, so the subset order
+    decides.
     """
     subset = [source for source in _undated_order(build.git, build.index) if source in base.sources]
-    members = set(subset)
-    if subset != [source for source in _undated_order(target, base) if source in members]:
+    if subset != _undated_order(target, base):
         raise EnforcementUpdateError("A new source changes the order of undated copies")
 
 
