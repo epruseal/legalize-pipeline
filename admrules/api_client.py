@@ -118,8 +118,8 @@ def search_admrules(
 def get_admrule_detail(serial_no: str | int, *, refresh: bool = False) -> bytes:
     """Fetch raw administrative rule detail XML by 행정규칙일련번호."""
     serial_no = str(serial_no)
-    cached = cache.get_detail(serial_no)
-    if cached and not refresh:
+    cached = None if refresh else cache.get_validated_detail(serial_no)
+    if cached:
         logger.debug("Cache hit: admrule detail serial_no=%s", serial_no)
         return cached
 
@@ -132,9 +132,7 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False) -> bytes:
     root, raw = parse_xml(raw, context=f"admrul detail ID={serial_no}")
     _require_no_api_error(root, f"admrul detail ID={serial_no}")
     _require_admrule_detail_root(root, serial_no)
-    returned_serial = root.findtext(".//행정규칙일련번호") or root.findtext(".//ID")
-    if returned_serial != serial_no:
-        raise RuntimeError(f"admrule detail serial mismatch: requested={serial_no} returned={returned_serial}")
+    cache.validate_detail(raw, serial_no)
     cache.put_detail(serial_no, raw)
     return raw
 

@@ -8,6 +8,7 @@ Two-section ledger:
 import fcntl
 import json
 import logging
+import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -193,7 +194,31 @@ def mark_failed_and_quarantine(
     step: str = "",
     law_name: str = "",
 ) -> None:
-    """Record failure and rename the file to a .stale quarantine name."""
+    """Record failure and quarantine only an unpublished stale file."""
+    from core.publication import document_fields, source_tip
+
+    path = Path(path).absolute()
+    repo = next((parent for parent in path.parents if (parent / ".git").exists()), None)
+    if repo is not None and source_tip(repo):
+        relative = path.relative_to(repo).as_posix()
+        def git(*args):
+            result = subprocess.run(["git", "--literal-pathspecs", "-C", str(repo), *args], capture_output=True)
+            if result.returncode:
+                raise PublicationReadError("Cannot inspect failed law publication")
+            return result.stdout
+        tracked = git("ls-tree", "-z", "HEAD", "--", relative)
+        if tracked:
+            raw = git("show", "HEAD:" + relative)
+            fields = document_fields(raw)
+            try:
+                unchanged = path.read_bytes() == raw
+            except OSError as exc:
+                raise PublicationReadError("Cannot read failed law path") from exc
+            if (not unchanged or not fields.get("법령ID") or not fields.get("법령MST")
+                    or git("diff", "--cached", "--name-only", "HEAD", "--", relative)):
+                raise PublicationReadError("Failed law path differs from its publication")
+            mark_failed(mst, reason, detail, step=step, law_name=law_name)
+            return
     mark_failed(mst, reason, detail, step=step, law_name=law_name)
     if path.exists():
         stale = path.with_name("." + path.name + ".stale")

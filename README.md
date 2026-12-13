@@ -344,6 +344,20 @@ Markdown 변환 규칙:
   다시 실행됩니다. 이는 24시간 동안 실행 중인 작업을 유지하는 방식이 아니며,
   실제 시작 시각은 GitHub 예약 지연과 공유 캐시 작업 대기열에 따라 늦어질 수 있습니다.
 
+## compiler 기준본 인수
+
+법령과 행정규칙 update는 공포일 및 발령일 compiler 기준본만 명시적으로 인수합니다. `--compiler-manifest <파일>`과 `--compiler-attachments on|off`를 함께 전달합니다. manifest 기본 위치는 compiler 출력 경로에 `.date-index.json`을 붙인 외부 sidecar입니다. clone은 sidecar를 복사하지 않으므로 위치를 명시해야 합니다. 첨부 선언은 호출자의 입력이며 manifest가 인증하는 값이 아닙니다. ON 선언에는 실제 `--attachments` 또는 `--prepare-attachments` 렌더 모드가 필요합니다. 직접 함수의 준비 옵션도 ON으로 검사하며 OFF 선언과 함께 쓰면 수집 전에 거부합니다. 명시 인수의 dry-run 준비는 기존 첨부 루트에서 읽기 렌더링만 수행합니다. 루트가 없으면 만들지 않고 거부합니다. manifest 없는 종전 dry-run 준비 동작은 유지합니다.
+
+인수는 완성 bare 출력의 바깥 및 안쪽 schema, corpus, 날짜 기준, 원천 날짜 필드와 build HEAD를 검사합니다. build HEAD는 고정 기준점이며 현재 HEAD와 같거나 조상이어야 합니다. 후속 update는 같은 manifest를 재사용하며 manifest를 수정하지 않습니다. 완전한 Git 이력이 필요합니다. shallow, graft, replace, partial 및 promisor 저장소와 빈 역사 identity는 지원하지 않습니다. 행정규칙은 필터 없는 `--commit` 호출만 지원하며 full build snapshot 정책과 applied boolean을 확인합니다. applied 값은 true와 false 모두 정상입니다. 각 revision의 `repeal` boolean은 build HEAD의 검증된 본문 또는 폐지 사건 종류와 일치해야 합니다. 선행 본문이 없는 정상 폐지 사건도 전량 대조에 포함합니다. 원 ID가 없는 폐지나 명시 종류가 폐지와 모순되는 사건은 명시 인수와 후보 게시 전에 거부합니다. 종류 표식 없는 정상 compiler 폐지는 허용하며 manifest 전량 대조는 고정 build HEAD에만 적용합니다.
+
+시행일 전용 경로나 확정 기록이 있는 저장소는 legacy 호출에서도 거부합니다. 일반 `시행일자` 필드는 거부 근거가 아닙니다. manifest 없는 종전 명령은 legacy로 유지하지만 검증된 compiler 인수 성공으로 세지 않습니다. 표식과 manifest를 제거한 출처 불명 clone의 날짜 모드는 판별하지 못합니다. 이 한계는 시행일 저장소 지원이나 guard 우회 권한이 아닙니다.
+
+법령 직접 함수의 반환은 처리 결과까지입니다. 쓰기 CLI는 metadata 후처리까지 마쳐야 성공하며 dry-run CLI는 metadata를 쓰지 않습니다. 행정규칙은 원 게시 bytes와 같은 선택판만 후보 worktree 안에서 현행 투영하며 원 revision event를 중복 게시하지 않습니다. 본문 교정과 검증되지 않은 identity 삭제는 rebuild를 요구합니다. 기게시 비선택판도 실행 내 Git 게시인덱스와 현재 상세 캐시로 원 게시와 대조합니다. 필요한 기게시 상세가 없으면 공개 오류로 보류하며 전 이력을 추가 수신하지 않습니다. 검증 대상은 가변 snapshot의 이전값에 의존하지 않으므로 fetch-only가 관측을 저장해도 실패한 판을 재시도에서 놓치지 않습니다. 비선택판의 최상위 `현행여부` Y/N 관측 차이만 허용합니다. 본문과 폐지 기록을 함께 조회하여 같은 serial의 identity 변경을 거부합니다. 원 게시를 확정하지 못한 기게시판은 신규판으로 취급하지 않습니다. legacy 빈 ID의 serial 대체는 원 게시 검증에도 적용하지만 명시 compiler 인수에서는 계속 거부합니다. 실제 본문이 없는 폐지 사건은 다른 identity의 본문 경로를 예약하지 않습니다. 현재 경로 소유와 각 `(identity, serial)`의 검증된 원 경로를 구분합니다. 기게시판 경로는 목록 순서로 재배정하지 않으며 정상 이름변경 이력의 여러 경로는 보존합니다. 비선택 과거판의 원 경로와 blob 대조는 현재 점유를 바꾸지 않습니다. 비었거나 같은 소유자가 쓰는 선택 기게시 경로는 신규 배정 전에 예약합니다. 다른 현재 소유자가 쓰는 과거 선택판은 조회만 하고, 신규 import가 실제 이동을 마친 뒤 최종 snapshot에서 복원합니다. 엄격 증분의 신규 경로는 발령순 실제 쓰기 직전에 현재 후보 점유로 확정합니다. 완료한 이동만 반영하며 미래 이동으로 경로를 미리 비우지 않습니다. 일반 cache import와 rebuild의 사전 경로 배정 및 커밋 순서는 유지합니다. 엄격 증분의 날짜와 정수 serial 동률은 별도 빈 계획 registry에서 기존 cache순 allocator로 계산한 경로를 보조 키로 씁니다. 계획에는 기게시판과 폐지판도 포함하지만 실제 예약과 역사 경로 검증에는 쓰지 않습니다. 같은 이름과 번호의 충돌은 기존 allocator도 입력순으로 배정하므로 모든 정수 동률의 입력순 또는 분할 독립성을 보장하지 않습니다. 원문 serial 문자열 순서나 정수 신원 정규화 정책은 추가하지 않습니다. 최종 snapshot은 검증된 전체 선택의 목적지로 이동 소유와 잔류 소유를 구분하여 기게시판끼리의 이동도 처리합니다. 전체 선택의 경로 교환은 선택 밖 소유를 보존하며 동일 재실행에서 추가 커밋을 만들지 않습니다. 상세 검증과 렌더는 같은 serial 추출 결과를 사용합니다. 빈 후보는 건너뛰되 전량 빈값과 서로 다른 후보값은 거부하며, 렌더된 신원도 게시 전에 대조합니다. 상세 소비자는 캐시 키와 XML serial 별칭의 일치를 확인하며 raw 캐시 왕복 계약은 유지합니다. 빈 입력도 후보 검증을 거치며 숨긴 untracked 파일도 dirty로 거부합니다. 과거판 날짜순 복구 대기는 별도 과업이며 이 인수가 복구 완료를 뜻하지 않습니다.
+
+재현 검사는 기존 시험 환경에서 `python -m pytest tests/test_core/test_compiler_handoff.py tests/test_core/test_compiler_integration.py --basetemp=<새 전용 경로>`로 실행합니다. 실행 전에 `LEGALIZE_COMPILER_BIN_DIR`에 검증된 두 compiler 바이너리 디렉터리를 지정합니다. `LEGALIZE_LAWS_COMPILER_SHA256`과 `LEGALIZE_ADMIN_COMPILER_SHA256`에는 각 파일을 `sha256sum`으로 확인한 값을 제공합니다. 통합 검사는 입력 부재나 해시 불일치를 실패로 남기며 개인 scratch를 기본값으로 찾거나 skip하지 않습니다. 깨끗한 checkout도 같은 명시 입력을 사용합니다. compiler 재빌드와 CI 서비스 추가는 이 로컬 게이트의 자동 단계가 아닙니다.
+
+사용자는 커밋 실행 중 대상 저장소의 단일 작성자 조건을 승인했습니다. 호출자는 기존 수집 락을 수집 시작부터 후보 게시 및 checkout 후처리 종료까지 유지해야 합니다. 직접 API와 CLI는 자체 락을 제공하지 않으므로 호출자가 같은 조건을 보장합니다. 외부의 동시 checkout, commit과 파일 수정은 지원 범위 밖입니다. 감지한 ref, SHA와 dirty 변경은 거부합니다. 게시 ref의 예상 이전 SHA CAS와 작업 tree 전이는 별개이며 원자적이지 않습니다. CAS 뒤 checkout 실패는 새 ref를 보존하는 공개 오류로 남깁니다. 이때 원래 SHA와 새 SHA 및 작업 tree를 검사하고 단일 작성자 조건에서 `git read-tree -m -u <원래SHA> <새SHA>`로 안전 전이를 완료합니다. dirty 파일이 충돌하면 명령을 강제하거나 reset하지 않습니다. 후처리 복구 뒤 같은 update는 게시된 이력으로 중복을 거릅니다. compiler 소스의 빌드 후 Git 상태를 확인하지 못한 경우 그 한계를 별도로 기록합니다.
+
 ## 환경 설정
 
 ```bash

@@ -37,7 +37,11 @@ def test_candidate_keeps_pending_at_final_repo(tmp_path, monkeypatch, failure):
     original = subprocess.run
     if failure == "ff":
         def fail_merge(args, **kwargs):
-            if "merge" in args:
+            if "update-ref" in args:
+                position = args.index("update-ref")
+                assert args[position + 1:position + 3] == ["--no-deref", "refs/heads/main"]
+                assert args[position + 4] == old_head.decode().strip()
+                assert args[position + 3] != old_head.decode().strip()
                 raise subprocess.CalledProcessError(1, args)
             return original(args, **kwargs)
         monkeypatch.setattr(subprocess, "run", fail_merge)

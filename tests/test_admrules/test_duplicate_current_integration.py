@@ -72,20 +72,7 @@ def test_duplicate_current_source_through_daily_entrypoints(tmp_path, monkeypatc
                         "commit", "--allow-empty", "-m", "initial"], check=True, capture_output=True)
         args = ["admrules.update", "--repo", str(repo), "--workers", "1", "--days", "14", "--commit"]
         monkeypatch.setattr(sys, "argv", args)
-        if current_serial == "2100000241092":
-            from admrules import rebuild
-
-            with pytest.raises(SystemExit, match="rebuild required"):
-                update.main()
-            assert not list(repo.rglob("본문.md"))
-            repo = tmp_path / "rebuilt"
-            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
-            monkeypatch.setattr(sys, "argv", ["admrules.rebuild", "--repo", str(repo), "--commit"])
-            rebuild.main()
-            args[2] = str(repo)
-            monkeypatch.setattr(sys, "argv", args)
-        else:
-            update.main()
+        update.main()
 
     selection = snapshot.load_current_snapshot()
     assert selection["rules"] == {"2088530": current_serial}
@@ -103,11 +90,29 @@ def test_duplicate_current_source_through_daily_entrypoints(tmp_path, monkeypatc
         assert current_serial in files[0].read_text()
         log = subprocess.check_output(["git", "-C", str(repo), "log", "--format=%B"], text=True)
         assert all(f"행정규칙일련번호: {serial}" in log for serial in serials)
+        from core.publication import publication_state
+        from admrules.converter import xml_to_markdown
+        originals = publication_state(repo).originals
+        assert set(originals) == {("2088530", serial) for serial in serials}
+        preserved = {}
+        for identity, serial in originals:
+            references = originals[(identity, serial)]
+            assert len(references) == 1
+            path, blob = next(iter(references))
+            content = subprocess.check_output(["git", "-C", str(repo), "cat-file", "blob", blob.decode()])
+            assert content == xml_to_markdown(cache.get_detail(serial)).encode()
+            preserved[(identity, serial)] = (path, blob, content)
         head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
     request_count = len(requests)
     if entrypoint == "update":
         update.main()
         assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]) == head
+        assert publication_state(repo).originals == originals
+        for (_, serial), (path, blob, content) in preserved.items():
+            assert subprocess.check_output(["git", "-C", str(repo), "cat-file", "blob", blob.decode()]) == content
+            events = subprocess.check_output(["git", "-C", str(repo), "log", "--format=%H", f"--grep=^행정규칙일련번호: {serial}$"], text=True).splitlines()
+            assert len(events) == 1
+            assert subprocess.check_output(["git", "-C", str(repo), "show", events[0] + ":" + path.decode()]) == content
     else:
         fetch_cache.main()
     assert snapshot.load_current_snapshot()["rules"] == {"2088530": current_serial}

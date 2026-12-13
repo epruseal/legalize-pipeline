@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 
 import yaml
 
-from core.attachments import AttachmentCacheError, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, prepare_attachments
+from core.attachments import AttachmentCacheError, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from .api_client import get_law_detail, get_law_history, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
@@ -222,8 +222,15 @@ def update(
     backfill_missing_from_cache: bool = False,
     cache_backfill_recent_days: int = DEFAULT_RECENT_DAYS,
     attachment_preparation: PreparationOptions | None = None,
+    compiler_manifest=None,
+    compiler_attachments: str | None = None,
 ) -> int:
     """Query API for recently amended laws and import their latest versions."""
+    from core.compiler_handoff import require_compiler_handoff
+    require_compiler_handoff(KR_DIR.parent, "laws", manifest=compiler_manifest, attachments=compiler_attachments,
+                             planned_rendering=effective_rendering(prepare=attachment_preparation is not None))
+    if attachment_preparation is not None and (not dry_run or compiler_manifest is not None):
+        configure_preparation_rendering(dry_run=dry_run)
     from core.recovery import pending
     pending(KR_DIR.parent)
     if not LAW_API_KEY:
@@ -527,8 +534,14 @@ def main():
             f"(default: {DEFAULT_RECENT_DAYS})."
         ),
     )
+    from core.compiler_handoff import add_compiler_arguments
+    add_compiler_arguments(parser)
     add_preparation_arguments(parser)
     args = parser.parse_args()
+    from core.compiler_handoff import require_compiler_handoff
+    require_compiler_handoff(KR_DIR.parent, "laws", manifest=args.compiler_manifest,
+                             attachments=args.compiler_attachments,
+                             planned_rendering=effective_rendering(prepare=args.prepare_attachments, requested=args.attachments))
     attachment_preparation = apply_preparation_arguments(args)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -546,6 +559,8 @@ def main():
             backfill_missing_from_cache=args.backfill_missing_from_cache,
             cache_backfill_recent_days=args.cache_backfill_recent_days,
             attachment_preparation=attachment_preparation,
+            compiler_manifest=args.compiler_manifest,
+            compiler_attachments=args.compiler_attachments,
         )
     except PublicationReadError:
         raise
