@@ -787,6 +787,40 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     return Plan(new, rebuilt, build, enforcement, promulgation, start, rebuilt_paths)
 
 
+def _undated_order(git: Git, index: Index) -> list:
+    """Return the undated source paths in the order of their preservation commits.
+
+    The compiler writes one preservation commit per undated source, in its source order, right
+    after the initial commit, and the date index points each undated body to that commit. The
+    walk starts at these commits, so it reads only the start of the history.
+    """
+    commits = {}
+    for okey in index.undated:
+        body = index.revisions[index.sources[okey[2]]].get("body") or {}
+        if body.get("commit_sha"):
+            commits[okey[2]] = body["commit_sha"]
+    if not commits:
+        return []
+    listing = git.run("rev-list", "--first-parent", "--reverse", *sorted(set(commits.values()))).split()
+    position = {sha.decode(): rank for rank, sha in enumerate(listing)}
+    return sorted(commits, key=lambda source: (position[commits[source]], source))
+
+
+def _check_undated_order(target: Git, base: Index, build: Build) -> None:
+    """Refuse a new source that changes the order of existing undated copies.
+
+    Event-date policy refusal: the full build then writes the preservation commits of existing
+    undated copies in another order, so it changes the commit SHAs of existing revisions. A
+    shadowing refetch of an admrules source can do this, because the compiler lists a shadowed
+    retired copy later. Sources keep their relative order when the compiler lists a subset, so
+    the subset order of the members decides.
+    """
+    subset = [source for source in _undated_order(build.git, build.index) if source in base.sources]
+    members = set(subset)
+    if subset != [source for source in _undated_order(target, base) if source in members]:
+        raise EnforcementUpdateError("A new source changes the order of undated copies")
+
+
 # ----------------------------------------------------------------------------
 # Replay
 
@@ -1162,6 +1196,8 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
         if changed:
             _check_published_history(options, base, changed, run_dir / "history-revisions")
     plan = plan_update(options, base, new_sources, run_dir) if new_sources else None
+    if plan and base.undated:
+        _check_undated_order(target, base, plan.build)
     used = {key[2] for key in plan.new} if plan else set()
     for source in new_sources:
         if source not in used:

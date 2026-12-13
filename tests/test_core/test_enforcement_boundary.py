@@ -41,7 +41,8 @@ POLICY = ('A published source changed', 'missing from the cache', 'changes the e
 ORDER_POLICY = 'Subset order differs from the baseline date group'
 # Event-date refusals: the full build puts the preservation commit of undated copies elsewhere, so
 # it changes the commit SHAs of existing revisions.
-EVENT_POLICY = ('A new source has no event date', 'A new source moves the first event date of undated copies')
+EVENT_POLICY = ('A new source has no event date', 'A new source moves the first event date of undated copies',
+                'A new source changes the order of undated copies')
 # The Python JSON reader has a nesting limit; serde has none for ignored values.
 NESTING_POLICY = 'Law history nesting exceeds the reader limit'
 COMPILER_REFUSALS = ('Compiler subset build failed', 'The compiler refuses the law history cache')
@@ -540,3 +541,48 @@ def test_admrules_directory_member_with_a_suffix_path_elsewhere(root, monkeypatc
     after = set(git(repo, '-c', 'core.quotepath=false', 'log', '--format=', '--name-only', 'refs/heads/main').splitlines())
     # No subset path leaks: the history only adds the paths of the new rule.
     assert {path for path in after - before if '새 지침' not in path and not path.startswith('.legalize/')} == set()
+
+
+# Round-9 counterexample (admrules): a refetch of the archived undated serial 2001 shadows the
+# retired copy. The compiler then lists the retired copy after the other undated copy 3001, so the
+# full build writes the preservation commits in another order and changes their SHAs. The subset
+# holds both undated copies in the new order, so the update refuses before publication. With one
+# undated copy, the order cannot change and the update matches the full build.
+@pytest.mark.parametrize('case', ['two_undated_copies', 'control_one_undated_copy'])
+def test_admrules_refetch_that_reorders_undated_copies(root, monkeypatch, case):
+    from admrules import cache as admrule_cache
+    sources = {'1001': rule('RA', '1001', '기준 지침', '20200101', '20200201', '기준'),
+               'retired/2001': rule('RB', '2001', '미정 지침', '00000000', '99991231', '미정')}
+    if case == 'two_undated_copies':
+        sources['3001'] = rule('RC', '3001', '다른 미정 지침', '00000000', '99991231', '다른 본문')
+    repo, manifest, cache = baseline(root, 'admrules', sources)
+    update(options(root, 'admrules', repo, cache, manifest))
+    state = git(repo, 'rev-parse', 'refs/legalize/enforcement-state').strip()
+    monkeypatch.setattr(admrule_cache, 'CACHE_DIR', cache)
+    admrule_cache.put_detail('2001', rule('RD', '2001', '새 지침', '20260101', '20260201', '새 본문', ministry='법무부'))
+    entry = compare(root, repo, cache, 'admrules', 'undated_order_' + case)
+    assert entry['full_exit'] == 0
+    if case == 'two_undated_copies':
+        assert entry['incremental'] == 'refused' and entry['message'] == 'A new source changes the order of undated copies'
+        assert entry['repository_unchanged'] and entry['policy_refusal']
+        assert git(repo, 'rev-parse', 'refs/legalize/enforcement-state').strip() == state
+    else:
+        assert entry['incremental'] == 'accepted'
+
+
+# Round-9 counterexample (laws): the revision 201 has an empty law ID, so its identity is its MST
+# '201'. The revision 401 has the explicit law ID '201' in another directory. The identity '201'
+# then spans 공통법 and 별개법. A new revision of C in 공통법 must rebuild the shared path closure
+# and compare the whole directories of all core members, or the update refuses an input that the
+# full build accepts.
+def test_laws_empty_law_id_shares_an_identity_with_an_explicit_law_id(root):
+    def entry(identity, name, serial, day):
+        date = f'202101{day:02d}'
+        return law(identity, name, serial, date, date, serial)
+
+    sources = {'101': entry('A', '공통법', '101', 1), '201': entry('', '공통법', '201', 2),
+               '301': entry('C', '공통법', '301', 3), '401': entry('201', '별개법', '401', 4)}
+    repo, manifest, cache = baseline(root, 'laws', sources)
+    update(options(root, 'laws', repo, cache, manifest))
+    write(cache / 'detail/302.xml', entry('C', '공통법', '302', 5))
+    assert compare(root, repo, cache, 'laws', 'empty_law_id_identity')['incremental'] == 'accepted'
