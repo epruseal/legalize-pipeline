@@ -494,3 +494,49 @@ def test_identities_on_a_shared_path_replay_from_the_subset(root):
     entry_ = compare(root, repo, cache, 'laws', 'shared_qualified_path')
     assert entry_['incremental'] == 'accepted'
     assert not git(repo, 'ls-tree', '-r', 'refs/heads/main', '--', 'kr/공통법/법률(법률).md').strip()
+
+
+# Production shape (admrules): RQ claims the plain path of '공통 지침' in 국토교통부 first in compiler
+# file order, so the revision 1002 of RM gets a '_제1002호' suffix there. RM has another revision
+# in 법무부. A new rule that joins 법무부 makes RM a directory member, but RQ stays out of the
+# subset, so 1002 gets the plain path in the subset build. The update compares 1002 without its
+# path, and the published history keeps the baseline commit with the suffix path.
+Q = rule('RQ', '1001', '공통 지침', '20200101', '20200201', 'Q 본문', ministry='국토교통부')
+M1 = rule('RM', '1002', '공통 지침', '20200301', '20200401', 'M 본문1', ministry='국토교통부')
+M2 = rule('RM', '1003', '공통 지침', '20210301', '20210401', 'M 본문2', ministry='법무부')
+D = rule('RD', '1500', '날짜 지침', '20261201', '20261218', 'D 본문', ministry='법무부')
+SPREAD = {
+    'direct': ({'1001': Q, '1002': M1, '1003': M2},
+               rule('RN', '9001', '새 지침', '20261202', '20261218', 'N 본문', ministry='법무부')),
+    # Round-7 variant: the new rule is in another ministry and meets 법무부 through a date neighbor.
+    'date_neighbor': ({'1001': Q, '1002': M1, '1003': M2, '1500': D},
+                      rule('RN', '9001', '새 지침', '20261203', '20261218', 'N 본문', ministry='교육부')),
+    # The date neighbor is also a directory neighbor of RM, and RM itself is a date neighbor.
+    'date_and_directory_overlap': ({'1001': Q, '1002': M1, '1003': M2, '1500': D},
+                                   rule('RN', '9001', '새 지침', '20210301', '20210401', 'N 본문', ministry='법무부')),
+    'later_suffix_revision': ({'1001': Q, '1002': rule('RM', '1002', '공통 지침', '20261201', '20261225', 'M 본문1',
+                                                        ministry='국토교통부'), '1003': M2},
+                              rule('RN', '9001', '새 지침', '20261202', '20261218', 'N 본문', ministry='법무부')),
+    'later_member_revision': ({'1001': Q, '1002': M1, '1003': M2,
+                               '1005': rule('RM', '1005', '공통 지침', '20261210', '20261225', 'M 본문3', ministry='법무부')},
+                              rule('RN', '9001', '새 지침', '20261202', '20261218', 'N 본문', ministry='법무부')),
+    'control_plain_path': ({'1004': rule('RQ', '1004', '공통 지침', '20200101', '20200201', 'Q 본문', ministry='국토교통부'),
+                            '1002': M1, '1003': M2},
+                           rule('RN', '9001', '새 지침', '20261202', '20261218', 'N 본문', ministry='법무부')),
+}
+
+
+@pytest.mark.parametrize('case', sorted(SPREAD))
+def test_admrules_directory_member_with_a_suffix_path_elsewhere(root, monkeypatch, case):
+    from admrules import cache as admrule_cache
+    sources, new = SPREAD[case]
+    repo, manifest, cache = baseline(root, 'admrules', sources)
+    update(options(root, 'admrules', repo, cache, manifest))
+    monkeypatch.setattr(admrule_cache, 'CACHE_DIR', cache)
+    admrule_cache.put_detail('9001', new)
+    before = set(git(repo, '-c', 'core.quotepath=false', 'log', '--format=', '--name-only', 'refs/heads/main').splitlines())
+    entry = compare(root, repo, cache, 'admrules', 'suffix_elsewhere_' + case)
+    assert entry['incremental'] == 'accepted'
+    after = set(git(repo, '-c', 'core.quotepath=false', 'log', '--format=', '--name-only', 'refs/heads/main').splitlines())
+    # No subset path leaks: the history only adds the paths of the new rule.
+    assert {path for path in after - before if '새 지침' not in path and not path.startswith('.legalize/')} == set()

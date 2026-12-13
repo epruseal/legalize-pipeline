@@ -702,14 +702,24 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
         paths = {path for identity in identities for path in touched(identity)}
         dates = {(kind, build.index.events[key][position]) for key in new
                  for position, kind in ((0, "e"), (1, "p")) if build.index.events[key][position] is not None}
-        core = set(identities)
+        # Identities that write or delete a path of a rebuilt identity replay from the subset too,
+        # so every commit on that path comes from one compiler run. They are core members.
+        rebuilt = set(identities)
+        while True:
+            grown = rebuilt | {identity for member in rebuilt for path in touched(member)
+                               for identity in by_path[path]}
+            if grown == rebuilt:
+                break
+            rebuilt = grown
+        core = set(rebuilt)
         core |= {identity for path in paths for identity in by_ancestor[path]}
         core |= {identity for path in paths for end in range(1, path.count("/") + 1)
                  for identity in by_path[path.rsplit("/", end)[0]]}
         core |= {identity for date in dates for identity in by_date[date]}
         core |= {identity for key in new for identity in by_tie[build.index.ties[key]]}
-        # Every member brings its directory, so the compiler assigns the same qualified paths and
-        # the same in-group order (the order uses the path when the serials are equal).
+        # Every core member brings each directory of its paths, so the compiler assigns the same
+        # qualified paths there and the same in-group order (the order uses the path when the
+        # serials are equal). A directory neighbor does not bring its other directories.
         wanted = core | {identity for member in core for path in touched(member)
                          for identity in by_directory[_directory(corpus, path)]}
         if wanted <= members:
@@ -723,18 +733,13 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     else:
         raise EnforcementUpdateError("Subset build range does not converge")
 
-    # Identities that write or delete a path of a rebuilt identity replay from the subset too,
-    # so every commit on that path comes from one compiler run.
-    rebuilt = set(identities)
-    while True:
-        grown = rebuilt | {identity for member in rebuilt for path in touched(member)
-                           for identity in by_path[path]}
-        if grown == rebuilt:
-            break
-        rebuilt = grown
-    if not rebuilt <= members | identities:
-        raise EnforcementUpdateError("A shared path reaches outside the subset build")
     rebuilt_paths = {path for identity in rebuilt for path in touched(identity)}
+    # The subset holds these directories whole. A revision in another directory belongs to a
+    # directory neighbor; its path can differ in the subset because a claimant of that path is
+    # missing. Such a revision is compared without its path, and it is safe: it is not in a
+    # date group of a new revision (date and tie neighbors are core members), and its identity
+    # is not rebuilt, so ``replay`` moves its baseline commit and baseline date-index file.
+    whole = {_directory(corpus, path) for member in core for path in touched(member)}
 
     subset = build.index
     for key in subset.events:
@@ -750,7 +755,12 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
             continue
         if key not in base.revisions:
             raise EnforcementUpdateError("An existing source changes its revision copy")
-        if _normalized(revision, True) != _normalized(base.revisions[key], True):
+        strict = _directory(corpus, base.revisions[key]["canonical_path"]) in whole
+        if not strict and key[0] in rebuilt:
+            # Not reached: a rebuilt identity is a core member, so all its directories are whole.
+            # The check keeps a subset path out of the published history.
+            raise EnforcementUpdateError("A rebuilt identity has a revision outside the subset directories")
+        if _normalized(revision, strict) != _normalized(base.revisions[key], strict):
             raise EnforcementUpdateError(f"A new source changes the existing revision {key[1]} of {key[0]}")
     for key in base.revisions:
         if key[0] in members and key not in subset.revisions:
@@ -897,6 +907,9 @@ def replay(options, target: Git, head: str, base: Index, plan: Plan, candidate: 
                 source = build if key[0] in plan.identities else None
                 commit = (build.revision_commits if source else revisions)[key]
                 if not source and any(path in plan.paths for _, path, _ in commit.changes):
+                    # Not reached: an identity that writes or deletes a path of a rebuilt identity
+                    # is rebuilt itself (``plan_update``). The check keeps the two sources of
+                    # commits apart on one path.
                     raise EnforcementUpdateError("A baseline commit changes a path of a rebuilt identity")
                 changes = []
                 for status, path, blob in commit.changes:
