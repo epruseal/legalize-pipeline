@@ -598,3 +598,45 @@ def test_laws_empty_law_id_shares_an_identity_with_an_explicit_law_id(root):
     update(options(root, 'laws', repo, cache, manifest))
     write(cache / 'detail/302.xml', entry('C', '공통법', '302', 5))
     assert compare(root, repo, cache, 'laws', 'empty_law_id_identity')['incremental'] == 'accepted'
+
+
+# Round-9 verifier probes (admrules). claim_spread: the new rule RN takes the plain path of RJ,
+# which also has a revision in another ministry. The full build moves the RJ path, so the update
+# refuses with a policy message; RJ is rebuilt and thus a core member, so its other directory is
+# whole and the defensive refusal stays unreachable. stale_member: RK is a member from an earlier
+# round only, and its revision 3010 after the start date has a subset path that differs from the
+# baseline. That path must not reach the published history.
+VERIFIER9 = {
+    'claim_spread': (
+        {'2001': rule('RJ', '2001', '공통 지침', '20200101', '20200201', 'J 본문1', ministry='법무부'),
+         '2002': rule('RJ', '2002', '공통 지침', '20210101', '20210201', 'J 본문2', ministry='국토교통부')},
+        ('2000', rule('RN', '2000', '공통 지침', '20261202', '20261218', 'N 본문', ministry='국토교통부'))),
+    'stale_member': (
+        {'1000': rule('RA', '1000', '환경 지침', '20190101', '20190201', 'A 본문', ministry='환경부'),
+         '3001': rule('RJ', '3001', '공통 지침', '20200101', '20200201', 'J 본문1', ministry='국토교통부'),
+         '3005': rule('RJ', '3005', '법무 지침', '20210101', '20210201', 'J 본문2', ministry='법무부'),
+         '3006': rule('RK', '3006', '기타 지침', '20210301', '20210401', 'K 본문1', ministry='법무부'),
+         '3009': rule('RL', '3009', '교육 지침', '20200501', '20200601', 'L 본문', ministry='교육부'),
+         '3010': rule('RK', '3010', '교육 지침', '20261201', '20261225', 'K 본문2', ministry='교육부')},
+        ('3100', rule('RN', '3100', '공통 지침', '20261202', '20261218', 'N 본문', ministry='국토교통부'))),
+}
+
+
+@pytest.mark.parametrize('case', sorted(VERIFIER9))
+def test_admrules_claim_moves_and_stale_members(root, monkeypatch, case):
+    from admrules import cache as admrule_cache
+    sources, (serial, raw) = VERIFIER9[case]
+    repo, manifest, cache = baseline(root, 'admrules', sources)
+    update(options(root, 'admrules', repo, cache, manifest))
+    monkeypatch.setattr(admrule_cache, 'CACHE_DIR', cache)
+    admrule_cache.put_detail(serial, raw)
+    log = ('-c', 'core.quotepath=false', 'log', '--format=', '--name-only', 'refs/heads/main')
+    before = set(git(repo, *log).splitlines())
+    entry = compare(root, repo, cache, 'admrules', 'verifier9_' + case)
+    if case == 'claim_spread':
+        assert entry['incremental'] == 'refused' and entry['policy_refusal']
+        assert entry['message'] == 'A new source changes the existing revision 2002 of RJ'
+    else:
+        assert entry['incremental'] == 'accepted'
+        added = {path for path in set(git(repo, *log).splitlines()) - before if path and not path.startswith('.legalize/')}
+        assert added and all('공통 지침_제3100호' in path for path in added)

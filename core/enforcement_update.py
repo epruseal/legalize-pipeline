@@ -738,8 +738,9 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
 
     rebuilt_paths = {path for identity in rebuilt for path in touched(identity)}
     # The subset holds these directories whole. A revision in another directory belongs to a
-    # directory neighbor; its path can differ in the subset because a claimant of that path is
-    # missing. Such a revision is compared without its path, and it is safe: it is not in a
+    # member that is not core: a directory neighbor, a member from an earlier round, or an
+    # identity with an undated copy. Its path can differ in the subset because a claimant of that
+    # path is missing. Such a revision is compared without its path, and it is safe: it is not in a
     # date group of a new revision (date and tie neighbors are core members), and its identity
     # is not rebuilt, so ``replay`` moves its baseline commit and baseline date-index file.
     whole = {_directory(corpus, path) for member in core for path in touched(member)}
