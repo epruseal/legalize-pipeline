@@ -1,0 +1,878 @@
+"""Compare incremental effective-date updates with real full compiler builds."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+
+import pytest
+
+from core import enforcement_update
+from core.enforcement_update import EnforcementUpdateError, Options, update
+
+
+def compiler(corpus):
+    directory = os.environ.get('LEGALIZE_COMPILER_BIN_DIR')
+    assert directory, 'Set LEGALIZE_COMPILER_BIN_DIR for the real compiler gate'
+    name = enforcement_update.BINARIES[corpus]
+    expected = os.environ.get('LEGALIZE_LAWS_COMPILER_SHA256' if corpus == 'laws' else 'LEGALIZE_ADMIN_COMPILER_SHA256')
+    assert expected, 'Supply the compiler SHA256 for this gate'
+    binary = Path(directory) / name
+    assert hashlib.sha256(binary.read_bytes()).hexdigest() == expected
+    return binary, expected
+
+
+def git(repo, *args):
+    return subprocess.check_output(['git', '-C', str(repo), *args]).decode()
+
+
+def law(lid, name, mst, pdate, edate, body, kind='법률', amendment='일부개정'):
+    return (f'<법령><기본정보><법령ID>{lid}</법령ID><공포일자>{pdate}</공포일자><공포번호>{mst}</공포번호>'
+            f'<법종구분>{kind}</법종구분><법령명_한글>{name}</법령명_한글><시행일자>{edate}</시행일자>'
+            f'<제개정구분명>{amendment}</제개정구분명></기본정보>'
+            f'<조문><조문단위><조문번호>1</조문번호><조문내용>{body}</조문내용></조문단위></조문></법령>').encode()
+
+
+def rule(rid, serial, name, idate, edate, body, amendment='일부개정', ministry='행정안전부'):
+    return (f'<AdmRulService><행정규칙ID>{rid}</행정규칙ID><행정규칙일련번호>{serial}</행정규칙일련번호>'
+            f'<행정규칙명>{name}</행정규칙명><행정규칙종류>고시</행정규칙종류><소관부처명>{ministry}</소관부처명>'
+            f'<발령번호>제{serial}호</발령번호><발령일자>{idate}</발령일자><시행일자>{edate}</시행일자>'
+            f'<제개정구분명>{amendment}</제개정구분명><현행연혁구분>연혁</현행연혁구분>'
+            f'<조문내용>{body}</조문내용></AdmRulService>').encode()
+
+
+LAWS = {
+    '501': law('000001', '가법', '501', '20200101', '20200201', '가 본문1'),
+    '502': law('000001', '가법', '502', '20210101', '20270101', '가 본문2'),
+    '601': law('000002', '나법', '601', '20200115', '20200301', '나 본문1'),
+    '701': law('000003', '다법', '701', '20261205', '20261206', '다 본문1'),
+}
+RULES = {
+    '1001': rule('R1', '1001', '가 지침', '20200101', '20200201', '가 지침 본문1'),
+    '1003': rule('R1', '1003', '가 지침', '20210101', '20270101', '가 지침 본문3'),
+    '2001': rule('R2', '2001', '나 지침', '20200115', '20200301', '나 지침 본문1'),
+}
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    monkeypatch.setattr(socket, 'create_connection', lambda *a, **kw: pytest.fail('network'))
+    return tmp_path
+
+
+def cache_dir(root, corpus, sources, history=None):
+    cache = root / 'cache'
+    detail = cache / 'detail' if corpus == 'laws' else cache
+    detail.mkdir(parents=True, exist_ok=True)
+    for name, raw in sources.items():
+        path = detail / (name + '.xml')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+    if history is not None:
+        (cache / 'history').mkdir(exist_ok=True)
+        (cache / 'history' / 'h.json').write_text(json.dumps(history, ensure_ascii=False))
+    return cache
+
+
+def full_build(root, corpus, sources, history=None, ledger=None):
+    root.mkdir(parents=True)
+    cache = cache_dir(root, corpus, sources, history)
+    binary, _ = compiler(corpus)
+    output, manifest = root / 'out.git', root / 'manifest.json'
+    result = subprocess.run([str(binary), str(cache), '-o', str(output), '--manifest', str(manifest),
+                             '--commit-date-basis', 'enforcement', *(['--llm-ledger', str(ledger)] if ledger else [])],
+                            capture_output=True)
+    assert result.returncode == 0, result.stderr.decode()
+    return output, manifest, cache
+
+
+def options(root, corpus, repo, cache, manifest=None):
+    binary, digest = compiler(corpus)
+    return Options(corpus=corpus, repo=repo, cache=cache, compiler=binary, compiler_sha256=digest,
+                   work_dir=root / 'work', compiler_manifest=manifest)
+
+
+def baseline(root, corpus, sources, history=None):
+    output, manifest, cache = full_build(root / 'base', corpus, sources, history)
+    repo = root / 'target.git'
+    shutil.copytree(output, repo)
+    return repo, manifest, cache
+
+
+def history_log(repo):
+    return git(repo, 'log', '--format=%H %T %s', 'refs/heads/main')
+
+
+def assert_same_as_full(root, corpus, repo, sources, name, history=None):
+    expected, _, _ = full_build(root / name, corpus, sources, history)
+    assert git(repo, 'rev-parse', 'refs/heads/main') == git(expected, 'rev-parse', 'refs/heads/main')
+    assert history_log(repo) == history_log(expected)
+
+
+def repository_state(repo):
+    files = sorted(str(path.relative_to(repo)) + f':{path.stat().st_size}'
+                   for path in Path(repo).rglob('*') if path.is_file())
+    return git(repo, 'for-each-ref', '--format=%(refname) %(objectname)'), files
+
+
+def add(cache, corpus, sources):
+    return cache_dir(cache.parent, corpus, sources)
+
+
+def run_day(root, corpus, repo, cache, sources, manifest=None):
+    add(cache, corpus, sources)
+    return update(options(root, corpus, repo, cache, manifest))
+
+
+LAW_CASES = {
+    'insert_before_future_commit': {'602': law('000002', '나법', '602', '20261201', '20261215', '나 본문2')},
+    'append_after_last_event': {'503': law('000001', '가법', '503', '20261210', '20280101', '가 본문3')},
+    'same_day_lower_serial_late': {'401': law('000004', '라법', '401', '20210101', '20270101', '라 본문1')},
+    'promulgation_rank_moves_earlier_event': {'801': law('000005', '마법', '801', '20261201', '20270301', '마 본문1')},
+    'child_in_existing_directory': {'901': law('000006', '가법 시행령', '901', '20261201', '20261220', '가 시행령1', kind='대통령령')},
+    'qualified_path_for_later_collision': {'951': law('000007', '가법', '951', '20261201', '20261220', '다른 가법')},
+}
+
+
+# The baseline revision 701 is promulgated on 2026-12-05 and takes effect on 2026-12-06. A new revision
+# promulgated earlier moves its promulgation rank, so the replay starts before the new event date.
+LAW_STARTS = {
+    'insert_before_future_commit': '2026-12-06',
+    'append_after_last_event': '2028-01-01',
+    'same_day_lower_serial_late': '2026-12-06',
+    'promulgation_rank_moves_earlier_event': '2026-12-06',
+    'child_in_existing_directory': '2026-12-06',
+    'qualified_path_for_later_collision': '2026-12-06',
+}
+
+
+@pytest.mark.parametrize('case', sorted(LAW_CASES))
+def test_laws_incremental_equals_full_build(root, case):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    old = git(repo, 'rev-parse', 'refs/heads/main').strip()
+    stats = run_day(root, 'laws', repo, cache, LAW_CASES[case], manifest)
+    assert stats['new_sources'] == 1
+    assert stats['start'] == LAW_STARTS[case]
+    rewritten = subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', old, 'refs/heads/main']).returncode
+    assert rewritten == (case != 'append_after_last_event')
+    assert_same_as_full(root, 'laws', repo, {**LAWS, **LAW_CASES[case]}, 'full')
+    if case == 'qualified_path_for_later_collision':
+        assert git(repo, 'cat-file', '-t', 'refs/heads/main:kr/가법/법률(법률).md').strip() == 'blob'
+
+    assert git(repo, 'rev-parse', enforcement_update.PREVIOUS_PREFIX + old).strip() == old
+
+
+def test_laws_two_days_and_noop_equal_full_build(root):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    first = dict(LAW_CASES['insert_before_future_commit'])
+    second = {**LAW_CASES['same_day_lower_serial_late'], **LAW_CASES['promulgation_rank_moves_earlier_event']}
+    old = git(repo, 'rev-parse', 'refs/heads/main').strip()
+    stats = run_day(root, 'laws', repo, cache, first, manifest)
+    assert git(repo, 'rev-parse', enforcement_update.PREVIOUS_PREFIX + old).strip() == old
+    assert_same_as_full(root, 'laws', repo, {**LAWS, **first}, 'full1')
+    stats = run_day(root, 'laws', repo, cache, second)
+    assert stats['new_sources'] == 2
+    assert_same_as_full(root, 'laws', repo, {**LAWS, **first, **second}, 'full2')
+    head = git(repo, 'rev-parse', 'refs/heads/main')
+    state = git(repo, 'rev-parse', enforcement_update.STATE_REF)
+    stats = run_day(root, 'laws', repo, cache, {})
+    assert stats['new_sources'] == 0
+    assert git(repo, 'rev-parse', 'refs/heads/main') == head
+    assert git(repo, 'rev-parse', enforcement_update.STATE_REF) == state
+
+
+def test_dry_run_reports_full_build_head_without_changes(root):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    before = repository_state(repo)
+    dry = options(root, 'laws', repo, cache, manifest)
+    dry.dry_run = True
+    stats = update(dry)
+    assert stats['dry_run'] and repository_state(repo) == before
+    expected, _, _ = full_build(root / 'full', 'laws', {**LAWS, **LAW_CASES['insert_before_future_commit']})
+    assert stats['new_head'] == git(expected, 'rev-parse', 'refs/heads/main').strip()
+
+
+def test_publication_date_update_still_refuses_enforcement_repository(root):
+    from core.compiler_handoff import CompilerHandoffError, require_compiler_handoff
+    output, manifest, _ = full_build(root / 'base', 'laws', LAWS)
+    clone = root / 'clone'
+    subprocess.run(['git', 'clone', '-q', str(output), str(clone)], check=True)
+    with pytest.raises(CompilerHandoffError, match='core.enforcement_update'):
+        require_compiler_handoff(clone, 'laws', manifest=manifest, attachments='off')
+
+
+def test_laws_unparsable_new_source_is_ignored_once(root):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    head = git(repo, 'rev-parse', 'refs/heads/main')
+    stats = run_day(root, 'laws', repo, cache, {'999': b'<html>error</html>'}, manifest)
+    assert (stats['new_sources'], stats['ignored_sources'], stats['head']) == (0, 1, head.strip())
+    assert git(repo, 'rev-parse', 'refs/heads/main') == head
+    stats = run_day(root, 'laws', repo, cache, {})
+    assert stats['ignored_sources'] == 0
+
+
+def refused(root, corpus, repo, cache, message, manifest=None):
+    before = repository_state(repo)
+    with pytest.raises(EnforcementUpdateError, match=message):
+        update(options(root, corpus, repo, cache, manifest))
+    assert repository_state(repo) == before
+    work = root / 'work'
+    assert not (work.exists() and list(work.glob('run-*')))
+    return before
+
+
+def adopted(root, corpus, sources):
+    repo, manifest, cache = baseline(root, corpus, sources)
+    update(options(root, corpus, repo, cache, manifest))
+    assert git(repo, 'rev-parse', enforcement_update.STATE_REF)
+    return repo, cache
+
+
+def test_laws_refuses_inputs_that_change_existing_revisions(root):
+    repo, cache = adopted(root, 'laws', LAWS)
+    add(cache, 'laws', {'503': law('000001', '가법개정명', '503', '20261201', '20261215', '가 새 이름')})
+    refused(root, 'laws', repo, cache, 'changes the existing revision')
+    (cache / 'detail' / '503.xml').unlink()
+    add(cache, 'laws', {'301': law('000008', '나법', '301', '20190101', '20190201', '먼저 공포된 다른 나법')})
+    refused(root, 'laws', repo, cache, 'changes the existing revision')
+    (cache / 'detail' / '301.xml').unlink()
+    (cache / 'detail' / '601.xml').write_bytes(law('000002', '나법', '601', '20200115', '20200301', '변경 본문'))
+    refused(root, 'laws', repo, cache, 'A published source changed')
+    (cache / 'detail' / '601.xml').unlink()
+    refused(root, 'laws', repo, cache, 'missing from the cache')
+    add(cache, 'laws', {'601': LAWS['601']})
+    (cache / 'history').mkdir()
+    (cache / 'history' / 'h.json').write_text(json.dumps([{'법령일련번호': '601', '제개정구분명': '폐지'}], ensure_ascii=False))
+    refused(root, 'laws', repo, cache, 'Law history changed')
+
+
+def test_refuses_mismatched_state_compiler_and_attachments(root):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    refused(root, 'laws', repo, cache, 'requires --compiler-manifest')
+    attached = options(root, 'laws', repo, cache, manifest)
+    attached.compiler_attachments = 'on'
+    before = repository_state(repo)
+    with pytest.raises(EnforcementUpdateError, match='#22'):
+        update(attached)
+    wrong = options(root, 'laws', repo, cache, manifest)
+    wrong.compiler_sha256 = '0' * 64
+    with pytest.raises(EnforcementUpdateError, match='declared SHA-256'):
+        update(wrong)
+    other = json.loads(manifest.read_text())
+    other['commit_date_basis'] = 'promulgation'
+    (root / 'promulgation.json').write_text(json.dumps(other))
+    refused(root, 'laws', repo, cache, 'mode, dataset or build HEAD', manifest=root / 'promulgation.json')
+    assert repository_state(repo) == before
+    update(options(root, 'laws', repo, cache, manifest))
+    git(repo, 'update-ref', 'refs/heads/main', git(repo, 'rev-parse', 'refs/heads/main~1').strip())
+    refused(root, 'laws', repo, cache, 'state differs')
+
+
+def test_reference_transaction_refuses_concurrent_main_change(root, monkeypatch):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    moved = git(repo, 'rev-parse', 'refs/heads/main~1').strip()
+    original = enforcement_update.replay
+
+    def race(*args, **kwargs):
+        head = original(*args, **kwargs)
+        git(repo, 'update-ref', 'refs/heads/main', moved)
+        return head
+
+    monkeypatch.setattr(enforcement_update, 'replay', race)
+    with pytest.raises(EnforcementUpdateError, match='transaction failed'):
+        update(options(root, 'laws', repo, cache, manifest))
+    assert git(repo, 'rev-parse', 'refs/heads/main').strip() == moved
+    assert 'refs/legalize/' not in git(repo, 'for-each-ref')
+    assert not list((root / 'work').glob('run-*'))
+
+
+def test_reference_transaction_refuses_concurrent_state_change(root, monkeypatch):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    update(options(root, 'laws', repo, cache, manifest))
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    head = git(repo, 'rev-parse', 'refs/heads/main').strip()
+    other = subprocess.run(['git', 'hash-object', '-w', '--stdin'], input=b'{}', capture_output=True,
+                           cwd=repo, check=True).stdout.decode().strip()
+    original = enforcement_update.replay
+
+    def race(*args, **kwargs):
+        result = original(*args, **kwargs)
+        git(repo, 'update-ref', enforcement_update.STATE_REF, other)
+        return result
+
+    monkeypatch.setattr(enforcement_update, 'replay', race)
+    with pytest.raises(EnforcementUpdateError, match='transaction failed'):
+        update(options(root, 'laws', repo, cache))
+    assert git(repo, 'rev-parse', 'refs/heads/main').strip() == head
+    assert git(repo, 'rev-parse', enforcement_update.STATE_REF).strip() == other
+    assert enforcement_update.PREVIOUS_PREFIX not in git(repo, 'for-each-ref')
+    assert not list((root / 'work').glob('run-*'))
+
+
+def test_merge_refuses_a_subset_order_that_differs_from_the_baseline():
+    events = {'a': ('2020-01-01', None), 'b': ('2020-01-01', None), 'n': ('2020-01-01', None)}
+    merged = enforcement_update._merge(['a', 'b'], events, 0, ['a', 'n', 'b'], events, {'n'})
+    assert merged == ['a', 'n', 'b']
+    with pytest.raises(EnforcementUpdateError, match='Subset order differs'):
+        enforcement_update._merge(['a', 'b'], events, 0, ['b', 'n', 'a'], events, {'n'})
+    with pytest.raises(EnforcementUpdateError, match='Subset order differs'):
+        enforcement_update._merge(['a', 'b'], events, 0, ['a', 'n'], events, {'n'})
+
+RULE_CASES = {
+    'insert_before_future_commit': {'2002': rule('R2', '2002', '나 지침', '20261201', '20261215', '나 지침 본문2')},
+    'renamed_revision_between_existing': {'1002': rule('R1', '1002', '가 지침 새이름', '20200601', '20200701', '가 지침 본문2')},
+    'repeal_revision': {'2003': rule('R2', '2003', '나 지침', '20261201', '20261220', '나 지침 폐지', amendment='폐지')},
+    'new_identity_same_day': {'3001': rule('R3', '3001', '다 지침', '20210101', '20270101', '다 지침 본문1')},
+}
+
+
+RULE_STARTS = {
+    'insert_before_future_commit': '2026-12-15',
+    'renamed_revision_between_existing': '2020-07-01',
+    'repeal_revision': '2026-12-20',
+    'new_identity_same_day': '2027-01-01',
+}
+
+
+@pytest.mark.parametrize('case', sorted(RULE_CASES))
+def test_admrules_incremental_equals_full_build(root, case):
+    repo, manifest, cache = baseline(root, 'admrules', RULES)
+    old = git(repo, 'rev-parse', 'refs/heads/main').strip()
+    stats = run_day(root, 'admrules', repo, cache, RULE_CASES[case], manifest)
+    assert stats['new_sources'] == 1
+    assert stats['start'] == RULE_STARTS[case]
+    assert subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', old, 'refs/heads/main']).returncode
+    if case == 'renamed_revision_between_existing':
+        deleted = git(repo, '-c', 'core.quotepath=false', 'log', '--no-renames', '--diff-filter=D', '--name-only', '--format=', 'refs/heads/main')
+        assert '가 지침 새이름/본문.md' in deleted
+    assert_same_as_full(root, 'admrules', repo, {**RULES, **RULE_CASES[case]}, 'full')
+
+
+def test_admrules_refuses_undated_first_event(root):
+    undated = {**RULES, '5001': rule('R5', '5001', '미정 지침', '00000000', '99991231', '내용')}
+    repo, cache = adopted(root, 'admrules', undated)
+    head = git(repo, 'rev-parse', 'refs/heads/main').strip()
+    base = enforcement_update.read_index(enforcement_update.Git(repo), head, 'admrules')
+    assert base.undated
+    add(cache, 'admrules', {'0901': rule('R9', '0901', '이른 지침', '19990101', '19990102', '이른 본문')})
+    refused(root, 'admrules', repo, cache, 'first event date')
+    (cache / '0901.xml').unlink()
+    stats = run_day(root, 'admrules', repo, cache, RULE_CASES['insert_before_future_commit'])
+    assert stats['new_sources'] == 1
+    assert_same_as_full(root, 'admrules', repo, {**undated, **RULE_CASES['insert_before_future_commit']}, 'full')
+
+
+def test_admrules_new_active_copy_with_the_bytes_of_a_retired_source_is_refused(root):
+    # The full build turns the published retired copy into a shadowed copy of the new active file,
+    # so the published revision moves to another source. The compiler comparison refuses it.
+    sources = {**RULES, 'retired/2001': RULES['2001']}
+    del sources['2001']
+    repo, cache = adopted(root, 'admrules', sources)
+    add(cache, 'admrules', {'2001': RULES['2001']})
+    refused(root, 'admrules', repo, cache, 'A new source changes an existing revision')
+
+
+def ledger_dir(root, model='fixture-model'):
+    folder = root / 'llm'
+    (folder / 'ledger').mkdir(parents=True, exist_ok=True)
+    (folder / 'ledger' / 'admrules.json').write_text(json.dumps({
+        'dataset': 'admrules', 'entries': [], 'protected_list_sha256': None, 'schema_version': 1,
+        'policy': {'model': model, 'effort': 'default', 'prompt_version': 'p', 'runner_version': 'r'}}))
+    return folder
+
+
+def test_admrules_llm_ledger_baseline_equals_full_build_and_refuses_ledger_change(root):
+    ledger = ledger_dir(root)
+    output, manifest, cache = full_build(root / 'base', 'admrules', RULES, ledger=ledger)
+    assert json.loads(manifest.read_text())['date_index']['schema_version'] == 2
+    repo = root / 'target.git'
+    shutil.copytree(output, repo)
+    without = options(root, 'admrules', repo, cache, manifest)
+    before = repository_state(repo)
+    with pytest.raises(EnforcementUpdateError, match='LLM ledger'):
+        update(without)
+    assert repository_state(repo) == before
+    add(cache, 'admrules', RULE_CASES['insert_before_future_commit'])
+    run = options(root, 'admrules', repo, cache, manifest)
+    run.llm_ledger = ledger
+    assert update(run)['new_sources'] == 1
+    expected, _, _ = full_build(root / 'full', 'admrules', {**RULES, **RULE_CASES['insert_before_future_commit']}, ledger=ledger)
+    assert history_log(repo) == history_log(expected)
+    ledger_dir(root, model='other-model')
+    add(cache, 'admrules', RULE_CASES['new_identity_same_day'])
+    before = repository_state(repo)
+    with pytest.raises(EnforcementUpdateError, match='LLM ledger differs'):
+        update(run)
+    assert repository_state(repo) == before
+
+
+def test_restored_modification_time_does_not_hide_a_published_change(root):
+    repo, cache = adopted(root, 'laws', LAWS)
+    path = cache / 'detail' / '601.xml'
+    original = path.stat()
+    changed = LAWS['601'].replace('본문1'.encode(), '본문9'.encode())
+    assert changed != LAWS['601'] and len(changed) == original.st_size
+    path.write_bytes(changed)
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert (path.stat().st_size, path.stat().st_mtime_ns) == (original.st_size, original.st_mtime_ns)
+    add(cache, 'laws', LAW_CASES['append_after_last_event'])
+    refused(root, 'laws', repo, cache, 'A published source changed: detail/601.xml')
+
+
+def test_unchanged_stat_reuses_digests(root):
+    repo, cache = adopted(root, 'laws', LAWS)
+    stats = update(options(root, 'laws', repo, cache))
+    assert stats['hashed_sources'] == 0
+    add(cache, 'laws', LAW_CASES['append_after_last_event'])
+    stats = update(options(root, 'laws', repo, cache))
+    assert stats['hashed_sources'] == 1 and stats['new_sources'] == 1
+
+
+def test_work_folder_keeps_other_files_on_dry_run_and_noop(root):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    work = root / 'work'
+    kept = [work / 'subset-manual' / 'keep.txt', work / 'candidate.git' / 'keep.txt', work / 'run-manual' / 'keep.txt']
+    for path in kept:
+        path.parent.mkdir(parents=True)
+        path.write_text('user data')
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    dry = options(root, 'laws', repo, cache, manifest)
+    dry.dry_run = True
+    update(dry)
+    assert all(path.read_text() == 'user data' for path in kept)
+    update(options(root, 'laws', repo, cache, manifest))
+    update(options(root, 'laws', repo, cache))
+    assert all(path.read_text() == 'user data' for path in kept)
+    assert sorted(path.name for path in work.iterdir()) == sorted(
+        ['candidate.git', 'run-manual', 'source-digests-laws.json', 'subset-manual'])
+
+
+def test_admrules_unparsable_shadowed_retired_copy_is_ignored(root):
+    repo, cache = adopted(root, 'admrules', RULES)
+    head = git(repo, 'rev-parse', 'refs/heads/main')
+    additions = {'retired/2001': b'<html>error</html>'}
+    add(cache, 'admrules', additions)
+    expected, _, _ = full_build(root / 'full', 'admrules', {**RULES, **additions})
+    assert git(expected, 'rev-parse', 'refs/heads/main') == head
+    stats = update(options(root, 'admrules', repo, cache))
+    assert (stats['new_sources'], stats['ignored_sources']) == (0, 1)
+    assert git(repo, 'rev-parse', 'refs/heads/main') == head
+    state = git(repo, 'rev-parse', enforcement_update.STATE_REF)
+    before = repository_state(repo)
+    stats = update(options(root, 'admrules', repo, cache))
+    assert (stats['new_sources'], stats['ignored_sources']) == (0, 0)
+    assert repository_state(repo) == before and git(repo, 'rev-parse', enforcement_update.STATE_REF) == state
+
+
+def test_admrules_unparsable_new_active_source_is_refused(root):
+    repo, cache = adopted(root, 'admrules', RULES)
+    add(cache, 'admrules', {'7001': b'<html>error</html>'})
+    binary, _ = compiler('admrules')
+    full = subprocess.run([str(binary), str(cache), '-o', str(root / 'full.git'), '--manifest', str(root / 'full.json'),
+                           '--commit-date-basis', 'enforcement'], capture_output=True)
+    assert full.returncode != 0
+    refused(root, 'admrules', repo, cache, 'Compiler subset build failed')
+    refused(root, 'admrules', repo, cache, 'Compiler subset build failed')
+
+
+UNRESOLVED_BASE = {**LAWS, '611': law('000002', '나법', '611', '20230101', '', '나 미정')}
+UNRESOLVED_CASES = {
+    'insert_other_identity_before_unresolved': {'1201': law('000011', '자법', '1201', '20220101', '20220601', '자 본문')},
+    'same_exposure_date_group': {'1301': law('000012', '차법', '1301', '20221215', '20230101', '차 본문')},
+    'insert_before_unresolved_same_identity': {'613': law('000002', '나법', '613', '20221201', '20221215', '나 본문13')},
+}
+
+
+@pytest.mark.parametrize('case', sorted(UNRESOLVED_CASES))
+def test_laws_exposure_date_groups_equal_full_build(root, case):
+    repo, manifest, cache = baseline(root, 'laws', UNRESOLVED_BASE)
+    head = git(repo, 'rev-parse', 'refs/heads/main').strip()
+    base = enforcement_update.read_index(enforcement_update.Git(repo), head, 'laws')
+    exposed = [key for key, revision in base.revisions.items() if key[1] == '611']
+    occurrence = base.revisions[exposed[0]]['occurrences'][0]
+    assert occurrence['enforcement_date'] is None and occurrence['exposure_date'] == '2023-01-01'
+    stats = run_day(root, 'laws', repo, cache, UNRESOLVED_CASES[case], manifest)
+    assert stats['new_sources'] == 1
+    assert_same_as_full(root, 'laws', repo, {**UNRESOLVED_BASE, **UNRESOLVED_CASES[case]}, 'full')
+
+
+FAR_BASE = {**LAWS, '702': law('000003', '다법', '702', '20261210', '99990101', '다 미정 시행')}
+FAR_CASES = {
+    'insert_before_9999_group': {'1501': law('000014', '타법', '1501', '20261211', '20261231', '타 본문')},
+    'join_9999_group': {'1502': law('000015', '파법', '1502', '20261211', '99990101', '파 미정')},
+}
+
+
+@pytest.mark.parametrize('case', sorted(FAR_CASES))
+def test_laws_far_future_group_equals_full_build(root, case):
+    repo, manifest, cache = baseline(root, 'laws', FAR_BASE)
+    stats = run_day(root, 'laws', repo, cache, FAR_CASES[case], manifest)
+    assert stats['new_sources'] == 1
+    assert_same_as_full(root, 'laws', repo, {**FAR_BASE, **FAR_CASES[case]}, 'full')
+
+
+def test_admrules_shadowed_copy_and_unrelated_new_source_equal_full_build(root):
+    repo, cache = adopted(root, 'admrules', RULES)
+    additions = {'retired/2001': b'<html>error</html>',
+                 '6001': rule('R6', '6001', '다른 지침', '20261202', '20261218', '다른 본문', ministry='법무부')}
+    stats = run_day(root, 'admrules', repo, cache, additions)
+    assert (stats['new_sources'], stats['ignored_sources']) == (1, 1)
+    assert_same_as_full(root, 'admrules', repo, {**RULES, **additions}, 'full')
+    before = repository_state(repo)
+    stats = update(options(root, 'admrules', repo, cache))
+    assert (stats['new_sources'], stats['ignored_sources'], stats['hashed_sources']) == (0, 0, 0)
+    assert repository_state(repo) == before
+
+
+def test_admrules_new_revision_without_event_date_is_refused(root):
+    repo, cache = adopted(root, 'admrules', RULES)
+    add(cache, 'admrules', {'6001': rule('R6', '6001', '미정 지침', '00000000', '99991231', '내용')})
+    refused(root, 'admrules', repo, cache, 'has no event date')
+
+
+def test_pack_publication_keeps_existing_files(root, monkeypatch):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    pack = repo / 'objects' / 'pack'
+    original = enforcement_update._copy_packs
+    planted = {}
+
+    def plant(pack_dir, destination):
+        for path in pack_dir.iterdir():
+            planted[destination / ('tmp-' + path.name)] = b'other writer ' + path.name.encode()
+            planted[destination / ('tmp_' + path.name)] = b'other writer ' + path.name.encode()
+        planted[destination / 'tmp_enforcement_other'] = b'other writer'
+        for path, data in planted.items():
+            path.write_bytes(data)
+        return original(pack_dir, destination)
+
+    monkeypatch.setattr(enforcement_update, '_copy_packs', plant)
+    update(options(root, 'laws', repo, cache, manifest))
+    assert planted and all(path.read_bytes() == data for path, data in planted.items())
+    assert not [path for path in pack.iterdir() if path.name.startswith(('tmp-', 'tmp_')) and path not in planted]
+    assert_same_as_full(root, 'laws', repo, {**LAWS, **LAW_CASES['insert_before_future_commit']}, 'full')
+
+
+def test_copy_packs_does_not_replace_existing_files(tmp_path):
+    source, destination = tmp_path / 'source', tmp_path / 'destination'
+    source.mkdir()
+    destination.mkdir()
+    for name in ('pack-a.pack', 'pack-a.idx', 'pack-b.pack', 'pack-b.idx', 'pack-a.keep'):
+        (source / name).write_bytes(b'new ' + name.encode())
+    (destination / 'pack-a.pack').write_bytes(b'existing')
+    inode = (destination / 'pack-a.pack').stat().st_ino
+    enforcement_update._copy_packs(source, destination)
+    assert (destination / 'pack-a.pack').read_bytes() == b'existing'
+    assert (destination / 'pack-a.pack').stat().st_ino == inode
+    assert sorted(path.name for path in destination.iterdir()) == ['pack-a.idx', 'pack-a.pack', 'pack-b.idx', 'pack-b.pack']
+    assert (destination / 'pack-b.pack').read_bytes() == b'new pack-b.pack'
+
+
+def test_admrules_copy_found_by_date_neighbor_equals_full_build(root):
+    sources = {
+        '2001': RULES['2001'],
+        'retired/2001': rule('R3', '2001', '보관 지침', '20210301', '20210401', '보관', ministry='법무부'),
+    }
+    new = {'9001': rule('R9', '9001', '새 지침', '20200220', '20200301', '추가', ministry='국토교통부')}
+    repo, cache = adopted(root, 'admrules', sources)
+    stats = run_day(root, 'admrules', repo, cache, new)
+    assert stats['new_sources'] == 1
+    assert_same_as_full(root, 'admrules', repo, {**sources, **new}, 'full')
+    before = repository_state(repo)
+    assert update(options(root, 'admrules', repo, cache))['new_sources'] == 0
+    assert repository_state(repo) == before
+
+
+HISTORY_CASES = {
+    'integer_serial_for_new_revision': [{'법령일련번호': 999, '제개정구분명': '제정'}],
+    'integer_serial_for_published_revision': [{'법령일련번호': 601, '제개정구분명': '일부개정'}],
+    'null_amendment': [{'법령일련번호': '999', '제개정구분명': None}],
+    'object_instead_of_list': {'법령일련번호': '999'},
+}
+
+
+@pytest.mark.parametrize('case', sorted(HISTORY_CASES))
+def test_laws_history_that_the_compiler_refuses_is_refused(root, case):
+    repo, manifest, cache = baseline(root, 'laws', LAWS, history=[{'법령일련번호': '601', '제개정구분명': '일부개정'}])
+    update(options(root, 'laws', repo, cache, manifest))
+    (cache / 'history' / 'new.json').write_text(json.dumps(HISTORY_CASES[case], ensure_ascii=False))
+    binary, _ = compiler('laws')
+    full = subprocess.run([str(binary), str(cache), '-o', str(root / 'full.git'), '--manifest', str(root / 'full.json'),
+                           '--commit-date-basis', 'enforcement'], capture_output=True)
+    assert full.returncode != 0
+    refused(root, 'laws', repo, cache, 'compiler refuses the law history')
+
+
+def test_laws_history_duplicate_field_is_refused(root):
+    repo, manifest, cache = baseline(root, 'laws', LAWS, history=[{'법령일련번호': '601', '제개정구분명': '일부개정'}])
+    update(options(root, 'laws', repo, cache, manifest))
+    (cache / 'history' / 'new.json').write_text('[{"법령일련번호": "999", "법령일련번호": "998"}]')
+    refused(root, 'laws', repo, cache, 'compiler refuses the law history')
+
+
+def test_laws_valid_history_change_is_accepted_once_checked(root, monkeypatch):
+    repo, manifest, cache = baseline(root, 'laws', LAWS, history=[{'법령일련번호': '601', '제개정구분명': '일부개정'}])
+    update(options(root, 'laws', repo, cache, manifest))
+    head = git(repo, 'rev-parse', 'refs/heads/main')
+    (cache / 'history' / 'new.json').write_text(json.dumps([{'법령일련번호': '999', '제개정구분명': '제정'}],
+                                                           ensure_ascii=False))
+    checks = []
+    original = enforcement_update._check_history
+    monkeypatch.setattr(enforcement_update, '_check_history', lambda *args: checks.append(1) or original(*args))
+    update(options(root, 'laws', repo, cache))
+    update(options(root, 'laws', repo, cache))
+    assert checks == [1] and git(repo, 'rev-parse', 'refs/heads/main') == head
+
+
+def test_source_listing_follows_the_compiler_extension_rule(root):
+    repo, cache = adopted(root, 'laws', LAWS)
+    (cache / 'detail' / '.xml').write_bytes(b'not a source for the compiler')
+    stats = update(options(root, 'laws', repo, cache))
+    assert (stats['new_sources'], stats['ignored_sources']) == (0, 0)
+    (cache / 'detail' / '.xml').unlink()
+    (cache / 'detail' / '998.xml').mkdir()
+    refused(root, 'laws', repo, cache, 'Unsupported cache input: detail/998.xml is not a regular file')
+
+
+def test_copy_packs_order_mode_fsync_and_prefix(tmp_path, monkeypatch):
+    source, destination = tmp_path / 'source', tmp_path / 'destination'
+    source.mkdir()
+    destination.mkdir()
+    for name in ('pack-a.idx', 'pack-a.pack', 'pack-a.rev'):
+        (source / name).write_bytes(name.encode())
+    events = []
+    link, fsync = os.link, os.fsync
+
+    def record_link(name, final):
+        events.append(('link', Path(name).name.startswith('tmp_'), Path(final).name))
+        return link(name, final)
+
+    def record_fsync(handle):
+        events.append(('fsync', os.path.isdir(f'/proc/self/fd/{handle}')))
+        return fsync(handle)
+
+    monkeypatch.setattr(os, 'link', record_link)
+    monkeypatch.setattr(os, 'fsync', record_fsync)
+    enforcement_update._copy_packs(source, destination)
+    links = [event[2] for event in events if event[0] == 'link']
+    assert links[-1] == 'pack-a.idx' and sorted(links) == ['pack-a.idx', 'pack-a.pack', 'pack-a.rev']
+    assert all(event[1] for event in events if event[0] == 'link')
+    assert [event for event in events if event[0] == 'fsync'] == [('fsync', False)] * 3 + [('fsync', True)]
+    assert events.index(('fsync', False)) < events.index(next(e for e in events if e[0] == 'link'))
+    assert all((destination / name).stat().st_mode & 0o777 == 0o444 for name in links)
+    assert sorted(path.name for path in destination.iterdir()) == sorted(links)
+
+
+def test_copy_packs_refuses_a_folder_without_hard_links(tmp_path, monkeypatch):
+    source, destination = tmp_path / 'source', tmp_path / 'destination'
+    source.mkdir()
+    destination.mkdir()
+    (source / 'pack-a.pack').write_bytes(b'pack')
+
+    def refuse(*args):
+        raise PermissionError('hard links are not supported')
+
+    monkeypatch.setattr(os, 'link', refuse)
+    with pytest.raises(EnforcementUpdateError, match='does not support hard links'):
+        enforcement_update._copy_packs(source, destination)
+    assert list(destination.iterdir()) == []
+
+
+
+def edited_manifest(manifest, change):
+    value = json.loads(manifest.read_text())
+    change(value['date_index']['revisions'])
+    manifest.write_text(json.dumps(value, ensure_ascii=False))
+    return manifest
+
+
+def change_rank(items):
+    occurrence = items[0]['occurrences'][0]
+    occurrence['enforcement_rank'] = occurrence['enforcement_rank'] + 100
+
+
+def change_rank_to_boolean(items):
+    for item in items:
+        for occurrence in item['occurrences']:
+            if occurrence.get('enforcement_rank') == 0:
+                occurrence['enforcement_rank'] = False
+                return
+    raise AssertionError('no occurrence with rank 0')
+
+
+def change_path(items):
+    items[0]['canonical_path'] = items[0]['canonical_path'] + '.other'
+
+
+@pytest.mark.parametrize('change', [lambda items: items.append(dict(items[0])), change_rank, change_rank_to_boolean,
+                                    change_path],
+                         ids=['duplicate_revision', 'changed_rank', 'boolean_rank', 'changed_path'])
+def test_adoption_compares_manifest_revisions_with_the_date_index(root, change):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    edited_manifest(manifest, change)
+    refused(root, 'laws', repo, cache, 'Compiler manifest revision', manifest)
+    assert subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', '-q', enforcement_update.STATE_REF],
+                          capture_output=True).returncode != 0
+
+
+def test_adoption_accepts_a_manifest_whose_commit_points_differ(root):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    commit = '0' * 40
+
+    def change(items):
+        items[0]['body']['commit_sha'] = commit
+    update(options(root, 'laws', repo, cache, edited_manifest(manifest, change)))
+    assert git(repo, 'rev-parse', enforcement_update.STATE_REF)
+
+
+def test_laws_refuses_a_new_source_that_makes_the_compiler_panic_outside_the_subset(root):
+    # The compiler sorts sources by raw promulgation date and law name, then parses the
+    # promulgation number. Two sources with the same date and name and a number that is not
+    # numeric make the full build panic, so the update must not publish the new source.
+    sources = {**LAWS,
+               '8601': law('000030', '사법', '8601', '2020011', '20200401', 'x 본문1'),
+               '8602': law('000030', '사법개정', '8602', '20210601', '20210701', 'x 본문2')}
+    repo, cache = adopted(root, 'laws', sources)
+    new = law('000031', '사법', 'abc', '2020011', '20261218', 'y 본문')
+    full = cache_dir(root / 'full', 'laws', {**sources, '999': new})
+    binary, _ = compiler('laws')
+    result = subprocess.run([str(binary), str(full), '-o', str(root / 'full.git'), '--manifest', str(root / 'full.json'),
+                             '--commit-date-basis', 'enforcement'], capture_output=True)
+    assert result.returncode == 101
+    (cache / 'detail' / '999.xml').write_bytes(new)
+    refused(root, 'laws', repo, cache, 'Compiler subset build failed')
+
+
+def test_cache_path_is_resolved_before_the_compiler_and_the_update_read_it(root):
+    # The kernel resolves "portal/.." through the link, so the cache that the compiler reads is
+    # the copy under "other". A lexical path would name the adopted cache, which has no new source.
+    repo, cache = adopted(root, 'laws', LAWS)
+    (root / 'other' / 'deep').mkdir(parents=True)
+    (root / 'portal').symlink_to(root / 'other' / 'deep')
+    shutil.copytree(cache, root / 'other' / 'base' / 'cache')
+    sources = {**LAWS, '602': law('000002', '나법', '602', '20261201', '20261215', '나 본문2')}
+    (root / 'other' / 'base' / 'cache' / 'detail' / '602.xml').write_bytes(sources['602'])
+    stats = update(options(root, 'laws', repo, root / 'portal' / '..' / 'base' / 'cache'))
+    assert stats['new_sources'] == 1
+    assert_same_as_full(root, 'laws', repo, sources, 'expected')
+
+
+def test_admrules_single_source_baseline_with_an_unparsable_shadowed_copy(root):
+    sources = {'2001': RULES['2001']}
+    repo, cache = adopted(root, 'admrules', sources)
+    (cache / 'retired').mkdir()
+    (cache / 'retired' / '2001.xml').write_bytes(b'<html>error</html>')
+    stats = update(options(root, 'admrules', repo, cache))
+    assert stats['new_sources'] == 0
+
+
+def test_admrules_every_active_source_with_an_unparsable_retired_copy(root):
+    repo, cache = adopted(root, 'admrules', RULES)
+    (cache / 'retired').mkdir()
+    for name in RULES:
+        (cache / 'retired' / f'{name}.xml').write_bytes(b'<html>error</html>')
+    add(cache, 'admrules', {'7001': rule('R7', '7001', '경계 지침', '20261202', '20261218', '경계 본문')})
+    stats = update(options(root, 'admrules', repo, cache))
+    assert stats['new_sources'] == 1
+    binary, _ = compiler('admrules')
+    subprocess.run([str(binary), str(cache), '-o', str(root / 'expected.git'), '--manifest', str(root / 'expected.json'),
+                    '--commit-date-basis', 'enforcement'],
+                   check=True, capture_output=True)
+    assert history_log(repo) == history_log(root / 'expected.git')
+
+
+@pytest.mark.parametrize('corpus', ['laws', 'admrules'])
+def test_new_source_without_promulgation_date_that_reorders_a_group_is_a_policy_refusal(root, corpus):
+    # The full build places a source without a promulgation date before the dated sources of the
+    # same enforcement date, so existing revisions change their rank order. The update refuses.
+    if corpus == 'laws':
+        sources = {**LAWS, '401': law('000004', '라법', '401', '20210101', '20270101', '라 본문1')}
+        new = {'999': law('000021', '경계법', '999', '', '20270101', '경계 본문')}
+    else:
+        sources = {**RULES, '3001': rule('R3', '3001', '다 지침', '20201231', '20270101', '다 지침 본문')}
+        new = {'7001': rule('R7', '7001', '경계 지침', '00000000', '20270101', '경계 본문')}
+    repo, cache = adopted(root, corpus, sources)
+    expected, _, _ = full_build(root / 'expected', corpus, {**sources, **new})
+    base = enforcement_update.read_index(enforcement_update.Git(repo), 'refs/heads/main', corpus)
+    full = enforcement_update.read_index(enforcement_update.Git(expected), 'refs/heads/main', corpus)
+    before = enforcement_update._rank_orders(base)[0]
+    after = [key for key in enforcement_update._rank_orders(full)[0] if key in base.ranks]
+    assert before != after
+    add(cache, corpus, new)
+    refused(root, corpus, repo, cache, 'Subset order differs from the baseline date group')
+
+
+@pytest.mark.parametrize('field', ['outer', 'index'])
+def test_adoption_refuses_a_boolean_schema_version(root, field):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    value = json.loads(manifest.read_bytes())
+    (value if field == 'outer' else value['date_index'])['schema_version'] = True
+    manifest.write_text(json.dumps(value))
+    refused(root, 'laws', repo, cache, 'differs', manifest)
+    assert subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', '-q', enforcement_update.STATE_REF],
+                          capture_output=True).returncode != 0
+
+
+def test_date_index_refuses_a_rank_that_is_not_an_integer():
+    index = enforcement_update.Index()
+    revision = {'revision': '1', 'copy_id': 'a', 'canonical_path': 'kr/a/법률.md', 'occurrences': [
+        {'source_path': 'detail/1.xml', 'enforcement_date': '2020-01-01', 'enforcement_rank': True}]}
+    with pytest.raises(EnforcementUpdateError, match='not an integer'):
+        index.add('000001', revision)
+
+
+# Round-11 counterexample: the daily fetch changes the history label of a published MST between the
+# baseline build and the first adoption. The adoption run compiles every published MST that the
+# current history names and compares it with the baseline before it writes the first state.
+@pytest.mark.parametrize('label', ['일부개정', '폐지'])
+def test_first_adoption_checks_the_current_history(root, label):
+    sources = {'101': law('A', '가법', '101', '20200101', '20200201', '기준'),
+               '201': law('B', '나법', '201', '20210101', '20210201', '대상')}
+    repo, manifest, cache = baseline(root, 'laws', sources)
+    added = {'301': law('C', '다법', '301', '20260101', '20260201', '신규')}
+    history = [{'법령일련번호': '201', '제개정구분명': label}]
+    add(cache, 'laws', added)
+    (cache / 'history').mkdir()
+    (cache / 'history' / 'h.json').write_text(json.dumps(history, ensure_ascii=False))
+    expected, _, _ = full_build(root / 'expected', 'laws', {**sources, **added}, history)
+    before = repository_state(repo)
+    if label == '폐지':
+        with pytest.raises(EnforcementUpdateError, match='Law history changed for a published revision: 201'):
+            update(options(root, 'laws', repo, cache, manifest))
+        assert repository_state(repo) == before
+        assert git(repo, 'for-each-ref', 'refs/legalize') == ''
+        return
+    update(options(root, 'laws', repo, cache, manifest))
+    assert history_log(repo) == history_log(expected)
+
+
+# ``replay`` compares each existing commit after the start date. No known input changes such a
+# commit while its date-index record stays the same, so this test changes the subset commit of
+# the existing revision 502 (a date neighbor of the new revision 401, after the start date).
+@pytest.mark.parametrize('part', ['message', 'written_blob'])
+def test_replay_compares_existing_revision_commits(root, monkeypatch, part):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    update(options(root, 'laws', repo, cache, manifest))
+    add(cache, 'laws', LAW_CASES['same_day_lower_serial_late'])
+    compile_subset = enforcement_update.compile_subset
+    seen = []
+
+    def tampered(*args):
+        build = compile_subset(*args)
+        for key, commit in build.revision_commits.items():
+            if key[1] == '502':
+                seen.append(key)
+                if part == 'message':
+                    commit.message += b'\nchanged'
+                else:
+                    commit.changes = [(status, path, '0' * 40 if blob else blob) for status, path, blob in commit.changes]
+        return build
+    monkeypatch.setattr(enforcement_update, 'compile_subset', tampered)
+    before = repository_state(repo)
+    with pytest.raises(EnforcementUpdateError, match='Subset commit differs from the existing revision commit'):
+        update(options(root, 'laws', repo, cache))
+    assert seen and repository_state(repo) == before

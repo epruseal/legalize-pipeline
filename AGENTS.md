@@ -30,6 +30,8 @@ core/                  # 파이프라인 공통 인프라
   throttle.py          # 스레드 안전 rate limiter
   counter.py           # 스레드 안전 진행 카운터
   attachments.py       # 별표와 별지 원문 링크 키, 첨부 캐시, 수집, kordoc 변환, 본문 덧붙임
+  compiler_handoff.py  # compiler 공포일 및 발령일 기준본 인수 검사
+  enforcement_update.py # compiler 시행일 기준본 일일 증분 (python -m core.enforcement_update)
 laws/                  # 법령 파이프라인 (python -m laws.update)
   __init__.py          # 패키지 마커
   config.py            # 법령 전용 설정 (KR_DIR, CHILD_SUFFIXES 등)
@@ -139,6 +141,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 | 유효성 검증 | `python -m laws.validate` | frontmatter, Unicode, 정합성 |
 | 판례 캐시 수집 | `python -m precedents.fetch_cache` | API → .cache/precedent/ (병렬) |
 | 판례 변환 | `python -m precedents.import_precedents` | 캐시 → Markdown 변환 |
+| 시행일 증분 | `python -m core.enforcement_update --corpus laws\|admrules` | compiler 시행일 기준본을 부분 빌드와 접미 재생으로 갱신 (README 참조) |
 
 ## Configuration
 

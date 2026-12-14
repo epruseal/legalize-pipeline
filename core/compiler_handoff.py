@@ -53,7 +53,8 @@ def _enforcement(repo: Path, tip: str) -> None:
         return
     paths = _git(repo, "ls-tree", "-r", "--name-only", "-z", tip).split(b"\0")
     if any(path.startswith((b".legalize/date-index/", b".legalize/candidates/")) for path in paths):
-        raise CompilerHandoffError("Enforcement repositories do not support publication-date updates")
+        raise CompilerHandoffError("Enforcement repositories do not support publication-date updates; "
+                                     "use python -m core.enforcement_update")
     messages = _git(repo, "log", "--format=%B%x00", tip).split(b"\0")
     for message in messages:
         if (re.search(rb"^Effective-Date: \d{4}-\d{2}-\d{2}$", message, re.M)
@@ -61,7 +62,8 @@ def _enforcement(repo: Path, tip: str) -> None:
                      and re.search(rb"^event_date: .+$", message, re.M)
                      and re.search(rb"^status: .+$", message, re.M)
                      or message.lstrip().startswith(b"Record date snapshot "))):
-            raise CompilerHandoffError("Enforcement history does not support publication-date updates")
+            raise CompilerHandoffError("Enforcement history does not support publication-date updates; "
+                                         "use python -m core.enforcement_update")
 
 
 def require_compiler_handoff(
