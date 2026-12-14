@@ -28,7 +28,7 @@ from core import enforcement_update
 from core.enforcement_update import EnforcementUpdateError, update
 
 from .test_enforcement_update import (  # noqa: F401
-    LAWS, RULES, baseline, compiler, git, history_log, law, options, repository_state, root, rule,
+    LAWS, RULES, add, baseline, compiler, git, history_log, law, options, repository_state, root, rule,
 )
 
 HISTORY = [{'법령일련번호': '601', '제개정구분명': '일부개정'}]
@@ -800,3 +800,94 @@ def test_one_invariant_refuses_every_reproduction(root, monkeypatch, name):
     assert called and entry['incremental'] == 'refused' and entry['full_exit'] == 0
     assert any(entry['message'].startswith(text) for text in INVARIANT)
     assert entry['repository_unchanged'] and existing_commits_changed(repo, root / 'full.git')
+
+
+# Round-12 verifier counterexample. RX has two existing revisions in the date group 2021-01-01.
+# The non-member RZ has no promulgation date, so the full build orders the group by serial, while
+# a subset without RZ orders it by promulgation date. The subset commits of the rebuilt RX then
+# delete other paths. Such a group now joins whole. The controls give RZ a promulgation date.
+PARTIAL = {'1001': rule('RX', '1001', '가 규정', '20190101', '20190201', '본문0'),
+           '1300': rule('RX', '1300', '나 규정', '20200301', '20210101', '본문1'),
+           '1200': rule('RX', '1200', '다 규정', '20200601', '20210101', '본문2')}
+PARTIAL_LAWS = {'100': law('LX', '엑스법', '100', '20200601', '20210101', '엑스 본문1'),
+                '200': law('LX', '엑스법', '200', '20200301', '20210101', '엑스 폐지', amendment='폐지')}
+PARTIAL_CASES = {
+    'admrules_insert': ('admrules', {**PARTIAL, '9001': rule('RZ', '9001', '제트 규정', '00000000', '20210101', '제트', ministry='법무부')},
+                        {'1400': rule('RX', '1400', '가 규정', '20201101', '20201201', '본문3')}),
+    'admrules_insert_control': ('admrules', {**PARTIAL, '9001': rule('RZ', '9001', '제트 규정', '20200101', '20210101', '제트', ministry='법무부')},
+                                {'1400': rule('RX', '1400', '가 규정', '20201101', '20201201', '본문3')}),
+    'admrules_append': ('admrules', {**PARTIAL, '9001': rule('RZ', '9001', '제트 규정', '00000000', '20210101', '제트', ministry='법무부')},
+                        {'1400': rule('RX', '1400', '가 규정', '20210601', '20210701', '본문3')}),
+    'admrules_append_control': ('admrules', {**PARTIAL, '9001': rule('RZ', '9001', '제트 규정', '20200101', '20210101', '제트', ministry='법무부')},
+                                {'1400': rule('RX', '1400', '가 규정', '20210601', '20210701', '본문3')}),
+    'laws_insert': ('laws', {**PARTIAL_LAWS, '300': law('LZ', '제트법', '300', '', '20210101', '제트 본문')},
+                    {'400': law('LX', '엑스법', '400', '20190101', '20220101', '엑스 본문3')}),
+    'laws_insert_control': ('laws', {**PARTIAL_LAWS, '300': law('LZ', '제트법', '300', '20200101', '20210101', '제트 본문')},
+                            {'400': law('LX', '엑스법', '400', '20190101', '20220101', '엑스 본문3')}),
+}
+
+
+@pytest.mark.parametrize('case', sorted(PARTIAL_CASES))
+def test_partial_date_group_of_a_rebuilt_identity_joins_whole(root, case):
+    corpus, sources, new = PARTIAL_CASES[case]
+    repo, manifest, cache = baseline(root, corpus, sources)
+    update(options(root, corpus, repo, cache, manifest))
+    add(cache, corpus, new)
+    entry = compare(root, repo, cache, corpus, 'partial_group_' + case)
+    assert entry['incremental'] == 'accepted' and entry['same_history']
+
+
+# Round-12 codex counterexamples of false refusals: the commit comparison now ignores what path
+# claims decide (status, order, deletions) for reused identities.
+@pytest.mark.parametrize('copy', ['same', 'xml_only', 'body', 'single'])
+def test_admrules_dated_copies_of_one_serial_accept_a_new_serial(root, monkeypatch, copy):
+    from admrules import cache as admrule_cache
+    raw = rule('RA', '2001', '기존 지침', '20200101', '20200201', '기존')
+    inputs = root / 'inputs'
+    monkeypatch.setattr(admrule_cache, 'CACHE_DIR', inputs)
+    admrule_cache.put_detail('2001', raw)
+    if copy != 'single':
+        assert admrule_cache.prune_details(set()) == ['2001']
+        changed = {'same': raw, 'xml_only': raw + b'\n', 'body': raw.replace('기존</조문'.encode(), '다른</조문'.encode())}[copy]
+        admrule_cache.put_detail('2001', changed)
+    sources = {str(path.relative_to(inputs).with_suffix('')): path.read_bytes() for path in inputs.rglob('*.xml')}
+    repo, manifest, cache = baseline(root, 'admrules', sources)
+    update(options(root, 'admrules', repo, cache, manifest))
+    monkeypatch.setattr(admrule_cache, 'CACHE_DIR', cache)
+    admrule_cache.put_detail('9001', rule('RB', '9001', '새 지침', '20260101', '20260201', '신규'))
+    entry = compare(root, repo, cache, 'admrules', 'dated_copies_' + copy)
+    assert entry['incremental'] == 'accepted' and entry['same_history']
+
+
+@pytest.mark.parametrize('variant', ['order_flip', 'collapse', 'control'])
+def test_admrules_reused_commit_outside_whole_directories(root, monkeypatch, variant):
+    from admrules import cache as admrule_cache
+    other = {'order_flip': '공통0', 'collapse': '공통_제2001호', 'control': '별개'}[variant]
+    sources = {}
+    for identity, serial, name, year, ministry in [('RA', '1001', '공통', 2018, '법무부'), ('RB', '2001', '공통', 2019, '법무부'),
+                                                   ('RB', '2002', other, 2020, '법무부'), ('RB', '2003', '외부', 2021, '교육부')]:
+        sources[serial] = rule(identity, serial, name, f'{year}0101', f'{year}0201', serial, ministry=ministry)
+    repo, manifest, cache = baseline(root, 'admrules', sources)
+    update(options(root, 'admrules', repo, cache, manifest))
+    monkeypatch.setattr(admrule_cache, 'CACHE_DIR', cache)
+    admrule_cache.put_detail('9001', rule('RC', '9001', '새 지침', '20260101', '20260201', '신규', ministry='교육부'))
+    entry = compare(root, repo, cache, 'admrules', 'reused_outside_whole_' + variant)
+    assert entry['incremental'] == 'accepted' and entry['same_history']
+
+
+# The m86 counterexample: two law identities share a qualified path and are repealed in turn. The
+# later inline repeal commit deletes the file in the subset, but the baseline has no file left to
+# delete. The full build keeps the history, so the update must accept.
+def test_laws_inline_repeal_of_a_shared_qualified_path(root):
+    def entry(identity, serial, name, day, repeal=False):
+        date = f'202101{day:02d}'
+        return law(identity, name, serial, date, date, serial, amendment='폐지' if repeal else '일부개정')
+
+    sources = {'801': entry('', '801', '이웃법', 1), '101': entry('PA', '101', '공통법', 2),
+               '201': entry('801', '201', '공통법', 3), '301': entry('PZ', '301', '공통법', 4),
+               '302': entry('PZ', '302', '공통법', 5, True), '202': entry('801', '202', '공통법', 7, True)}
+    repo, manifest, cache = baseline(root, 'laws', sources)
+    update(options(root, 'laws', repo, cache, manifest))
+    write(cache / 'detail/901.xml', law('Y', '이웃법 시행령', '901', '20210106', '20210106', '신규', kind='대통령령'))
+    entry_ = compare(root, repo, cache, 'laws', 'inline_repeal_shared_path')
+    assert entry_['incremental'] == 'accepted' and entry_['same_history']

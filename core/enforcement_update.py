@@ -634,8 +634,6 @@ class Plan:
     paths: set  # paths that only commits from the subset build may change
     members: set  # identities of the subset build
     strict: set  # existing revision keys compared with their paths
-    whole: set  # directories that the subset build holds whole
-    corpus: str
 
 
 def _with_copies(options, base: Index, sources: dict, copied: set) -> dict:
@@ -721,6 +719,14 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
             if grown == rebuilt:
                 break
             rebuilt = grown
+        # The subset writes the commits of rebuilt identities in its own order: what a commit
+        # deletes or adds depends on the commits before it on the same paths. The compiler sorts
+        # a date group with another key when one member has no promulgation date, so a group that
+        # the subset holds in part can have another order. Each enforcement date group with two or
+        # more existing keys of rebuilt identities joins whole. A group with one such key holds no
+        # other commit on its paths (all of them are rebuilt), and new keys bring their groups.
+        shared = Counter(event for key, (event, _) in base.events.items() if key[0] in rebuilt and event is not None)
+        dates |= {("e", event) for event, count in shared.items() if count > 1}
         core = set(rebuilt)
         core |= {identity for path in paths for identity in by_ancestor[path]}
         core |= {identity for path in paths for end in range(1, path.count("/") + 1)
@@ -784,6 +790,12 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     events = {**base.events, **{key: subset.events[key] for key in new}}
     enforcement = _merge(base_e, base.events, 0, sub_e, subset.events, new)
     promulgation = _merge(base_p, base.events, 1, sub_p, subset.events, new)
+    # ``replay`` writes the subset commits of rebuilt identities in the published order. Their
+    # content follows the subset order, so the two orders must agree (the date groups above make
+    # this hold; the check keeps a difference out of the published history).
+    keys = {key for key in sub_e if key[0] in rebuilt}
+    if [key for key in sub_e if key in keys] != [key for key in enforcement if key in keys]:
+        raise EnforcementUpdateError("Subset order of rebuilt identities differs from the published order")
     # Undated copies have no rank, so they never enter ``changed``. The first event check below
     # protects their preservation commit.
     changed = set(new)
@@ -795,8 +807,7 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     first = min((event for event, _ in base.events.values() if event), default=None)
     if base.undated and (first is None or start < first):
         raise EnforcementUpdateError("A new source moves the first event date of undated copies")
-    return Plan(new, rebuilt, build, enforcement, promulgation, start, rebuilt_paths, members, strict, whole,
-                corpus)
+    return Plan(new, rebuilt, build, enforcement, promulgation, start, rebuilt_paths, members, strict)
 
 
 PRESERVE_COPY = "Preserve undated source copy"
@@ -853,22 +864,21 @@ def _record(raw: bytes, drop: set, strict: set, snapshot: bool) -> str:
 
 
 def _commit_view(plan: Plan, okey: tuple, commit: "Commit") -> tuple:
-    """Return the comparable parts of an existing revision commit.
+    """Return the parts of an existing revision commit that path claims do not decide.
 
-    A rebuilt identity replays from the subset. After the start date, a new revision of a shared
-    path can change what its later commits delete or whether they add or modify, as in the full
-    build, so only the written paths and blobs count there. Otherwise a written path counts only
-    for a strict revision, and a deleted path only in a whole directory: a deleted path can be the
-    path of another revision of the identity in a directory that the subset does not hold whole.
+    ``replay`` compares each existing commit after the start date. For a reused identity it moves
+    the baseline commit, so the message, author, committer and the written blobs count; the status,
+    the order and the deletions depend on path claims and on the commits before it, which can
+    differ in the subset (an inline repeal of a shared qualified path, a claimant outside the
+    subset). For a rebuilt identity the subset commit is published, and the written paths count
+    too: its directories are whole. Its deletions follow the subset order, which ``plan_update``
+    checks against the published order.
     """
-    key = plan.build.index.sources[okey[2]]
-    if okey[0] in plan.identities and plan.build.index.events[okey][0] >= plan.start:
-        changes = sorted((path, blob) for status, path, blob in commit.changes if status != "D")
+    if okey[0] in plan.identities:
+        written = sorted((path, blob) for status, path, blob in commit.changes if status != "D")
     else:
-        changes = [(status, path if (key in plan.strict if status != "D"
-                                     else _directory(plan.corpus, path) in plan.whole) else None, blob)
-                   for status, path, blob in commit.changes]
-    return commit.message, commit.author, commit.committer, changes
+        written = sorted(blob for status, _, blob in commit.changes if status != "D")
+    return commit.message, commit.author, commit.committer, written
 
 
 def _check_single_copy(plan: Plan) -> None:
@@ -891,14 +901,16 @@ def _check_existing(target: Git, head: str, base: Index, plan: Plan) -> None:
 
     1. Each date-index file (``_record``): all fields and array orders, for example the order
        of the revisions of one identity, which a shadowing refetch can change.
-    2. Each existing revision commit of a member that the baseline indexes: message, author,
-       committer and tree changes (paths only for ``strict`` revisions). ``replay`` checks the
-       commits after the start date the same way, also those without an indexed body commit.
-       The order of existing commits follows the ranks; ``_merge`` compares the date groups that
-       the subset holds whole (the dates of new keys). Other groups keep their members and their
-       order in the full build, and the subset holds them only in part.
-    3. The undated preservation commits (``_preservation``), empty commits included. Every
+    2. The undated preservation commits (``_preservation``), empty commits included. Every
        identity with an undated copy is a member.
+
+    Two more checks complete it. ``replay`` compares each existing commit after the start date
+    (``_commit_view``). Commits before the start date stay in the published history; the full
+    build writes them from the same records in the same order. The order of existing commits
+    follows the ranks: ``_merge`` compares the date groups of new keys, and ``plan_update`` checks
+    that the subset orders the keys of rebuilt identities as the published history. Other date
+    groups keep their members and their order in the full build; the subset holds them in part,
+    and only baseline commits of reused identities come from them.
 
     Each difference means that the full build changes existing commit SHAs.
     """
@@ -916,21 +928,6 @@ def _check_existing(target: Git, head: str, base: Index, plan: Plan) -> None:
                     _normalized(value, key in plan.strict):
                 raise EnforcementUpdateError(f"A new source changes the existing revision {key[1]} of {key[0]}")
         raise EnforcementUpdateError(f"A new source changes the existing date-index record of {identity}")
-    pairs = []
-    for okey, commit in build.revision_commits.items():
-        if okey in plan.new:
-            continue
-        body = base.revisions[build.index.sources[okey[2]]].get("body") or {}
-        if body.get("kind") == "git":
-            pairs.append((okey, commit, body["commit_sha"]))
-    for (okey, commit, _), old in zip(pairs, _commits(target, [sha for _, _, sha in pairs])):
-        text = old.message.decode()
-        event, revision = EVENT.search(text), REVISION.search(text)
-        # A body commit of another revision (the same blob) does not tell this commit.
-        if not event or not revision or event.group(1) != base.events[okey][0] or revision.group(1) != okey[1]:
-            continue
-        if _commit_view(plan, okey, commit) != _commit_view(plan, okey, old):
-            raise EnforcementUpdateError("Subset commit differs from the existing revision commit")
     if base.undated and _preservation(build.git, build.index, build.head) != _preservation(target, base, head):
         raise EnforcementUpdateError("A new source changes the order of undated copies")
 

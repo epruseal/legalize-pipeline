@@ -850,27 +850,29 @@ def test_first_adoption_checks_the_current_history(root, label):
     assert history_log(repo) == history_log(expected)
 
 
-# The invariant also compares the existing revision commits of the members. No known input changes
-# such a commit while its date-index record stays the same, so this test changes the subset commit
-# of the existing revision 601 directly.
-@pytest.mark.parametrize('part', ['message', 'changes'])
-def test_invariant_compares_existing_revision_commits(root, monkeypatch, part):
+# ``replay`` compares each existing commit after the start date. No known input changes such a
+# commit while its date-index record stays the same, so this test changes the subset commit of
+# the existing revision 502 (a date neighbor of the new revision 401, after the start date).
+@pytest.mark.parametrize('part', ['message', 'written_blob'])
+def test_replay_compares_existing_revision_commits(root, monkeypatch, part):
     repo, manifest, cache = baseline(root, 'laws', LAWS)
     update(options(root, 'laws', repo, cache, manifest))
-    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    add(cache, 'laws', LAW_CASES['same_day_lower_serial_late'])
     compile_subset = enforcement_update.compile_subset
+    seen = []
 
     def tampered(*args):
         build = compile_subset(*args)
         for key, commit in build.revision_commits.items():
-            if key[1] == '601':
+            if key[1] == '502':
+                seen.append(key)
                 if part == 'message':
                     commit.message += b'\nchanged'
                 else:
-                    commit.changes = [(status, path, '0' * 40) for status, path, _ in commit.changes]
+                    commit.changes = [(status, path, '0' * 40 if blob else blob) for status, path, blob in commit.changes]
         return build
     monkeypatch.setattr(enforcement_update, 'compile_subset', tampered)
     before = repository_state(repo)
     with pytest.raises(EnforcementUpdateError, match='Subset commit differs from the existing revision commit'):
         update(options(root, 'laws', repo, cache))
-    assert repository_state(repo) == before
+    assert seen and repository_state(repo) == before
