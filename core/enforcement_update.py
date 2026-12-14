@@ -13,7 +13,7 @@ Usage (from legalize-pipeline root):
 """
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -688,7 +688,7 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
         return build.index.paths[identity] | base.paths.get(identity, set())
 
     # Every identity with an undated copy is a member, so the subset build lists all undated
-    # copies and _check_undated_order sees their whole preservation order.
+    # copies and _check_undated_order sees all their preservation commits.
     undated = {key[0] for key in base.undated}
     copied = set()
     first = _with_copies(options, base, new_sources, copied)
@@ -791,40 +791,51 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     return Plan(new, rebuilt, build, enforcement, promulgation, start, rebuilt_paths)
 
 
-def _undated_order(git: Git, index: Index) -> list:
-    """Return the undated source paths in the order of their preservation commits.
+PRESERVE_COPY = "Preserve undated source copy"
+SINGLE_COPY_POLICY = ("An undated revision has more than one source copy; the preservation order check "
+                      "supports only undated revisions with a single source copy")
 
-    The compiler writes one preservation commit per undated source, in its source order, right
-    after the initial commit, and the date index points each undated body to that commit. The
-    walk starts at these commits, so it reads only the start of the history.
+
+def _preservation(git: Git, index: Index, head: str) -> list:
+    """Return the tree changes of the undated preservation commits, in history order.
+
+    The compiler writes one preservation commit per undated source, empty commits included,
+    before the first dated revision. The walk goes from the body commit of the earliest dated
+    revision to the root, so it does not read the whole history. Without a dated body, the walk
+    starts at ``head``. Each change is (status, path, blob); the mode is always 100644 (_commits).
     """
-    commits = {}
-    for okey in index.undated:
-        body = index.revisions[index.sources[okey[2]]].get("body") or {}
-        if body.get("commit_sha"):
-            commits[okey[2]] = body["commit_sha"]
-    if not commits:
-        return []
+    dated = [(index.ranks[okey][0], index.revisions[index.sources[okey[2]]]["body"]["commit_sha"])
+             for okey in index.events if okey not in index.undated and index.ranks[okey][0] is not None
+             and (index.revisions[index.sources[okey[2]]].get("body") or {}).get("kind") == "git"]
+    tip = min(dated)[1] if dated else head
     # Commit dates are not monotonic here (the initial commit has the build date), so the walk
     # needs the topological order.
-    listing = git.run("rev-list", "--first-parent", "--topo-order", "--reverse",
-                      *sorted(set(commits.values()))).split()
-    position = {sha.decode(): rank for rank, sha in enumerate(listing)}
-    return sorted(commits, key=lambda source: (position[commits[source]], source))
+    listing = git.run("log", "--first-parent", "--topo-order", "--reverse", "--format=%H%x1f%s", tip)
+    shas = [sha for sha, _, subject in (line.partition("\x1f") for line in listing.decode().splitlines())
+            if subject == PRESERVE_COPY]
+    return [tuple(commit.changes) for commit in _commits(git, shas)]
 
 
-def _check_undated_order(target: Git, base: Index, build: Build) -> None:
-    """Refuse a new source that changes the order of existing undated copies.
+def _check_undated_order(target: Git, head: str, base: Index, build: Build) -> None:
+    """Refuse a new source that changes the preservation commits of existing undated copies.
 
-    Event-date policy refusal: the full build then writes the preservation commits of existing
-    undated copies in another order, so it changes the commit SHAs of existing revisions. A
-    shadowing refetch of an admrules source can do this, because the compiler lists a shadowed
-    retired copy later. Every identity with an undated copy is a subset member (plan_update), and
-    sources keep their relative order when the compiler lists a subset, so the subset order
-    decides.
+    Policy refusals before publication:
+
+    - An undated revision with more than one source copy (for example the same bytes in
+      ``N.xml`` and ``retired/N.xml``). The date index points the revision body to the first
+      preservation commit only, so the other copies have no commit in the index. Only revisions
+      with a single source copy are supported.
+    - The subset build writes other preservation commits than the baseline: other tree changes,
+      another order, or another count, empty commits included. The full build then changes the
+      commit SHAs of existing revisions. A shadowing refetch of an admrules source can do this,
+      because the compiler lists a shadowed retired copy later. Every identity with an undated
+      copy is a subset member (plan_update), and the new sources have an event date, so the subset
+      writes the same preservation commits as the full build.
     """
-    subset = [source for source in _undated_order(build.git, build.index) if source in base.sources]
-    if subset != _undated_order(target, base):
+    copies = Counter(build.index.sources[okey[2]] for okey in build.index.undated)
+    if any(count > 1 for count in copies.values()):
+        raise EnforcementUpdateError(SINGLE_COPY_POLICY)
+    if _preservation(build.git, build.index, build.head) != _preservation(target, base, head):
         raise EnforcementUpdateError("A new source changes the order of undated copies")
 
 
@@ -1204,7 +1215,7 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
             _check_published_history(options, base, changed, run_dir / "history-revisions")
     plan = plan_update(options, base, new_sources, run_dir) if new_sources else None
     if plan and base.undated:
-        _check_undated_order(target, base, plan.build)
+        _check_undated_order(target, head, base, plan.build)
     used = {key[2] for key in plan.new} if plan else set()
     for source in new_sources:
         if source not in used:

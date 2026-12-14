@@ -10,7 +10,8 @@ accepts is allowed only for the documented policy refusals (README):
 
 - the full build changes an existing revision or the order of existing revisions;
 - an event-date refusal, and the full build changes the commit SHAs of existing revisions;
-- history nesting beyond the Python JSON reader limit.
+- history nesting beyond the Python JSON reader limit;
+- an undated revision with more than one source copy.
 
 Set LEGALIZE_BOUNDARY_LOG to a file path to record one JSON line per case.
 """
@@ -45,6 +46,8 @@ EVENT_POLICY = ('A new source has no event date', 'A new source moves the first 
                 'A new source changes the order of undated copies')
 # The Python JSON reader has a nesting limit; serde has none for ignored values.
 NESTING_POLICY = 'Law history nesting exceeds the reader limit'
+# The preservation order check supports only undated revisions with a single source copy.
+SINGLE_COPY_POLICY = enforcement_update.SINGLE_COPY_POLICY
 COMPILER_REFUSALS = ('Compiler subset build failed', 'The compiler refuses the law history cache')
 DOMAIN_REFUSAL = 'Unsupported cache input'
 
@@ -341,12 +344,12 @@ def compare(root, repo, cache, corpus, case):
             (any(text in message for text in POLICY) and existing_revision_changed(repo, full_dir, corpus))
             or (message == ORDER_POLICY and existing_order_changed(repo, full_dir, corpus))
             or (message in EVENT_POLICY and existing_commits_changed(repo, full_dir))
-            or message == NESTING_POLICY)
+            or message in (NESTING_POLICY, SINGLE_COPY_POLICY))
     record(entry)
     assert entry['repository_unchanged']
     assert full.returncode != 0 or entry['policy_refusal']
     # Inside the domain, a refusal comes from a compiler run or a policy, never from the domain check.
-    assert (message in COMPILER_REFUSALS or message in (ORDER_POLICY, NESTING_POLICY, *EVENT_POLICY)
+    assert (message in COMPILER_REFUSALS or message in (ORDER_POLICY, NESTING_POLICY, SINGLE_COPY_POLICY, *EVENT_POLICY)
             or any(text in message for text in POLICY))
     assert not list((root / 'work').glob('run-*'))
     return entry
@@ -640,3 +643,57 @@ def test_admrules_claim_moves_and_stale_members(root, monkeypatch, case):
         assert entry['incremental'] == 'accepted'
         added = {path for path in set(git(repo, *log).splitlines()) - before if path and not path.startswith('.legalize/')}
         assert added and all('공통 지침_제3100호' in path for path in added)
+
+
+# Round-10 counterexamples (admrules). A normal refetch of the same bytes after an archive gives
+# one undated revision RB two source copies, 2001.xml and retired/2001.xml. The compiler writes a
+# preservation commit for each copy (the second one is empty), but the date index points the body
+# to the first commit only. A later dated refetch of 3001 moves the shadowed retired/3001.xml
+# after the empty commit, so the full build changes the existing commit SHAs. The update refuses
+# every input with such a revision (policy: single source copies only), also when the full build
+# keeps the history (new_serial).
+REPEATED = rule('RB', '2001', '미정 지침', '00000000', '99991231', '미정')
+PAIR = {'1001': rule('RA', '1001', '기준 지침', '20200101', '20200201', '기준'), '2001': REPEATED,
+        'retired/2001': REPEATED,
+        'retired/3001': rule('RC', '3001', '다른 미정 지침', '00000000', '99991231', '다른 본문', ministry='교육부')}
+PAIR_CASES = {
+    'same_identity_refetch': ('3001', rule('RC', '3001', '다른 미정 지침', '20260101', '20260201', '새 본문', ministry='교육부')),
+    'other_identity_refetch': ('3001', rule('RD', '3001', '새 지침', '20260101', '20260201', '새 본문', ministry='법무부')),
+    'new_serial': ('9001', rule('RC', '9001', '다른 미정 지침', '20260101', '20260201', '새 본문', ministry='교육부')),
+}
+
+
+@pytest.mark.parametrize('case', sorted(PAIR_CASES))
+def test_admrules_undated_revision_with_two_copies_is_refused(root, monkeypatch, case):
+    from admrules import cache as admrule_cache
+    repo, manifest, cache = baseline(root, 'admrules', PAIR)
+    update(options(root, 'admrules', repo, cache, manifest))
+    state = git(repo, 'rev-parse', 'refs/legalize/enforcement-state').strip()
+    monkeypatch.setattr(admrule_cache, 'CACHE_DIR', cache)
+    serial, raw = PAIR_CASES[case]
+    admrule_cache.put_detail(serial, raw)
+    entry = compare(root, repo, cache, 'admrules', 'undated_pair_' + case)
+    assert entry['full_exit'] == 0
+    assert entry['incremental'] == 'refused' and entry['message'] == SINGLE_COPY_POLICY
+    assert entry['repository_unchanged']
+    assert git(repo, 'rev-parse', 'refs/legalize/enforcement-state').strip() == state
+    # The preservation sequence alone also tells the refetch cases apart: the full build moves the
+    # empty commit, and only then changes the existing commit SHAs.
+    sequences = []
+    for target_dir in (repo, root / 'full.git'):
+        target = enforcement_update.Git(target_dir)
+        head = git(target_dir, 'rev-parse', 'refs/heads/main').strip()
+        sequences.append(enforcement_update._preservation(target, enforcement_update.read_index(target, head, 'admrules'), head))
+    moved = case != 'new_serial'
+    assert (sequences[0] != sequences[1]) == moved == existing_commits_changed(repo, root / 'full.git')
+
+
+def test_preservation_sequence_keeps_empty_commits(root):
+    """The preservation sequence lists every copy commit, empty ones included, without the whole history."""
+    repo, manifest, cache = baseline(root, 'admrules', PAIR)
+    target = enforcement_update.Git(repo)
+    head = git(repo, 'rev-parse', 'refs/heads/main').strip()
+    index = enforcement_update.read_index(target, head, 'admrules')
+    sequence = enforcement_update._preservation(target, index, head)
+    assert len(sequence) == 3 and () in sequence and all(len(changes) <= 1 for changes in sequence)
+    assert enforcement_update._preservation(target, index, head) == sequence
