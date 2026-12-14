@@ -46,8 +46,13 @@ EVENT_POLICY = ('A new source has no event date', 'A new source moves the first 
                 'A new source changes the order of undated copies')
 # The Python JSON reader has a nesting limit; serde has none for ignored values.
 NESTING_POLICY = 'Law history nesting exceeds the reader limit'
-# The preservation order check supports only undated revisions with a single source copy.
+# The preservation order check supports only undated revisions with a single source copy. This
+# refusal counts as policy only when the baseline has such a revision.
 SINGLE_COPY_POLICY = enforcement_update.SINGLE_COPY_POLICY
+# Refusals of the existing-data invariant (_check_existing): the full build changes existing
+# commit SHAs.
+INVARIANT = ('A new source changes the existing revision', 'A new source changes the existing date-index record',
+             'Subset commit differs from the existing revision commit', 'A new source changes the order of undated copies')
 COMPILER_REFUSALS = ('Compiler subset build failed', 'The compiler refuses the law history cache')
 DOMAIN_REFUSAL = 'Unsupported cache input'
 
@@ -294,6 +299,13 @@ def existing_commits_changed(repo, full):
     return not before <= {line.split()[0] for line in history_log(full).splitlines()}
 
 
+def undated_pair(repo, corpus):
+    """Return True when the baseline has an undated revision copy with more than one source."""
+    index = enforcement_update.read_index(enforcement_update.Git(repo), 'refs/heads/main', corpus)
+    copies = [index.sources[okey[2]] for okey in index.undated]
+    return len(copies) != len(set(copies))
+
+
 def record(entry):
     path = os.environ.get('LEGALIZE_BOUNDARY_LOG')
     if path:
@@ -344,13 +356,15 @@ def compare(root, repo, cache, corpus, case):
             (any(text in message for text in POLICY) and existing_revision_changed(repo, full_dir, corpus))
             or (message == ORDER_POLICY and existing_order_changed(repo, full_dir, corpus))
             or (message in EVENT_POLICY and existing_commits_changed(repo, full_dir))
-            or message in (NESTING_POLICY, SINGLE_COPY_POLICY))
+            or (any(message.startswith(text) for text in INVARIANT) and existing_commits_changed(repo, full_dir))
+            or (message == SINGLE_COPY_POLICY and undated_pair(repo, corpus))
+            or message == NESTING_POLICY)
     record(entry)
     assert entry['repository_unchanged']
     assert full.returncode != 0 or entry['policy_refusal']
     # Inside the domain, a refusal comes from a compiler run or a policy, never from the domain check.
     assert (message in COMPILER_REFUSALS or message in (ORDER_POLICY, NESTING_POLICY, SINGLE_COPY_POLICY, *EVENT_POLICY)
-            or any(text in message for text in POLICY))
+            or any(text in message for text in POLICY) or any(message.startswith(text) for text in INVARIANT))
     assert not list((root / 'work').glob('run-*'))
     return entry
 
@@ -697,3 +711,92 @@ def test_preservation_sequence_keeps_empty_commits(root):
     sequence = enforcement_update._preservation(target, index, head)
     assert len(sequence) == 3 and () in sequence and all(len(changes) <= 1 for changes in sequence)
     assert enforcement_update._preservation(target, index, head) == sequence
+
+
+# Round-11 counterexample (admrules): RA has two dated revisions, retired/2001.xml and 3001.xml. A
+# refetch of serial 2001 with another identity shadows the retired copy, and the compiler lists it
+# after 3001.xml. The revisions array of RA changes from [2001, 3001] to [3001, 2001], so the
+# date-index file of RA and the existing commit SHAs change from 2021-02-01. A new serial keeps it.
+ORDER_SOURCES = {'retired/2001': rule('RA', '2001', '기존 지침', '20200101', '20200201', '원본1'),
+                 '3001': rule('RA', '3001', '기존 지침', '20210101', '20210201', '원본2'),
+                 '1001': rule('RU', '1001', '미정 지침', '00000000', '99991231', '미정')}
+
+
+@pytest.mark.parametrize('serial', ['2001', '9001'])
+def test_admrules_refetch_that_reorders_the_revisions_of_an_identity(root, monkeypatch, serial):
+    from admrules import cache as admrule_cache
+    repo, manifest, cache = baseline(root, 'admrules', ORDER_SOURCES)
+    update(options(root, 'admrules', repo, cache, manifest))
+    monkeypatch.setattr(admrule_cache, 'CACHE_DIR', cache)
+    admrule_cache.put_detail(serial, rule('RB', serial, '새 지침', '20260101', '20260201', '신규', ministry='법무부'))
+    entry = compare(root, repo, cache, 'admrules', 'revision_array_order_' + serial)
+    if serial == '2001':
+        assert entry['incremental'] == 'refused' and entry['policy_refusal']
+        assert entry['message'] == 'A new source changes the existing date-index record of RA'
+    else:
+        assert entry['incremental'] == 'accepted' and entry['same_history']
+
+
+# Round-11 verifier probe: RB has two undated copies with other bytes (two revision copies with one
+# source each). The single-copy refusal does not apply: a new serial is accepted, and a refetch
+# that moves a preservation commit is refused by the invariant.
+TWO_COPIES = {'1001': rule('RA', '1001', '기준 지침', '20200101', '20200201', '기준'),
+              '2001': rule('RB', '2001', '미정 비', '00000000', '99991231', '미정 본문'),
+              'retired/2001': rule('RB', '2001', '미정 비', '00000000', '99991231', '보관 본문'),
+              'retired/3001': rule('RC', '3001', '미정 씨', '00000000', '99991231', '씨 본문', ministry='교육부')}
+
+
+@pytest.mark.parametrize('case', ['new_serial', 'refetch_3001'])
+def test_admrules_undated_revision_with_two_copies_of_other_bytes(root, monkeypatch, case):
+    from admrules import cache as admrule_cache
+    repo, manifest, cache = baseline(root, 'admrules', TWO_COPIES)
+    update(options(root, 'admrules', repo, cache, manifest))
+    monkeypatch.setattr(admrule_cache, 'CACHE_DIR', cache)
+    serial = '9001' if case == 'new_serial' else '3001'
+    admrule_cache.put_detail(serial, rule('RC' if serial == '3001' else 'R9', serial, '미정 씨' if serial == '3001' else '새 지침',
+                                          '20260101', '20260201', '새 본문', ministry='교육부' if serial == '3001' else '법무부'))
+    entry = compare(root, repo, cache, 'admrules', 'two_other_copies_' + case)
+    if case == 'new_serial':
+        assert entry['incremental'] == 'accepted' and entry['same_history']
+    else:
+        assert entry['incremental'] == 'refused' and entry['policy_refusal']
+        assert entry['message'] != SINGLE_COPY_POLICY
+
+
+# Round-12 lead ruling: one invariant (_check_existing) catches the refusal classes of rounds 7 to
+# 11. With the single-copy refusal disabled, each reproduction is refused by the invariant before
+# publication, and the full build changes existing commit SHAs.
+def reproduction(name):
+    from admrules import cache as admrule_cache
+    if name == 'round9_undated_order':
+        return ({'1001': rule('RA', '1001', '기준 지침', '20200101', '20200201', '기준'),
+                 'retired/2001': rule('RB', '2001', '미정 지침', '00000000', '99991231', '미정'),
+                 '3001': rule('RC', '3001', '다른 미정 지침', '00000000', '99991231', '다른 본문', ministry='교육부')},
+                ('2001', rule('RD', '2001', '새 지침', '20260101', '20260201', '새 본문', ministry='법무부')))
+    if name.startswith('round10_pair'):
+        return PAIR, PAIR_CASES['same_identity_refetch' if name.endswith('same') else 'other_identity_refetch']
+    if name == 'round11_revision_order':
+        return ORDER_SOURCES, ('2001', rule('RB', '2001', '새 지침', '20260101', '20260201', '신규', ministry='법무부'))
+    if name == 'round9_claim_spread':
+        sources, new = VERIFIER9['claim_spread']
+        return sources, new
+    raise KeyError(name)
+
+
+@pytest.mark.parametrize('name', ['round9_undated_order', 'round9_claim_spread', 'round10_pair_same',
+                                  'round10_pair_other', 'round11_revision_order'])
+def test_one_invariant_refuses_every_reproduction(root, monkeypatch, name):
+    from admrules import cache as admrule_cache
+    sources, (serial, raw) = reproduction(name)
+    repo, manifest, cache = baseline(root, 'admrules', sources)
+    update(options(root, 'admrules', repo, cache, manifest))
+    monkeypatch.setattr(admrule_cache, 'CACHE_DIR', cache)
+    admrule_cache.put_detail(serial, raw)
+    monkeypatch.setattr(enforcement_update, '_check_single_copy', lambda plan: None)
+    called = []
+    plan_update = enforcement_update.plan_update
+    monkeypatch.setattr(enforcement_update, 'plan_update', lambda *args: called.append(1) or plan_update(*args))
+    entry = compare(root, repo, cache, 'admrules', 'invariant_' + name)
+    assert called and entry['incremental'] == 'refused' and entry['full_exit'] == 0
+    assert any(entry['message'].startswith(text) for text in INVARIANT)
+    assert entry['repository_unchanged'] and existing_commits_changed(repo, root / 'full.git')

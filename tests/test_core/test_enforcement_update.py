@@ -823,3 +823,28 @@ def test_date_index_refuses_a_rank_that_is_not_an_integer():
         {'source_path': 'detail/1.xml', 'enforcement_date': '2020-01-01', 'enforcement_rank': True}]}
     with pytest.raises(EnforcementUpdateError, match='not an integer'):
         index.add('000001', revision)
+
+
+# Round-11 counterexample: the daily fetch changes the history label of a published MST between the
+# baseline build and the first adoption. The adoption run compiles every published MST that the
+# current history names and compares it with the baseline before it writes the first state.
+@pytest.mark.parametrize('label', ['일부개정', '폐지'])
+def test_first_adoption_checks_the_current_history(root, label):
+    sources = {'101': law('A', '가법', '101', '20200101', '20200201', '기준'),
+               '201': law('B', '나법', '201', '20210101', '20210201', '대상')}
+    repo, manifest, cache = baseline(root, 'laws', sources)
+    added = {'301': law('C', '다법', '301', '20260101', '20260201', '신규')}
+    history = [{'법령일련번호': '201', '제개정구분명': label}]
+    add(cache, 'laws', added)
+    (cache / 'history').mkdir()
+    (cache / 'history' / 'h.json').write_text(json.dumps(history, ensure_ascii=False))
+    expected, _, _ = full_build(root / 'expected', 'laws', {**sources, **added}, history)
+    before = repository_state(repo)
+    if label == '폐지':
+        with pytest.raises(EnforcementUpdateError, match='Law history changed for a published revision: 201'):
+            update(options(root, 'laws', repo, cache, manifest))
+        assert repository_state(repo) == before
+        assert git(repo, 'for-each-ref', 'refs/legalize') == ''
+        return
+    update(options(root, 'laws', repo, cache, manifest))
+    assert history_log(repo) == history_log(expected)

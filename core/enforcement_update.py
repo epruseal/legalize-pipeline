@@ -632,6 +632,10 @@ class Plan:
     promulgation: list
     start: str
     paths: set  # paths that only commits from the subset build may change
+    members: set  # identities of the subset build
+    strict: set  # existing revision keys compared with their paths
+    whole: set  # directories that the subset build holds whole
+    corpus: str
 
 
 def _with_copies(options, base: Index, sources: dict, copied: set) -> dict:
@@ -654,7 +658,10 @@ def _with_copies(options, base: Index, sources: dict, copied: set) -> dict:
 
 
 def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | None:
-    """Select the subset, compile it and check that existing revisions stay the same."""
+    """Select the subset, compile it, and check which keys are new.
+
+    ``_check_existing`` then checks that the existing data of the members stays the same.
+    """
     corpus = options.corpus
     by_directory, by_date = defaultdict(set), defaultdict(set)
     for identity, paths in base.paths.items():
@@ -688,7 +695,7 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
         return build.index.paths[identity] | base.paths.get(identity, set())
 
     # Every identity with an undated copy is a member, so the subset build lists all undated
-    # copies and _check_undated_order sees all their preservation commits.
+    # copies and _check_existing sees all their preservation commits.
     undated = {key[0] for key in base.undated}
     copied = set()
     first = _with_copies(options, base, new_sources, copied)
@@ -746,6 +753,7 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     whole = {_directory(corpus, path) for member in core for path in touched(member)}
 
     subset = build.index
+    strict = set()
     for key in subset.events:
         if key[2] not in new_sources and key[2] not in base.sources:
             raise EnforcementUpdateError("Subset build has an unknown source")
@@ -759,13 +767,12 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
             continue
         if key not in base.revisions:
             raise EnforcementUpdateError("An existing source changes its revision copy")
-        strict = _directory(corpus, base.revisions[key]["canonical_path"]) in whole
-        if not strict and key[0] in rebuilt:
+        if _directory(corpus, base.revisions[key]["canonical_path"]) in whole:
+            strict.add(key)
+        elif key[0] in rebuilt:
             # Not reached: a rebuilt identity is a core member, so all its directories are whole.
             # The check keeps a subset path out of the published history.
             raise EnforcementUpdateError("A rebuilt identity has a revision outside the subset directories")
-        if _normalized(revision, strict) != _normalized(base.revisions[key], strict):
-            raise EnforcementUpdateError(f"A new source changes the existing revision {key[1]} of {key[0]}")
     for key in base.revisions:
         if key[0] in members and key not in subset.revisions:
             raise EnforcementUpdateError("A new source removes an existing revision")
@@ -788,7 +795,8 @@ def plan_update(options, base: Index, new_sources: dict, work: Path) -> Plan | N
     first = min((event for event, _ in base.events.values() if event), default=None)
     if base.undated and (first is None or start < first):
         raise EnforcementUpdateError("A new source moves the first event date of undated copies")
-    return Plan(new, rebuilt, build, enforcement, promulgation, start, rebuilt_paths)
+    return Plan(new, rebuilt, build, enforcement, promulgation, start, rebuilt_paths, members, strict, whole,
+                corpus)
 
 
 PRESERVE_COPY = "Preserve undated source copy"
@@ -797,12 +805,14 @@ SINGLE_COPY_POLICY = ("An undated revision has more than one source copy; the pr
 
 
 def _preservation(git: Git, index: Index, head: str) -> list:
-    """Return the tree changes of the undated preservation commits, in history order.
+    """Return the undated preservation commits, in history order.
 
     The compiler writes one preservation commit per undated source, empty commits included,
     before the first dated revision. The walk goes from the body commit of the earliest dated
     revision to the root, so it does not read the whole history. Without a dated body, the walk
-    starts at ``head``. Each change is (status, path, blob); the mode is always 100644 (_commits).
+    starts at ``head``. Each item holds the tree changes (status, path, blob); the mode is always
+    100644 (_commits). The commit dates come from the earliest dated source of the build, which the
+    subset may not hold; the first event check in ``plan_update`` protects them.
     """
     dated = [(index.ranks[okey][0], index.revisions[index.sources[okey[2]]]["body"]["commit_sha"])
              for okey in index.events if okey not in index.undated and index.ranks[okey][0] is not None
@@ -816,26 +826,112 @@ def _preservation(git: Git, index: Index, head: str) -> list:
     return [tuple(commit.changes) for commit in _commits(git, shas)]
 
 
-def _check_undated_order(target: Git, head: str, base: Index, build: Build) -> None:
-    """Refuse a new source that changes the preservation commits of existing undated copies.
+def _record(raw: bytes, drop: set, strict: set, snapshot: bool) -> str:
+    """Return the comparable text of one identity date-index file.
 
-    Policy refusals before publication:
+    All fields and the order of every array stay, except:
 
-    - An undated revision with more than one source copy (for example the same bytes in
-      ``N.xml`` and ``retired/N.xml``). The date index points the revision body to the first
-      preservation commit only, so the other copies have no commit in the index. Only revisions
-      with a single source copy are supported.
-    - The subset build writes other preservation commits than the baseline: other tree changes,
-      another order, or another count, empty commits included. The full build then changes the
-      commit SHAs of existing revisions. A shadowing refetch of an admrules source can do this,
-      because the compiler lists a shadowed retired copy later. Every identity with an undated
-      copy is a subset member (plan_update), and the new sources have an event date, so the subset
-      writes the same preservation commits as the full build.
+    - the revisions in ``drop`` (new keys);
+    - ranks and body commit SHAs: they are global or point to subset commits, and ``replay``
+      writes them again (the subset holds only part of the corpus). ``_merge`` compares the order
+      in the date groups of new keys, and ``_check_existing`` compares the commits;
+    - the paths of revisions outside ``strict``: a claimant outside the subset decides them, and
+      their directory has no new source, so the full build keeps the baseline path;
+    - ``snapshot_date`` when ``snapshot`` is false: a new revision of the identity moves it.
     """
-    copies = Counter(build.index.sources[okey[2]] for okey in build.index.undated)
+    value = _strict_json(raw)
+    identity = value["identity"]
+    revisions = []
+    for revision in value["revisions"]:
+        key = (identity, revision["revision"], revision["copy_id"])
+        if key not in drop:
+            revisions.append(_normalized(revision, key in strict))
+    value["revisions"] = revisions
+    if not snapshot:
+        value.pop("snapshot_date", None)
+    return _canonical(value)
+
+
+def _commit_view(plan: Plan, okey: tuple, commit: "Commit") -> tuple:
+    """Return the comparable parts of an existing revision commit.
+
+    A rebuilt identity replays from the subset. After the start date, a new revision of a shared
+    path can change what its later commits delete or whether they add or modify, as in the full
+    build, so only the written paths and blobs count there. Otherwise a written path counts only
+    for a strict revision, and a deleted path only in a whole directory: a deleted path can be the
+    path of another revision of the identity in a directory that the subset does not hold whole.
+    """
+    key = plan.build.index.sources[okey[2]]
+    if okey[0] in plan.identities and plan.build.index.events[okey][0] >= plan.start:
+        changes = sorted((path, blob) for status, path, blob in commit.changes if status != "D")
+    else:
+        changes = [(status, path if (key in plan.strict if status != "D"
+                                     else _directory(plan.corpus, path) in plan.whole) else None, blob)
+                   for status, path, blob in commit.changes]
+    return commit.message, commit.author, commit.committer, changes
+
+
+def _check_single_copy(plan: Plan) -> None:
+    """Refuse an undated revision copy with more than one source (policy refusal).
+
+    The date index points the body of such a copy to its first preservation commit only. This is a
+    lead decision that limits the scope, also when the full build keeps the history. The
+    preservation check in ``_check_existing`` alone also refuses such a copy when the full build
+    moves one of its preservation commits.
+    """
+    copies = Counter(plan.build.index.sources[okey[2]] for okey in plan.build.index.undated)
     if any(count > 1 for count in copies.values()):
         raise EnforcementUpdateError(SINGLE_COPY_POLICY)
-    if _preservation(build.git, build.index, build.head) != _preservation(target, base, head):
+
+
+def _check_existing(target: Git, head: str, base: Index, plan: Plan) -> None:
+    """Refuse an input that changes existing data of a member identity (policy refusal).
+
+    The subset build without the new keys must give the baseline data of every member:
+
+    1. Each date-index file (``_record``): all fields and array orders, for example the order
+       of the revisions of one identity, which a shadowing refetch can change.
+    2. Each existing revision commit of a member that the baseline indexes: message, author,
+       committer and tree changes (paths only for ``strict`` revisions). ``replay`` checks the
+       commits after the start date the same way, also those without an indexed body commit.
+       The order of existing commits follows the ranks; ``_merge`` compares the date groups that
+       the subset holds whole (the dates of new keys). Other groups keep their members and their
+       order in the full build, and the subset holds them only in part.
+    3. The undated preservation commits (``_preservation``), empty commits included. Every
+       identity with an undated copy is a member.
+
+    Each difference means that the full build changes existing commit SHAs.
+    """
+    build = plan.build
+    new = {build.index.sources[okey[2]] for okey in plan.new}
+    names = sorted(identity for identity in plan.members if identity in base.files)
+    grown = {key[0] for key in new}
+    olds = target.objects([f"{head}:{base.files[identity]}" for identity in names])
+    nows = build.git.objects([f"{build.head}:{build.index.files[identity]}" for identity in names])
+    for identity, (_, old), (_, now) in zip(names, olds, nows):
+        if _record(now, new, plan.strict, identity not in grown) == _record(old, set(), plan.strict, identity not in grown):
+            continue
+        for key, value in base.revisions.items():
+            if key[0] == identity and _normalized(build.index.revisions[key], key in plan.strict) != \
+                    _normalized(value, key in plan.strict):
+                raise EnforcementUpdateError(f"A new source changes the existing revision {key[1]} of {key[0]}")
+        raise EnforcementUpdateError(f"A new source changes the existing date-index record of {identity}")
+    pairs = []
+    for okey, commit in build.revision_commits.items():
+        if okey in plan.new:
+            continue
+        body = base.revisions[build.index.sources[okey[2]]].get("body") or {}
+        if body.get("kind") == "git":
+            pairs.append((okey, commit, body["commit_sha"]))
+    for (okey, commit, _), old in zip(pairs, _commits(target, [sha for _, _, sha in pairs])):
+        text = old.message.decode()
+        event, revision = EVENT.search(text), REVISION.search(text)
+        # A body commit of another revision (the same blob) does not tell this commit.
+        if not event or not revision or event.group(1) != base.events[okey][0] or revision.group(1) != okey[1]:
+            continue
+        if _commit_view(plan, okey, commit) != _commit_view(plan, okey, old):
+            raise EnforcementUpdateError("Subset commit differs from the existing revision commit")
+    if base.undated and _preservation(build.git, build.index, build.head) != _preservation(target, base, head):
         raise EnforcementUpdateError("A new source changes the order of undated copies")
 
 
@@ -938,8 +1034,7 @@ def replay(options, target: Git, head: str, base: Index, plan: Plan, candidate: 
     build = plan.build
     for key, commit in build.revision_commits.items():
         if key not in plan.new and key in revisions:
-            old = revisions[key]
-            if (commit.message, commit.author, commit.committer) != (old.message, old.author, old.committer):
+            if _commit_view(plan, key, commit) != _commit_view(plan, key, revisions[key]):
                 raise EnforcementUpdateError("Subset commit differs from the existing revision commit")
     ranks = {key: [None, None] for key in plan.enforcement + plan.promulgation}
     for position, order in ((0, plan.enforcement), (1, plan.promulgation)):
@@ -1056,7 +1151,10 @@ def adopt(options, git: Git, head: str) -> dict:
         "origin": {"manifest_sha256": _sha256(raw), "head": head},
         "compiler_sha256": options.compiler_sha256, "attachments": "off",
         "llm_ledger": None if ledger is None else {"path": ledger.get("ledger"), "sha256": digest},
-        "history": _laws_history(options.cache) if options.corpus == "laws" else {},
+        # The baseline build history is not known here: the manifest has no history digest. An
+        # empty history makes the adoption run check every published MST that the current history
+        # names (``_check_published_history``) before it writes the first state.
+        "history": {},
         "ignored": {}, "head": head,
     }
 
@@ -1214,8 +1312,9 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
         if changed:
             _check_published_history(options, base, changed, run_dir / "history-revisions")
     plan = plan_update(options, base, new_sources, run_dir) if new_sources else None
-    if plan and base.undated:
-        _check_undated_order(target, head, base, plan.build)
+    if plan:
+        _check_single_copy(plan)
+        _check_existing(target, head, base, plan)
     used = {key[2] for key in plan.new} if plan else set()
     for source in new_sources:
         if source not in used:
