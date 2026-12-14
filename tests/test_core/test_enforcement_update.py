@@ -848,3 +848,29 @@ def test_first_adoption_checks_the_current_history(root, label):
         return
     update(options(root, 'laws', repo, cache, manifest))
     assert history_log(repo) == history_log(expected)
+
+
+# The invariant also compares the existing revision commits of the members. No known input changes
+# such a commit while its date-index record stays the same, so this test changes the subset commit
+# of the existing revision 601 directly.
+@pytest.mark.parametrize('part', ['message', 'changes'])
+def test_invariant_compares_existing_revision_commits(root, monkeypatch, part):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    update(options(root, 'laws', repo, cache, manifest))
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    compile_subset = enforcement_update.compile_subset
+
+    def tampered(*args):
+        build = compile_subset(*args)
+        for key, commit in build.revision_commits.items():
+            if key[1] == '601':
+                if part == 'message':
+                    commit.message += b'\nchanged'
+                else:
+                    commit.changes = [(status, path, '0' * 40) for status, path, _ in commit.changes]
+        return build
+    monkeypatch.setattr(enforcement_update, 'compile_subset', tampered)
+    before = repository_state(repo)
+    with pytest.raises(EnforcementUpdateError, match='Subset commit differs from the existing revision commit'):
+        update(options(root, 'laws', repo, cache))
+    assert repository_state(repo) == before
