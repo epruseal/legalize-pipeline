@@ -891,3 +891,19 @@ def test_laws_inline_repeal_of_a_shared_qualified_path(root):
     write(cache / 'detail/901.xml', law('Y', '이웃법 시행령', '901', '20210106', '20210106', '신규', kind='대통령령'))
     entry_ = compare(root, repo, cache, 'laws', 'inline_repeal_shared_path')
     assert entry_['incremental'] == 'accepted' and entry_['same_history']
+
+
+# Two rebuilt identities on one qualified path have one key each in the date group 2021-01-10. The
+# non-member Z has no promulgation date, so the full build orders the group by serial (B, C), and a
+# subset without Z orders it by promulgation date (C, B). The group joins whole because it holds
+# two keys of rebuilt identities, not only two keys of one identity.
+def test_laws_partial_group_of_two_rebuilt_identities_joins_whole(root):
+    sources = {'101': law('000001', '공통법', '101', '20210101', '20210101', '101'),
+               '201': law('000002', '공통법', '201', '20210105', '20210110', '201'),
+               '301': law('000003', '공통법', '301', '20210102', '20210110', '301'),
+               '501': law('000009', '다른법', '501', '', '20210110', '501')}
+    repo, manifest, cache = baseline(root, 'laws', sources)
+    update(options(root, 'laws', repo, cache, manifest))
+    write(cache / 'detail/401.xml', law('000004', '공통법', '401', '20210120', '20210120', '401'))
+    entry = compare(root, repo, cache, 'laws', 'partial_group_two_rebuilt_identities')
+    assert entry['incremental'] == 'accepted' and entry['same_history']
