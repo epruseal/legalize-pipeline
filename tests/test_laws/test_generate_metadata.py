@@ -258,3 +258,61 @@ def test_search_misses_surface_in_anomalies(tmp_path: Path, monkeypatch):
 
     stats = json.loads((tmp_path / "stats.json").read_text())
     assert stats["classifications"]["search_miss_count"] == 1
+
+
+def _git(repo: Path, *args: str) -> None:
+    import subprocess
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def _committed_repo(tmp_path: Path) -> Path:
+    for index in range(3):
+        _write_law(tmp_path / "kr" / f"법{index}" / "법률.md", str(index + 1), f"법{index}")
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "add", "kr")
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "seed")
+    return tmp_path
+
+
+def test_metadata_source_reads_head_bytes_in_one_git_process(tmp_path: Path, monkeypatch):
+    import subprocess
+    repo = _committed_repo(tmp_path)
+    calls = []
+    original = subprocess.run
+
+    def counted(command, *args, **kwargs):
+        calls.append(command)
+        return original(command, *args, **kwargs)
+
+    monkeypatch.setattr(gen_meta.subprocess, "run", counted)
+    documents = gen_meta._require_metadata_source(repo)
+    assert {path.relative_to(repo).as_posix(): raw for path, raw in documents.items()} == {
+        f"kr/법{index}/법률.md": (repo / "kr" / f"법{index}" / "법률.md").read_bytes() for index in range(3)}
+    assert not [command for command in calls if "blob" in command]
+
+
+@pytest.mark.parametrize("change", ["bytes", "untracked", "staged", "missing"])
+def test_metadata_source_rejects_work_tree_drift(tmp_path: Path, change):
+    from laws.import_laws import PathCollision
+    from core.publication import PublicationReadError
+    repo = _committed_repo(tmp_path)
+    target = repo / "kr" / "법1" / "법률.md"
+    if change == "bytes":
+        target.write_bytes(target.read_bytes() + b"\n")
+    elif change == "untracked":
+        _write_law(repo / "kr" / "새법" / "법률.md", "9", "새법")
+    elif change == "staged":
+        # The work tree keeps the HEAD bytes, but the index holds other bytes.
+        original = target.read_bytes()
+        target.write_bytes(original + b"\n")
+        _git(repo, "add", str(target))
+        target.write_bytes(original)
+    else:
+        # A HEAD blob that the object store cannot read stops the check.
+        import subprocess
+        oid = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD:kr/법1/법률.md"],
+                             check=True, capture_output=True, text=True).stdout.strip()
+        (repo / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+    expected = PublicationReadError if change == "missing" else PathCollision
+    with pytest.raises(expected):
+        gen_meta._require_metadata_source(repo)

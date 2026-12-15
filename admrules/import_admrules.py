@@ -14,6 +14,7 @@ import yaml
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
 from core.recovery import RecoveryStateError, defer_revision, pending
+from core.frontmatter import load_front_matter
 from core.publication import PublicationReadError
 
 from . import cache
@@ -105,7 +106,7 @@ def _frontmatter_from_markdown(path: Path) -> dict:
     frontmatter, sep, _ = text[4:].partition("\n---")
     if not sep:
         return {}
-    data = yaml.safe_load(frontmatter) or {}
+    data = load_front_matter(frontmatter) or {}
     return data if isinstance(data, dict) else {}
 
 

@@ -30,6 +30,7 @@ core/                  # 파이프라인 공통 인프라
   throttle.py          # 스레드 안전 rate limiter
   counter.py           # 스레드 안전 진행 카운터
   attachments.py       # 별표와 별지 원문 링크 키, 첨부 캐시, 수집, kordoc 변환, 본문 덧붙임
+  frontmatter.py       # 작업 트리 반복 스캔용 YAML front matter 파싱 캐시 (결과는 사본으로 반환)
   compiler_handoff.py  # compiler 공포일 및 발령일 기준본 인수 검사
   enforcement_update.py # compiler 시행일 기준본 일일 증분 (python -m core.enforcement_update)
 laws/                  # 법령 파이프라인 (python -m laws.update)

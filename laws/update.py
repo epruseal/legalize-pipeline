@@ -17,6 +17,8 @@ from datetime import datetime, timedelta
 
 import yaml
 
+from core.frontmatter import load_front_matter
+
 from core.attachments import AttachmentCacheError, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from .api_client import get_law_detail, get_law_history, search_laws
@@ -53,7 +55,7 @@ def _markdown_frontmatter(md_file) -> dict | None:
     except ValueError:
         return None
     try:
-        fm = yaml.safe_load(yaml_str)
+        fm = load_front_matter(yaml_str)
     except yaml.YAMLError:
         return None
     return fm if isinstance(fm, dict) else None
