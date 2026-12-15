@@ -218,7 +218,10 @@ def failed_fetch_again(store, key):
 
 
 def new_converter_name(store, key):
-    converted(store, key, converter='kordoc 9.9.9')
+    """Rewrite only convert.json with another converter name, as a later kordoc version records it."""
+    path = cache_records.key_dir(store, key) / 'convert.json'
+    record = json.loads(path.read_text())
+    path.write_bytes(cache_records.dump_record({**record, 'converter': 'kordoc 9.9.9'}))
 
 
 def unrelated_key(store, key):
@@ -450,3 +453,52 @@ def test_check_build_leaves_out_a_new_same_name_copy(root, change):
     stats = update(on(root, 'admrules', repo, cache, store))
     assert stats['new_sources'] == 1 and stats['checked_attachment_identities'] == (1 if change else 0)
     assert_same_as_full(root, 'admrules', repo, {**sources, **new}, store, 'full')
+
+
+def conversion_failed(store, key, reason, converter='kordoc 1.0.0'):
+    """Rewrite only convert.json and converted.md with a failed record, as convert --retry-failed does."""
+    directory = cache_records.key_dir(store, key)
+    meta = json.loads((directory / 'meta.json').read_text())
+    (directory / 'converted.md').unlink(missing_ok=True)
+    (directory / 'convert.json').write_bytes(cache_records.dump_record({
+        'schema': 1, 'status': 'failed', 'source_sha256': meta['sha256'], 'converter': converter, 'reason': reason}))
+
+
+@pytest.mark.parametrize('corpus', ['laws', 'admrules'])
+def test_change_of_convert_json_alone_is_checked(root, corpus):
+    store = attachment_store(root)
+    conversion_failed(store, '2001', 'converter_error')
+    repo, manifest, cache, store = adopted(root, corpus, store)
+    update(on(root, corpus, repo, cache, store, manifest))
+    meta = cache_records.key_dir(store, '2001') / 'meta.json'
+    before = os.stat(meta).st_ctime_ns
+    # A retry that fails again with the same reason under a new converter keeps the output.
+    conversion_failed(store, '2001', 'converter_error', converter='kordoc 9.9.9')
+    assert update(on(root, corpus, repo, cache, store))['checked_attachment_identities'] == 1
+    # A retry that fails with another reason changes the published body.
+    conversion_failed(store, '2001', 'timeout')
+    assert os.stat(meta).st_ctime_ns == before
+    assert full_differs(root, corpus, cache, store, repo)
+    refused(root, corpus, repo, cache, store, 'An attachment change alters the published revision 601 of 000002'
+            if corpus == 'laws' else 'An attachment change alters the published revision 2001 of R2')
+
+
+def test_rebuilt_identity_without_a_new_source_keeps_its_keys(root):
+    # Laws of one name share a qualified path, so a new law of that name rebuilds the published
+    # ones too (path closure), although they have no new source. Their keys stay watched.
+    store = attachment_store(root)
+    sources = {'101': law('000001', '공통법', '101', '20210101', '20210101', '101', ['1001']),
+               '201': law('000002', '공통법', '201', '20210105', '20210110', '201', ['1003'])}
+    output, manifest, cache = build(root / 'base', 'laws', sources, store)
+    repo = root / 'target.git'
+    shutil.copytree(output, repo)
+    update(on(root, 'laws', repo, cache, store, manifest))
+    new = {'401': law('000004', '공통법', '401', '20210120', '20210120', '401', ['3001'])}
+    add(cache, 'laws', new)
+    assert update(on(root, 'laws', repo, cache, store))['new_sources'] == 1
+    assert_same_as_full(root, 'laws', repo, {**sources, **new}, store, 'full')
+    memo = json.loads((root / 'work' / 'attachment-index-laws.json').read_text())
+    assert memo['keys']['000002'] == ['1003'] and '000002' not in memo['verified']
+    change_converted_text(store, '1003')
+    assert full_differs(root, 'laws', cache, store, repo)
+    refused(root, 'laws', repo, cache, store, 'An attachment change alters the published revision 201 of 000002')
