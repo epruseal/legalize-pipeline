@@ -677,3 +677,24 @@ def test_historical_backfill_requires_rebuild_before_writing(
         capture_output=True,
         text=True,
     ).stdout == ""
+
+
+def test_progress_line_counts_skipped_candidates(tmp_path, monkeypatch, sample_law_detail, caplog):
+    import logging
+    from laws import update as mod
+
+    monkeypatch.setattr(mod, "LAW_API_KEY", "fixture")
+    monkeypatch.setattr(mod, "KR_DIR", tmp_path / "kr")
+    monkeypatch.setattr(mod, "get_last_update", lambda: None)
+    laws = [{"법령일련번호": str(1000 + index)} for index in range(100)]
+    monkeypatch.setattr(mod, "search_laws", lambda **kwargs: {"laws": laws, "totalCnt": len(laws)})
+    monkeypatch.setattr(mod, "get_law_detail", lambda mst, **kwargs: sample_law_detail)
+    # Every candidate is already published, so each one leaves the loop through continue.
+    monkeypatch.setattr("laws.import_laws.prepare_revision", lambda *args: (True, None))
+    monkeypatch.setattr("laws.import_laws.finalize_revision", lambda *args: None)
+    monkeypatch.setattr(mod, "set_last_update", lambda *args: None)
+    monkeypatch.setattr(mod, "require_resolved", lambda *args, **kwargs: None)
+    with caplog.at_level(logging.INFO, logger=mod.logger.name):
+        assert mod.update(augment_history=False) == 0
+    progress = [record.getMessage() for record in caplog.records if record.getMessage().startswith("Progress:")]
+    assert progress == ["Progress: 50/100 (committed=0, errors=0)", "Progress: 100/100 (committed=0, errors=0)"]
