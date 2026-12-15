@@ -15,6 +15,8 @@ class PublicationReadError(RuntimeError):
 
 _ZERO = b"0" * 40
 _KEYS = {"laws": ("법령ID", "법령MST"), "admrules": ("행정규칙ID", "행정규칙일련번호")}
+# History evidence reads only these fields. Keep no other front matter per blob.
+_EVIDENCE_FIELDS = frozenset(key for keys in _KEYS.values() for key in keys)
 
 
 def document_fields(raw: bytes, *, cached: bool = True) -> dict:
@@ -165,7 +167,8 @@ def _read_fields(repo: str, commits: dict, fields: dict) -> None:
             raw = process.stdout.read(size)
             if len(raw) != size or process.stdout.read(1) != b"\n":
                 raise RuntimeError("Truncated publication object")
-            fields[oid] = document_fields(raw, cached=False)
+            values = document_fields(raw, cached=False)
+            fields[oid] = {key: values[key] for key in _EVIDENCE_FIELDS if key in values}
         process.stdin.close()
         if process.wait():
             raise RuntimeError("Publication object read failed")
@@ -383,12 +386,26 @@ def publication_state(repo: Path) -> _State:
     tip = source_tip(repo)
     state = _SESSION_RECORDS.get(key)
     if state is None or state.tip != tip:
+        # Drop the stale copy first, so a rebuild does not hold two states.
+        _SESSION_RECORDS.pop(key, None)
+        state = None
         try:
             state = _publications(key, tip)
         except Exception as exc:
             raise PublicationReadError("Cannot read publication evidence") from exc
         _SESSION_RECORDS[key] = state
     return state
+
+
+def hand_over_state(source: Path, target: Path) -> None:
+    """Move the cached evidence to a checkout at the same tip.
+
+    The source loses its cache, so the process keeps one copy. A target at
+    another tip gets nothing and reads its own evidence later.
+    """
+    state = _SESSION_RECORDS.pop(str(Path(source).resolve()), None)
+    if state is not None and state.tip == source_tip(target):
+        _SESSION_RECORDS[str(Path(target).resolve())] = state
 
 
 def published(repo: Path, corpus: str, identity: str, revision: str) -> bool:
