@@ -145,16 +145,24 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
     return counter
 
 
-def recover_published_details(repo: Path, entries: list[dict]) -> None:
-    """Recover previously published XML no longer listed by the source."""
-    listed = {row["행정규칙일련번호"] for row in entries}
-    for serial in sorted(committed_serials(repo) - listed - set(cache.list_cached_serials())):
+def recover_details(serials: list[str]) -> list[str]:
+    """Refetch the named published serials and return the serials the source does not have."""
+    absent = []
+    for serial in serials:
         try:
             get_admrule_detail(serial, refresh=True)
         except NoResultError:
             logger.warning("Published admrule %s has no source detail; retain the previous Git history", serial)
+            absent.append(serial)
         finally:
             record_requests(1, corpus="admrules")
+    return absent
+
+
+def recover_published_details(repo: Path, entries: list[dict]) -> None:
+    """Recover previously published XML no longer listed by the source."""
+    listed = {row["행정규칙일련번호"] for row in entries}
+    recover_details(sorted(committed_serials(repo) - listed - set(cache.list_cached_serials())))
 
 
 def prune_stale_cache(entries: list[dict]) -> list[str]:

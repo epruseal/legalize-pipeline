@@ -1,6 +1,7 @@
 """Tests for admrules/update.py."""
 
 from admrules import update
+import pytest
 
 
 def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
@@ -88,3 +89,127 @@ def test_run_imports_only_uncommitted_current_serials(tmp_path, monkeypatch):
     update.run(repo=tmp_path, commit=True, knd=["1"])
 
     assert imported == ["1", "2"]
+
+
+def _published_without_detail(tmp_path, monkeypatch, *removed, repeal=False):
+    """Publish serials 1 and 2 (2 may be a repeal), then remove the named cache files."""
+    import subprocess
+
+    from admrules import cache, fetch_cache
+    from admrules.import_admrules import import_from_cache
+    from tests.test_admrules.test_snapshot import detail, init_repo
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    sources = {"1": detail("1", issue="20240101"),
+               "2": detail("2", issue="20240102", **({"amendment": "폐지", "code": "200404", "status": "N"} if repeal else {}))}
+    for serial, raw in sources.items():
+        cache.put_detail(serial, raw)
+    assert import_from_cache(repo, commit=True)["committed"] == 2
+    for serial in removed:
+        (cache.CACHE_DIR / f"{serial}.xml").unlink()
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
+    selection = {"rules": {} if repeal else {"123": "2"}, "required_body_ids": []}
+    return repo, head, selection, sources
+
+
+def _source(monkeypatch, sources, calls):
+    from admrules import cache, fetch_cache
+
+    def fetch(serial, *, refresh):
+        calls.append((serial, refresh))
+        if serial not in sources:
+            raise fetch_cache.NoResultError()
+        cache.put_detail(serial, sources[serial])
+        return sources[serial]
+
+    monkeypatch.setattr(fetch_cache, "get_admrule_detail", fetch)
+
+
+def _head(repo):
+    import subprocess
+
+    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
+
+
+def test_publish_refetches_only_absent_published_detail(tmp_path, monkeypatch):
+    from admrules import cache
+
+    repo, _, selection, sources = _published_without_detail(tmp_path, monkeypatch, "1")
+    calls = []
+    _source(monkeypatch, sources, calls)
+    result = update._publish_incremental(repo, [], selection)
+    assert calls == [("1", True)]
+    assert result["errors"] == 0 and result["committed"] == 0
+    assert cache.get_validated_detail("1") == sources["1"]
+
+
+def test_publish_refetches_absent_repeal_evidence(tmp_path, monkeypatch):
+    from core.publication import publication_state, revision_evidence
+
+    repo, _, selection, sources = _published_without_detail(tmp_path, monkeypatch, "2", repeal=True)
+    assert ("admrules_repeal", "123") in revision_evidence(publication_state(repo))["2"]
+    calls = []
+    _source(monkeypatch, sources, calls)
+    assert update._publish_incremental(repo, [], selection)["errors"] == 0
+    assert calls == [("2", True)]
+
+
+def test_publish_names_only_serials_the_source_lacks(tmp_path, monkeypatch):
+    from admrules.snapshot import RebuildRequired
+
+    repo, head, selection, sources = _published_without_detail(tmp_path, monkeypatch, "1", "2")
+    calls = []
+    _source(monkeypatch, {"2": sources["2"]}, calls)
+    with pytest.raises(RebuildRequired, match=r"published detail input is absent: count=1 serials=1$"):
+        update._publish_incremental(repo, [], selection)
+    assert calls == [("1", True), ("2", True)]
+    assert _head(repo) == head
+
+
+def test_refetched_detail_that_differs_from_publication_is_rejected(tmp_path, monkeypatch):
+    from admrules.snapshot import RebuildRequired
+    from tests.test_admrules.test_snapshot import detail
+
+    repo, head, selection, _ = _published_without_detail(tmp_path, monkeypatch, "1")
+    calls = []
+    _source(monkeypatch, {"1": detail("1", issue="20240101", name="다른 이름")}, calls)
+    for _ in range(2):
+        with pytest.raises(RebuildRequired, match="original publication body differs"):
+            update._publish_incremental(repo, [], selection)
+        assert _head(repo) == head
+    assert calls == [("1", True)]
+
+
+def test_retired_or_cached_detail_does_not_call_source(tmp_path, monkeypatch):
+    from admrules import cache, fetch_cache
+
+    repo, _, selection, _ = _published_without_detail(tmp_path, monkeypatch)
+    (cache.CACHE_DIR / "retired").mkdir()
+    (cache.CACHE_DIR / "1.xml").replace(cache.CACHE_DIR / "retired" / "1.xml")
+    monkeypatch.setattr(fetch_cache, "get_admrule_detail", lambda *args, **kwargs: pytest.fail("source call"))
+    assert update._publish_incremental(repo, [], selection)["errors"] == 0
+
+
+def test_run_recovers_published_details_before_snapshot(tmp_path, monkeypatch):
+    from admrules.snapshot import RebuildRequired
+
+    class Counter:
+        def snapshot(self):
+            return 0, 0, 0
+
+    repo, head, _, sources = _published_without_detail(tmp_path, monkeypatch, "1")
+    calls = []
+    _source(monkeypatch, {}, calls)
+    import core.compiler_handoff as handoff
+    monkeypatch.setattr(handoff, "require_compiler_handoff", lambda *args, **kwargs: None)
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [])
+    monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
+    monkeypatch.setattr(update, "_committed_serials", lambda repo: set())
+    monkeypatch.setattr(update, "write_current_snapshot", lambda *args, **kwargs: pytest.fail("snapshot before recovery"))
+    with pytest.raises(RebuildRequired, match=r"count=1 serials=1$"):
+        update.run(repo=repo, commit=True)
+    assert calls == [("1", True)]
+    assert _head(repo) == head
