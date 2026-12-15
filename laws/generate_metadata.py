@@ -286,7 +286,7 @@ def _require_metadata_source(repo: Path) -> dict | None:
                     raise PathCollision("Metadata document paths differ from HEAD")
                 documents = {}
                 blobs = _head_blobs(repo, [tracked[relative] for relative in actual])
-                for (relative, path), blob in zip(actual.items(), blobs):
+                for (relative, path), blob in zip(actual.items(), blobs, strict=True):
                     raw = path.read_bytes()
                     if raw != blob:
                         raise PathCollision("Metadata document bytes differ from HEAD")

@@ -9,7 +9,6 @@ from xml.etree import ElementTree
 
 from core.xml import parse_xml
 
-import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
