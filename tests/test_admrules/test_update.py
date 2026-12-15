@@ -239,3 +239,19 @@ def test_source_error_other_than_no_result_is_not_hidden(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="source unavailable"):
         update._publish_incremental(repo, [], selection)
     assert _head(repo) == head
+
+
+def test_publish_reads_publication_evidence_once(tmp_path, monkeypatch):
+    """The candidate takes over the base evidence. The process keeps one copy, not two."""
+    from core import publication
+
+    repo, _, selection, sources = _published_without_detail(tmp_path, monkeypatch, "1")
+    _source(monkeypatch, sources, [])
+    calls = []
+    original = publication._publications
+    monkeypatch.setattr(publication, "_publications", lambda key, tip: calls.append(key) or original(key, tip))
+    publication._SESSION_RECORDS.clear()
+    assert update._publish_incremental(repo, [], selection)["errors"] == 0
+    assert calls == [str(repo.resolve())]
+    assert list(publication._SESSION_RECORDS) == [str(repo.resolve())]
+    assert not list(tmp_path.glob(".admrule-update-*"))

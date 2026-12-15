@@ -1,5 +1,6 @@
 """Current API selection, separate from publication-ordered revision history."""
 
+import hashlib
 import json
 import logging
 import os
@@ -389,19 +390,21 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
         result = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", next(iter(blobs)).decode()], capture_output=True)
         if result.returncode or result.stdout != content or not any(old_path.decode() == path for old_path, _ in originals):
             raise RebuildRequired("Administrative rule rebuild required: selected body differs from its original publication")
-        verified[path] = content
+        # Keep a digest per selected body, not the body. The selection holds every current rule.
+        verified[path] = hashlib.sha256(content).digest()
     for identity, path in destinations.items():
         owner = owners.get(path)
         if owner is not None and owner != identity and (
                 owner not in destinations or destinations[owner] == path):
             raise RebuildRequired("Administrative rule rebuild required: selected path has another owner")
-    if any(verified.get(path) != content.encode("utf-8") for path, content in writes.items()):
+    if any(verified.get(path) != hashlib.sha256(content.encode("utf-8")).digest() for path, content in writes.items()):
         raise RebuildRequired("Administrative rule rebuild required: selection changed during rendering")
     stats = reconcile_current_snapshot(repo, commit=True, snapshot=snapshot, changes=(removals, writes))
-    expected = {path: content for path, content in verified.items()}
+    expected = verified
     tree = subprocess.check_output(["git", "-C", str(repo), "ls-tree", "-r", "--name-only", "-z", "HEAD"])
     paths = [os.fsdecode(path) for path in tree.split(b"\0") if path.endswith("/본문.md".encode())]
-    actual = {path: subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:" + path]) for path in paths}
+    actual = {path: hashlib.sha256(subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:" + path])).digest()
+              for path in paths}
     if actual != expected:
         raise RebuildRequired("Administrative rule rebuild required: candidate differs from verified publication bytes")
     return stats

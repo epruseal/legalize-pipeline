@@ -312,3 +312,28 @@ def test_import_from_cache_commits_repeal_deletion(tmp_path, monkeypatch):
 
     assert counters["committed"] == 2
     assert deleted == [("행정안전부/소방청/고시/소방 고시/본문.md", "222")]
+
+
+def test_import_from_cache_holds_one_detail_body_at_a_time(tmp_path, monkeypatch):
+    """A daily update reads every published serial. Its memory must not grow with their bodies."""
+    import tracemalloc
+
+    from admrules import cache
+    from tests.test_admrules.test_snapshot import detail
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    body = ("제1조 " + "가" * 100_000).encode()
+    serials = [str(serial) for serial in range(1, 41)]
+    for serial in serials:
+        cache.put_detail(serial, detail(serial, issue=f"202401{int(serial):02d}").replace(
+            f"제1조 본문 {serial}".encode(), body))
+    tracemalloc.start()
+    try:
+        stats = import_admrules.import_from_cache(tmp_path / "out", serials=serials)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert stats["written"] == len(serials) and stats["errors"] == 0
+    # All bodies together take more than 40 x 300 KB. A few bodies at a time stay far below it.
+    assert peak < 10 * len(body)
+    assert not list(tmp_path.glob(".admrule-import-*"))

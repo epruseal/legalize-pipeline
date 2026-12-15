@@ -68,17 +68,22 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     if identity(repo) != expected:
         raise RuntimeError("Administrative rule branch changed after handoff")
     state = publication_state(repo)
-    originals = state.originals
+    # The candidate takes over the cached state and adds its commits to it. Copy the base originals first.
+    originals = {key: set(blobs) for key, blobs in state.originals.items()}
     evidence = revision_evidence(state)
+    del state
     from . import cache
     serials = list(dict.fromkeys(serials + list(selection["rules"].values()) + sorted(evidence)))
     _require_published_details(cache, evidence)
     for serial in evidence:
         if cache.get_validated_detail(serial) is None:
             raise RebuildRequired(f"Administrative rule rebuild required: published detail input is absent: count=1 serials={serial}")
-    with TemporaryDirectory(prefix="admrule-update-") as temporary:
+    # Keep the candidate tree and the import spool on the data disk. /tmp can be RAM-backed.
+    with TemporaryDirectory(prefix=".admrule-update-", dir=repo.parent) as temporary:
         candidate = Path(temporary) / "candidate"
         git("worktree", "add", "--detach", str(candidate), base.stdout.decode().strip())
+        from core.publication import hand_over_state
+        hand_over_state(repo, candidate)
         try:
             stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo,
                                       original_publications=originals, publication_evidence=evidence,
@@ -94,6 +99,7 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
                 publish(repo, expected, head)
             return stats
         finally:
+            hand_over_state(candidate, repo)
             git("worktree", "remove", "--force", str(candidate))
 
 
