@@ -213,3 +213,29 @@ def test_run_recovers_published_details_before_snapshot(tmp_path, monkeypatch):
         update.run(repo=repo, commit=True)
     assert calls == [("1", True)]
     assert _head(repo) == head
+
+
+def test_publish_names_every_serial_the_source_lacks(tmp_path, monkeypatch):
+    from admrules.snapshot import RebuildRequired
+
+    repo, head, selection, _ = _published_without_detail(tmp_path, monkeypatch, "1", "2")
+    calls = []
+    _source(monkeypatch, {}, calls)
+    with pytest.raises(RebuildRequired, match=r"published detail input is absent: count=2 serials=1,2$"):
+        update._publish_incremental(repo, [], selection)
+    assert calls == [("1", True), ("2", True)]
+    assert _head(repo) == head
+
+
+def test_source_error_other_than_no_result_is_not_hidden(tmp_path, monkeypatch):
+    from admrules import fetch_cache
+
+    repo, head, selection, _ = _published_without_detail(tmp_path, monkeypatch, "1")
+
+    def fail(serial, *, refresh):
+        raise RuntimeError("source unavailable")
+
+    monkeypatch.setattr(fetch_cache, "get_admrule_detail", fail)
+    with pytest.raises(RuntimeError, match="source unavailable"):
+        update._publish_incremental(repo, [], selection)
+    assert _head(repo) == head
