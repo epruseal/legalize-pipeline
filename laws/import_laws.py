@@ -125,6 +125,21 @@ def require_clean_documents() -> None:
     _require_metadata_source(KR_DIR.parent)
 
 
+def _clean_occupied_paths() -> dict[str, str]:
+    """Check the documents against HEAD and return their 법령ID owners.
+
+    It reads each document once for both results. Without a HEAD it skips
+    the check like require_clean_documents.
+    """
+    from core.publication import source_tip
+    if source_tip(KR_DIR.parent):
+        from .generate_metadata import verified_occupied_paths
+        occupied = verified_occupied_paths(KR_DIR.parent)
+        if occupied is not None:
+            return occupied
+    return _occupied_paths()
+
+
 def _commit_revision(file_path, message, date, mst, metadata):
     from core.publication import source_tip
     previous = source_tip(KR_DIR.parent)
@@ -155,8 +170,7 @@ def _published_or_exact(mst, metadata, file_path=None, content=None):
 def prepare_revision(mst, metadata, file_path, selected, render):
     """Read candidate evidence before callers change publication state."""
     pending(KR_DIR.parent)
-    require_clean_documents()
-    occupied = _occupied_paths()
+    occupied = _clean_occupied_paths()
     if selected:
         require_path_identity(file_path, str(metadata.get("법령ID") or ""), occupied)
         defer_revision(KR_DIR.parent, "laws", mst, {**metadata, "path": file_path}, check_only=True)
@@ -176,15 +190,11 @@ def prepare_revision(mst, metadata, file_path, selected, render):
 
 def require_monotonic_revision(file_path: str, metadata: dict, mst: str) -> None:
     identity = str(metadata.get("법령ID") or "")
-    require_clean_documents()
-    require_path_identity(file_path, identity, _occupied_paths())
+    occupied = _clean_occupied_paths()
+    require_path_identity(file_path, identity, occupied)
     paths = {file_path}
-    if identity and KR_DIR.exists():
-        from core.publication import document_fields
-        for document in KR_DIR.rglob("*.md"):
-            fields = document_fields(document.read_bytes())
-            if str(fields.get("법령ID") or "") == identity:
-                paths.add(str(document.relative_to(KR_DIR.parent)))
+    if identity:
+        paths.update(path for path, owner in occupied.items() if owner == identity)
     versions = [(path, head_law_version(path)) for path in paths]
     for path, version in versions:
         if version is not None:

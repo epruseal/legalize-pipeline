@@ -316,3 +316,93 @@ def test_metadata_source_rejects_work_tree_drift(tmp_path: Path, change):
     expected = PublicationReadError if change == "missing" else PathCollision
     with pytest.raises(expected):
         gen_meta._require_metadata_source(repo)
+
+
+def _requested_blobs(monkeypatch) -> list[list[str]]:
+    requests = []
+    original = gen_meta._head_blobs
+
+    def counted(repo, oids):
+        requests.append(list(oids))
+        return original(repo, oids)
+
+    monkeypatch.setattr(gen_meta, "_head_blobs", counted)
+    return requests
+
+
+def test_metadata_source_reads_each_head_blob_from_git_once(tmp_path: Path, monkeypatch):
+    repo = _committed_repo(tmp_path)
+    requests = _requested_blobs(monkeypatch)
+    first = gen_meta.verified_occupied_paths(repo)
+    assert len(requests) == 1 and len(requests[0]) == 3
+    # The same HEAD and the same document bytes give the same owners without Git blob reads.
+    assert gen_meta.verified_occupied_paths(repo) == first
+    assert gen_meta._require_metadata_source(repo) is not None
+    assert len(requests) == 1
+    # A new commit reads only the blob that the commit changed.
+    target = repo / "kr" / "법1" / "법률.md"
+    target.write_bytes(target.read_bytes() + b"\n")
+    _git(repo, "add", "kr")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "next")
+    assert gen_meta.verified_occupied_paths(repo) == first
+    assert len(requests) == 2 and len(requests[1]) == 1
+
+
+@pytest.mark.parametrize("change", ["same_size", "untracked", "staged", "deleted"])
+def test_verified_source_rejects_drift_after_cache(tmp_path: Path, monkeypatch, change):
+    from laws.import_laws import PathCollision
+    repo = _committed_repo(tmp_path)
+    gen_meta.verified_occupied_paths(repo)
+    requests = _requested_blobs(monkeypatch)
+    target = repo / "kr" / "법1" / "법률.md"
+    original = target.read_bytes()
+    if change == "same_size":
+        target.write_bytes(original.replace("법1".encode(), "법9".encode()))
+        assert len(target.read_bytes()) == len(original)
+    elif change == "untracked":
+        _write_law(repo / "kr" / "새법" / "법률.md", "9", "새법")
+    elif change == "staged":
+        target.write_bytes(original + b"\n")
+        _git(repo, "add", str(target))
+        target.write_bytes(original)
+    else:
+        target.unlink()
+    with pytest.raises(PathCollision):
+        gen_meta.verified_occupied_paths(repo)
+    with pytest.raises(PathCollision):
+        gen_meta._require_metadata_source(repo)
+    assert requests == []
+
+
+def test_verified_owners_match_work_tree_scan(tmp_path: Path, monkeypatch):
+    from laws import import_laws
+    repo = tmp_path
+    for index, identity in enumerate(["001", "", "003"]):
+        path = repo / "kr" / f"법{index}" / "법률.md"
+        _write_law(path, str(index + 1), f"법{index}")
+        if identity:
+            raw = path.read_text(encoding="utf-8").replace("법령MST:", f"법령ID: '{identity}'\n법령MST:", 1)
+            path.write_text(raw, encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "kr")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "seed")
+    monkeypatch.setattr(import_laws, "KR_DIR", repo / "kr")
+    expected = import_laws._occupied_paths()
+    assert set(expected.values()) == {"001", "003"}
+    assert list(gen_meta.verified_occupied_paths(repo).items()) == list(expected.items())
+    assert list(import_laws._clean_occupied_paths().items()) == list(expected.items())
+
+
+def test_verified_owners_reject_undecodable_document(tmp_path: Path):
+    from core.publication import PublicationReadError
+    repo = tmp_path
+    path = repo / "kr" / "법" / "법률.md"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"---\n\xff\n---\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "kr")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "seed")
+    assert gen_meta._require_metadata_source(repo) is not None
+    for _ in range(2):
+        with pytest.raises(PublicationReadError, match="occupied"):
+            gen_meta.verified_occupied_paths(repo)
