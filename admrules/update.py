@@ -83,8 +83,8 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
         candidate = Path(temporary) / "candidate"
         git("worktree", "add", "--detach", str(candidate), base.stdout.decode().strip())
         from core.publication import hand_over_state
-        hand_over_state(repo, candidate)
         try:
+            hand_over_state(repo, candidate)
             stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo,
                                       original_publications=originals, publication_evidence=evidence,
                                       selected_serials=set(selection["rules"].values()))
@@ -99,8 +99,10 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
                 publish(repo, expected, head)
             return stats
         finally:
-            hand_over_state(candidate, repo)
-            git("worktree", "remove", "--force", str(candidate))
+            try:
+                hand_over_state(candidate, repo)
+            finally:
+                git("worktree", "remove", "--force", str(candidate))
 
 
 def run(

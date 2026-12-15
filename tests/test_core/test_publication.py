@@ -279,3 +279,31 @@ def test_history_read_and_new_commit_do_not_fill_front_matter_cache(tmp_path):
     assert commit_with_historical_date(repo, [path], "법령MST: 30", "2024-01-01")
     assert published(repo, "laws", "A", "30")
     assert frontmatter._load.cache_info().currsize == 0
+
+
+def test_rebuild_after_untracked_commit_drops_the_stale_state_first(tmp_path, monkeypatch):
+    """A commit outside remember_commit forces a rebuild. The old state must not stay alive beside it."""
+    from core import publication
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args])
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    (repo / "a").mkdir()
+    (repo / "a/본문.md").write_text("---\n행정규칙ID: A\n행정규칙일련번호: 1\n---\nbody\n")
+    git("add", ".")
+    git("commit", "-m", "first")
+    key = str(repo.resolve())
+    publication._SESSION_RECORDS.pop(key, None)
+    assert published(repo, "admrules", "A", "1")
+    (repo / "a/본문.md").write_text("---\n행정규칙ID: A\n행정규칙일련번호: 2\n---\nbody\n")
+    git("commit", "-am", "second")
+    held = []
+    original = publication._publications
+    monkeypatch.setattr(publication, "_publications",
+                        lambda name, tip: held.append(name in publication._SESSION_RECORDS) or original(name, tip))
+    assert published(repo, "admrules", "A", "2")
+    assert held == [False]
+    publication._SESSION_RECORDS.pop(key, None)

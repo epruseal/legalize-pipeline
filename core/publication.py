@@ -386,6 +386,9 @@ def publication_state(repo: Path) -> _State:
     tip = source_tip(repo)
     state = _SESSION_RECORDS.get(key)
     if state is None or state.tip != tip:
+        # Drop the stale copy first, so a rebuild does not hold two states.
+        _SESSION_RECORDS.pop(key, None)
+        state = None
         try:
             state = _publications(key, tip)
         except Exception as exc:

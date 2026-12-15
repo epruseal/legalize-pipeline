@@ -255,3 +255,18 @@ def test_publish_reads_publication_evidence_once(tmp_path, monkeypatch):
     assert calls == [str(repo.resolve())]
     assert list(publication._SESSION_RECORDS) == [str(repo.resolve())]
     assert not list(tmp_path.glob(".admrule-update-*"))
+
+
+def test_candidate_tree_lives_beside_the_repository(tmp_path, monkeypatch):
+    """/tmp can be RAM-backed. The candidate tree and the import spool go beside the data repository."""
+    from admrules import import_admrules
+
+    repo, _, selection, sources = _published_without_detail(tmp_path, monkeypatch, "1")
+    _source(monkeypatch, sources, [])
+    seen = []
+    original = import_admrules.import_from_cache
+    monkeypatch.setattr(update, "import_from_cache",
+                        lambda candidate, **kwargs: seen.append(candidate) or original(candidate, **kwargs))
+    assert update._publish_incremental(repo, [], selection)["errors"] == 0
+    assert len(seen) == 1 and seen[0].parent.parent == repo.parent
+    assert seen[0].parent.name.startswith(".admrule-update-")
