@@ -767,6 +767,42 @@ FAKE_KORDOC = textwrap.dedent("""\
     if args == ["--version"]:
         sys.stdout.write(os.environ.get("FAKE_KORDOC_VERSION", "4.25.56\\n"))
         sys.exit(int(os.environ.get("FAKE_KORDOC_VERSION_EXIT", "0")))
+    if args == ["__convert-worker"] and os.environ.get("FAKE_KORDOC_WORKER"):
+        # The Node IPC channel: one JSON message per line on NODE_CHANNEL_FD.
+        import json
+        channel = os.fdopen(int(os.environ["NODE_CHANNEL_FD"]), "r+b", buffering=0)
+        log = open(os.environ["FAKE_KORDOC_LOG"], "a")
+        log.write("worker-start\\n"); log.flush()
+        for line in iter(channel.readline, b""):
+            message = json.loads(line)
+            opts = message["opts"]
+            # The options commander builds for `kordoc --no-ocr -o <output>`.
+            expected = {{"jobs": "1", "format": "markdown", "headerFooter": True, "tables": True,
+                        "images": True, "ocr": False}}
+            assert {{k: v for k, v in opts.items() if k != "output"}} == expected, opts
+            try:
+                data = open(message["file"], "rb").read()
+            except FileNotFoundError:
+                channel.write(json.dumps({{"ok": False, "output": ["missing"]}}).encode() + b"\\n")
+                continue
+            log.write("worker " + message["file"] + "\\n"); log.flush()
+            mode, _, rest = data.partition(b"\\n")
+            mode = mode.decode().split(":", 1)[1]
+            if mode in ("ok", "worker_partial"):
+                open(opts["output"], "wb").write(rest)
+            elif mode == "worker_no_output":
+                channel.write(json.dumps({{"ok": True, "output": []}}).encode() + b"\\n")
+                continue
+            elif mode in ("sleep", "worker_sleep"):
+                time.sleep(30)
+            elif mode == "worker_exit":
+                sys.exit(3)
+            elif mode == "worker_garbage":
+                channel.write(b"not json\\n")
+                continue
+            ok = mode == "ok"
+            channel.write(json.dumps({{"ok": ok, "output": []}}).encode() + b"\\n")
+        sys.exit(0)
     assert args[0] == "--no-ocr" and args[1] == "-o", args
     output, source = args[2], args[3]
     with open(os.environ["FAKE_KORDOC_LOG"], "a") as log:
@@ -774,7 +810,7 @@ FAKE_KORDOC = textwrap.dedent("""\
     data = open(source, "rb").read()
     mode, _, rest = data.partition(b"\\n")
     mode = mode.decode().split(":", 1)[1]
-    if mode == "ok":
+    if mode in ("ok", "worker_partial", "worker_sleep", "worker_exit", "worker_garbage", "worker_no_output"):
         open(output, "wb").write(rest)
     elif mode == "unsupported_stdout":
         print('{{"code": "UNSUPPORTED_FORMAT"}}'); sys.exit(1)
@@ -914,6 +950,130 @@ def test_convert_target_selection(attachment_store, kordoc):
     assert att.convert_key(root, "35", **call) == "source_mismatch"
     assert not (attachment_store.dir("35") / "convert.json").exists()
     assert kordoc.log.read_text().count("\n") == 2
+
+
+def _worker_log(kordoc):
+    lines = kordoc.log.read_text().splitlines() if kordoc.log.exists() else []
+    return [line.split()[0] if line.startswith("worker") else "per-file" for line in lines]
+
+
+def _worker_convert(store, key, content, kordoc, worker, **kwargs):
+    store.fetched(key, b"MODE:" + content)
+    return att.convert_key(store.root, key, kordoc=str(kordoc), converter="kordoc 4.25.56", worker=worker, **kwargs)
+
+
+def test_worker_converts_like_the_per_file_command(attachment_store, kordoc, monkeypatch):
+    content = "ok\n\n# 별표 1  \r\n내용".encode()
+    assert _convert(attachment_store, "60", content, kordoc) == "converted"
+    kordoc.log.unlink()
+    monkeypatch.setenv("FAKE_KORDOC_WORKER", "1")
+    with att.KordocWorker(str(kordoc)) as worker:
+        for key in ("61", "62"):
+            assert _worker_convert(attachment_store, key, content, kordoc, worker) == "converted"
+        assert worker.available
+    assert _worker_log(kordoc) == ["worker-start", "worker", "worker"]
+    for name in ("converted.md", "convert.json"):
+        expected = (attachment_store.dir("60") / name).read_bytes()
+        assert (attachment_store.dir("61") / name).read_bytes() == expected
+    assert sorted(p.name for p in attachment_store.dir("61").iterdir()) == [".lock", "convert.json", "converted.md", "file.bin", "meta.json"]
+
+
+@pytest.mark.parametrize("mode,reason", [
+    (b"unsupported_stdout", "unsupported_format"),
+    (b"unsupported_stderr", "unsupported_format"),
+    (b"crash", "converter_error"),
+    (b"no_output", "converter_error"),
+    (b"bad_utf8", "converter_error"),
+    (b"ok\n \n\t\n", "empty_output"),
+    (b"sleep", "timeout"),
+])
+def test_worker_failure_is_decided_by_the_per_file_command(attachment_store, kordoc, monkeypatch, mode, reason):
+    monkeypatch.setenv("FAKE_KORDOC_WORKER", "1")
+    timeout = 1 if mode == b"sleep" else att.DEFAULT_CONVERT_TIMEOUT
+    with att.KordocWorker(str(kordoc)) as worker:
+        assert _worker_convert(attachment_store, "63", mode, kordoc, worker, timeout=timeout) == "failed"
+        assert worker.available
+    record = att.read_convert(attachment_store.dir("63"))
+    assert (record["status"], record["reason"]) == ("failed", reason)
+    assert not (attachment_store.dir("63") / "converted.md").exists()
+    assert not list(attachment_store.dir("63").glob(".*.tmp-*"))
+    expected = ["worker-start", "worker"] + ([] if mode == b"ok\n \n\t\n" else ["per-file"])
+    assert _worker_log(kordoc) == expected
+
+
+@pytest.mark.parametrize("mode", [b"worker_partial", b"worker_no_output", b"worker_sleep", b"worker_exit",
+                                  b"worker_garbage"])
+def test_worker_fault_falls_back_and_restarts(attachment_store, kordoc, monkeypatch, mode):
+    """The per-file command decides a file the worker did not convert. The next file starts a new worker."""
+    monkeypatch.setenv("FAKE_KORDOC_WORKER", "1")
+    with att.KordocWorker(str(kordoc)) as worker:
+        assert _worker_convert(attachment_store, "64", mode + b"\nfallback", kordoc, worker, timeout=5) == "converted"
+        assert _worker_convert(attachment_store, "65", b"ok\nnext", kordoc, worker) == "converted"
+        assert worker.available
+    assert (attachment_store.dir("64") / "converted.md").read_text() == "fallback\n"
+    assert (attachment_store.dir("65") / "converted.md").read_text() == "next\n"
+    if mode in (b"worker_partial", b"worker_no_output"):  # A clean reply keeps the worker.
+        assert _worker_log(kordoc) == ["worker-start", "worker", "per-file", "worker"]
+    else:
+        assert _worker_log(kordoc) == ["worker-start", "worker", "per-file", "worker-start", "worker"]
+
+
+def test_worker_restarts_after_a_number_of_files(attachment_store, kordoc, monkeypatch):
+    monkeypatch.setenv("FAKE_KORDOC_WORKER", "1")
+    with att.KordocWorker(str(kordoc), restart_after=2) as worker:
+        for key in ("70", "71", "72", "73", "74"):
+            assert _worker_convert(attachment_store, key, b"ok\n" + key.encode(), kordoc, worker) == "converted"
+        process = worker._process
+    assert process.poll() is not None
+    assert _worker_log(kordoc).count("worker-start") == 3
+    assert _worker_log(kordoc).count("per-file") == 0
+
+
+def test_worker_unavailable_uses_the_per_file_command(attachment_store, kordoc, capsys):
+    """A kordoc without the worker command fails the start probe. Every file then runs per file."""
+    with att.KordocWorker(str(kordoc)) as worker:
+        for key in ("75", "76"):
+            assert _worker_convert(attachment_store, key, b"ok\n" + key.encode(), kordoc, worker) == "converted"
+        assert not worker.available
+    assert _worker_log(kordoc) == ["per-file", "per-file"]
+    assert capsys.readouterr().err.count("kordoc worker unavailable") == 1
+
+
+def test_cli_convert_uses_one_worker(attachment_store, kordoc, monkeypatch, capsys):
+    attachment_store.fetched("100", b"MODE:ok\nx")
+    attachment_store.fetched("200", b"MODE:crash")
+    monkeypatch.setenv("KORDOC_BIN", str(kordoc))
+    monkeypatch.setenv("FAKE_KORDOC_WORKER", "1")
+    assert att.run_cli(_corpus(DOCS), ["convert", "--all"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "converted=1 failed=1 skipped=0 not_fetched=1 source_mismatch=0"
+    assert _worker_log(kordoc) == ["worker-start", "worker", "worker", "per-file"]
+    assert att.read_convert(attachment_store.dir("200"))["reason"] == "converter_error"
+
+
+def test_preparation_uses_one_worker_and_closes_it(attachment_store, kordoc, monkeypatch):
+    for key in ("80", "81"):
+        attachment_store.fetched(key, b"MODE:ok\n" + key.encode())
+    corpus = att.Corpus("test", lambda: [], lambda _: [{"파일링크": att.download_url("80")}, {"파일링크": att.download_url("81")}])
+    monkeypatch.setenv("FAKE_KORDOC_WORKER", "1")
+    workers = []
+    original = att.KordocWorker
+    monkeypatch.setattr(att, "KordocWorker", lambda *args, **kwargs: workers.append(original(*args, **kwargs)) or workers[-1])
+    att.prepare_attachments(corpus, ["1"], att.PreparationOptions(kordoc=str(kordoc)))
+    assert (attachment_store.dir("81") / "converted.md").read_text() == "81\n"
+    assert _worker_log(kordoc) == ["worker-start", "worker", "worker"]
+    assert len(workers) == 1 and workers[0]._process is None
+
+
+def test_real_kordoc_worker_when_available(attachment_store):
+    """Optional check that the installed kordoc serves the worker protocol. Skips when it is absent."""
+    kordoc = os.environ.get("KORDOC_BIN") or str(Path.home() / ".local/lib/kordoc/node_modules/.bin/kordoc")
+    if not Path(kordoc).exists():
+        pytest.skip("kordoc is not installed")
+    attachment_store.fetched("41", b"\x00junk", "unknown")
+    with att.KordocWorker(kordoc) as worker:
+        assert att.convert_key(attachment_store.root, "41", kordoc=kordoc, converter="kordoc x", worker=worker) == "failed"
+        assert worker.available and worker._process is not None
+    assert att.read_convert(attachment_store.dir("41"))["reason"] == "unsupported_format"
 
 
 def test_real_kordoc_output_is_stable_when_available(attachment_store):

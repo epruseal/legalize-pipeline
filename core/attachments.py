@@ -16,6 +16,8 @@ import json
 import math
 import os
 import re
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -686,12 +688,141 @@ def kordoc_version(kordoc: str) -> str | None:
     return version or None
 
 
-def _run_kordoc(kordoc: str, source: Path, directory: Path, timeout: float) -> tuple[str, str]:
-    """Return ("ok", markdown) or ("failed", reason)."""
+# The options commander builds for `kordoc --no-ocr -o <output> <file>` in kordoc 4.25.x.
+# convertFiles reads only the options set here. Keep them in step with the per-file arguments.
+_WORKER_OPTIONS = {"jobs": "1", "format": "markdown", "headerFooter": True, "tables": True,
+                   "images": True, "ocr": False}
+WORKER_RESTART_FILES = 200
+WORKER_PROBE_TIMEOUT = 60.0
+
+
+class KordocWorker:
+    """One resident `kordoc __convert-worker` process that converts many files.
+
+    kordoc --jobs uses this hidden command. Each IPC message runs the same convertFiles
+    function as `kordoc --no-ocr -o <output> <file>`, so one node start serves many files.
+    The worker reports only success. Any other result returns False, and the caller then
+    runs the per-file command, which decides the failure reason.
+    """
+
+    def __init__(self, kordoc: str, *, restart_after: int = WORKER_RESTART_FILES):
+        self.kordoc = kordoc
+        self.restart_after = restart_after
+        self.available = True
+        self._process: subprocess.Popen | None = None
+        self._channel = None
+        self._buffer = b""
+        self._served = 0
+
+    def __enter__(self) -> "KordocWorker":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+    def close(self) -> None:
+        process, channel = self._process, self._channel
+        self._process, self._channel, self._buffer, self._served = None, None, b"", 0
+        if channel is not None:
+            channel.close()  # The worker exits on IPC disconnect.
+        if process is not None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._kill(process)
+
+    @staticmethod
+    def _kill(process: subprocess.Popen) -> None:
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            process.wait(timeout=5)
+
+    def _abort(self) -> None:
+        process = self._process
+        if self._channel is not None:
+            self._channel.close()
+        self._process, self._channel, self._buffer, self._served = None, None, b"", 0
+        if process is not None:
+            self._kill(process)
+
+    def _start(self) -> bool:
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        env = {**os.environ, "NODE_CHANNEL_FD": str(child.fileno()), "NODE_CHANNEL_SERIALIZATION_MODE": "json"}
+        try:
+            self._process = subprocess.Popen(
+                [self.kordoc, "__convert-worker"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, pass_fds=(child.fileno(),), env=env, start_new_session=True)
+        except OSError:
+            parent.close()
+            return False
+        finally:
+            child.close()
+        self._channel = parent
+        # A missing input makes convertFiles report a failure without any file output.
+        probe = Path(tempfile.gettempdir()) / f".kordoc-worker-probe-{os.getpid()}-{time.time_ns()}"
+        return self._request(str(probe), {}, WORKER_PROBE_TIMEOUT) is not None
+
+    def _request(self, file: str, options: dict, timeout: float) -> dict | None:
+        """Send one file and return the reply, or None after a timeout, exit or protocol error."""
+        message = {"file": file, "opts": {**_WORKER_OPTIONS, **options}, "inputs": [file]}
+        deadline = time.monotonic() + timeout
+        try:
+            self._channel.settimeout(timeout)
+            self._channel.sendall((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
+            while True:
+                line, newline, rest = self._buffer.partition(b"\n")
+                if newline:
+                    self._buffer = rest
+                    reply = json.loads(line)
+                    if isinstance(reply, dict) and isinstance(reply.get("ok"), bool):
+                        return reply
+                    continue  # Not a convertFiles reply.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._channel.settimeout(remaining)
+                chunk = self._channel.recv(65536)
+                if not chunk:
+                    return None
+                self._buffer += chunk
+        except (OSError, ValueError):
+            return None
+
+    def convert(self, source: Path, output: str, timeout: float) -> bool:
+        """Return True when kordoc wrote `output` for `source`, as the per-file command does."""
+        if not self.available:
+            return False
+        if self._process is not None and self._served >= self.restart_after:
+            self.close()  # Start again to bound memory growth in one node process.
+        if self._process is None and not self._start():
+            self._abort()
+            self.available = False
+            print(f"warning: kordoc worker unavailable ({self.kordoc}); converting one process per file",
+                  file=sys.stderr)
+            return False
+        reply = self._request(str(source), {"output": output}, timeout)
+        if reply is None:
+            self._abort()  # Timeout, exit or protocol error. The next file starts a new worker.
+            return False
+        self._served += 1
+        return reply["ok"]
+
+
+def _run_kordoc(kordoc: str, source: Path, directory: Path, timeout: float,
+                worker: KordocWorker | None = None) -> tuple[str, str]:
+    """Return ("ok", markdown) or ("failed", reason).
+
+    A worker converts first. When it does not report success with an output file, the
+    per-file command runs and decides the result, so failure reasons stay the per-file reasons.
+    """
     fd, output = tempfile.mkstemp(dir=directory, prefix=".converted.md.tmp-", suffix=".md")
     os.close(fd)
     os.unlink(output)
     try:
+        if worker is not None and worker.convert(source, output, timeout) and os.path.exists(output):
+            return _read_kordoc_output(output)
+        _remove(Path(output))
         try:
             completed = subprocess.run([kordoc, "--no-ocr", "-o", output, str(source)],
                                        capture_output=True, timeout=timeout)
@@ -703,26 +834,31 @@ def _run_kordoc(kordoc: str, source: Path, directory: Path, timeout: float) -> t
             if b"UNSUPPORTED_FORMAT" in completed.stdout or b"UNSUPPORTED_FORMAT" in completed.stderr:
                 return "failed", "unsupported_format"
             return "failed", "converter_error"
-        try:
-            raw = Path(output).read_bytes()
-        except FileNotFoundError:
-            return "failed", "converter_error"
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return "failed", "converter_error"
-        markdown = normalize_converted(text)
-        if markdown == "":
-            return "failed", "empty_output"
-        if len(markdown.encode("utf-8")) > MAX_CONVERTED_BYTES:
-            return "failed", "output_too_large"
-        return "ok", markdown
+        return _read_kordoc_output(output)
     finally:
         _remove(Path(output))
 
 
+def _read_kordoc_output(output: str) -> tuple[str, str]:
+    try:
+        raw = Path(output).read_bytes()
+    except FileNotFoundError:
+        return "failed", "converter_error"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "failed", "converter_error"
+    markdown = normalize_converted(text)
+    if markdown == "":
+        return "failed", "empty_output"
+    if len(markdown.encode("utf-8")) > MAX_CONVERTED_BYTES:
+        return "failed", "output_too_large"
+    return "ok", markdown
+
+
 def convert_key(root: Path, key: str, *, kordoc: str, converter: str,
-                retry_failed: bool = False, timeout: float = DEFAULT_CONVERT_TIMEOUT) -> str:
+                retry_failed: bool = False, timeout: float = DEFAULT_CONVERT_TIMEOUT,
+                worker: KordocWorker | None = None) -> str:
     """Convert one key. Return converted, failed, skipped, not_fetched or source_mismatch."""
     meta_path = key_dir(root, key) / "meta.json"
     try:
@@ -745,7 +881,7 @@ def convert_key(root: Path, key: str, *, kordoc: str, converter: str,
         source = directory / "file.bin"
         if not _file_matches(source, meta["sha256"], meta["size"]):
             return "source_mismatch"
-        status, value = _run_kordoc(kordoc, source, directory, timeout)
+        status, value = _run_kordoc(kordoc, source, directory, timeout, worker)
         record = {"schema": SCHEMA, "status": status, "source_sha256": meta["sha256"], "converter": converter}
         if status == "ok":
             content = value.encode("utf-8")
@@ -989,6 +1125,7 @@ def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOpt
     fetcher = Fetcher()
     kordoc = resolve_kordoc(options.kordoc)
     converter = None
+    worker = KordocWorker(kordoc)  # Starts on the first conversion.
     try:
         for key in keys:
             fetch_key(fetcher, root, key, retry_failed=options.retry_failed)
@@ -1008,12 +1145,13 @@ def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOpt
                         raise AttachmentCacheError("kordoc version check failed")
                     converter = f"kordoc {version}"
                 convert_key(root, key, kordoc=kordoc, converter=converter,
-                            retry_failed=options.retry_failed, timeout=options.timeout)
+                            retry_failed=options.retry_failed, timeout=options.timeout, worker=worker)
             counts = Counter()
             _count_status(key_dir(root, key), key, counts, Counter())
             if not counts["변환됨"]:
                 raise AttachmentCacheError(f"{key}: attachment conversion incomplete")
     finally:
+        worker.close()
         fetcher.session.close()
     configure_rendering(root)
 
@@ -1139,16 +1277,17 @@ def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:
             print(f"kordoc version check failed: {kordoc}", file=sys.stderr)
             return 1
         converter = f"kordoc {version}"
-        for key in keys:
-            try:
-                outcome = convert_key(root, key, kordoc=kordoc, converter=converter,
-                                      retry_failed=args.retry_failed, timeout=args.timeout)
-            except (AttachmentCacheError, OSError) as exc:
-                errors.append(f"{key}: {exc}")
-                continue
-            if outcome == "source_mismatch":
-                errors.append(f"{key}: file.bin differs from meta.json")
-            outcomes[outcome] += 1
+        with KordocWorker(kordoc) as worker:
+            for key in keys:
+                try:
+                    outcome = convert_key(root, key, kordoc=kordoc, converter=converter,
+                                          retry_failed=args.retry_failed, timeout=args.timeout, worker=worker)
+                except (AttachmentCacheError, OSError) as exc:
+                    errors.append(f"{key}: {exc}")
+                    continue
+                if outcome == "source_mismatch":
+                    errors.append(f"{key}: file.bin differs from meta.json")
+                outcomes[outcome] += 1
         print(" ".join(f"{name}={outcomes[name]}" for name in
                        ("converted", "failed", "skipped", "not_fetched", "source_mismatch")))
     for error in errors:
