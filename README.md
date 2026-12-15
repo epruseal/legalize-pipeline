@@ -423,7 +423,7 @@ compiler는 키마다 `meta.json`, `convert.json`, `converted.md`만 읽고, 첨
 1. 참조 관계: 게시 본문(compiler 출력)의 `첨부파일` 항목에서 `원문키`를 읽습니다. date-index의 모든 판본 사본을 읽으며, body가 Git blob이면 blob을, inline이면 그 text를 읽습니다. ON 본문은 항목마다 `원문상태`가 하나이고, `링크오류`가 아닌 항목마다 `원문키`가 있습니다. 이 조건이 깨지면 키를 판별할 수 없으므로 거부합니다. 첨부 없이 빌드한 기준본을 ON으로 인수하면 이 조건으로 거부됩니다(manifest에는 첨부 모드 기록이 없음).
 2. 색인: 신원별 키 목록을 작업 폴더 memo `attachment-index-{corpus}.json`에 둡니다. memo는 반영한 `main` SHA를 가지며, 없거나 읽을 수 없거나 `main`과 다르면 본문을 모두 다시 읽어 만듭니다. 권위는 저장소 본문입니다.
 3. 변경 감지: 신원마다 그 키들의 세 파일 stat(크기, 수정 시각, ctime, inode, 없음 표지)으로 서명을 만듭니다. 마지막으로 검증한 서명과 다르거나 서명이 없는 신원을 검증합니다. 쓰기는 ctime을 바꾸므로 바이트 변경을 놓치지 않습니다. 서명은 compiler 실행 전에 잽니다.
-4. 검증: 검증할 신원의 게시 원천(같은 이름 사본 포함)으로 compiler를 실행해, 판본 요약(경로와 순번 제외, body sha 포함)을 기준본과 비교합니다. 법령 history 대조와 한 번의 실행으로 합칩니다. 같으면 받아들이고 서명을 기록합니다. 예: 실패 키의 재시도가 같은 사유로 실패해 `fetched_at`만 바뀜, `convert.json`의 `converter`만 바뀜. 다르면 `An attachment change alters the published revision ...`로 거부합니다. 손상 기록으로 compiler가 실패해도 거부합니다.
+4. 검증: 검증할 신원의 게시 원천(같은 이름의 게시 사본 포함, 게시되지 않은 새 사본 제외)으로 compiler를 실행해, 판본 요약(경로와 순번 제외, body sha 포함)을 기준본과 비교합니다. 법령 history 대조와 한 번의 실행으로 합칩니다. 같으면 받아들이고 서명을 기록합니다. 예: 실패 키의 재시도가 같은 사유로 실패해 `fetched_at`만 바뀜, `convert.json`의 `converter`만 바뀜. 다르면 `An attachment change alters the published revision ...`로 거부합니다. 손상 기록으로 compiler가 실패해도 거부합니다.
 5. 새 판본: 부분 빌드와 재생은 위 단계와 같습니다. 새 판본 본문에 `미수집` 또는 `미변환` 항목이 있으면 거부합니다(정책 거부). 일시 상태를 게시하면 수집 뒤 다음 증분이 매번 거부하기 때문입니다. `수집실패`와 `변환실패`는 받아들입니다. 게시 뒤 재생 대상 신원은 부분 빌드 본문으로 색인을 갱신하고 서명을 비웁니다. 다음 실행이 그 신원을 다시 검증합니다.
 
 게시 판본의 본문을 바꾸는 첨부 변경은 재생하지 않고 거부합니다(설계 결정, #22). 이유는 다음과 같습니다.
@@ -436,7 +436,7 @@ compiler는 키마다 `meta.json`, `convert.json`, `converted.md`만 읽고, 첨
 
 비용: 첫 인수(또는 memo 손실)는 키가 있는 모든 신원을 compiler로 한 번 검증합니다. 법령은 history 대조와 합쳐 전체 빌드 한 번이고, 행정규칙은 이 비용이 새로 듭니다. 첫 인수는 모든 판본 본문도 한 번 읽습니다. 일일 실행은 참조 키마다 파일 세 개를 stat합니다. 전날 재생한 신원과 서명이 바뀐 신원만 compiler로 다시 검증합니다. 결과의 `checked_attachment_identities`가 검증한 신원 수입니다.
 
-재현: `python -m pytest tests/test_core/test_enforcement_attachments.py --basetemp=<새 전용 경로>`. 실제 binary로 법령과 행정규칙의 ON 기준본을 인수하고, 새 판본(새 키와 기존 판본과 공유한 키)을 더한 증분이 같은 첨부 캐시의 ON 전체 빌드와 HEAD SHA, 커밋별 tree(`git log --format='%H %T %s'`), date-index가 같은지 대조합니다. 거부 사례는 저장소와 상태 ref가 그대로인지 확인합니다.
+재현: `python -m pytest tests/test_core/test_enforcement_attachments.py --basetemp=<새 전용 경로>`. 실행 전에 위 compiler 기준본 인수 절의 세 환경 변수(`LEGALIZE_COMPILER_BIN_DIR`, `LEGALIZE_LAWS_COMPILER_SHA256`, `LEGALIZE_ADMIN_COMPILER_SHA256`)를 지정합니다. 실제 binary로 법령과 행정규칙의 ON 기준본을 인수하고, 새 판본(새 키와 기존 판본과 공유한 키)을 더한 증분이 같은 첨부 캐시의 ON 전체 빌드와 HEAD SHA, 커밋별 tree(`git log --format='%H %T %s'`), date-index가 같은지 대조합니다. 거부 사례는 저장소와 상태 ref가 그대로인지 확인합니다.
 
 ### 지원 입력 영역
 

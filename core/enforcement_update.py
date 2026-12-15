@@ -10,6 +10,9 @@ Usage (from legalize-pipeline root):
     python -m core.enforcement_update --corpus laws --repo legalize-kr-enforcement.git \
         --cache "$LEGALIZE_CACHE_DIR" --compiler BIN --compiler-sha256 HEX \
         --compiler-attachments off --work-dir DIR [--compiler-manifest MANIFEST]
+
+For a baseline built with ``--attachments-dir``, replace ``--compiler-attachments off`` with
+``--compiler-attachments on --attachments-dir ATTACHMENTS``.
 """
 
 import argparse
@@ -404,7 +407,10 @@ def _check_published(options, base: "Index", history: set, attached: set, change
     """
     identities = history | attached
     sources = {name: options.sources[name] for name, key in base.sources.items() if key[0] in identities}
-    build = compile_subset(options, _with_copies(options, base, sources, set()), root)
+    # Only published sources go in: a new same-name copy would add a revision that the baseline
+    # does not have. Published copies of other identities keep the shadowing of the baseline.
+    copies = _with_copies(options, base, sources, set())
+    build = compile_subset(options, {name: path for name, path in copies.items() if name in base.sources}, root)
     expected = {key: value for key, value in base.revisions.items() if key[0] in identities}
     found = {key: value for key, value in build.index.revisions.items() if key[0] in identities}
     for key in sorted(set(found) | set(expected)):

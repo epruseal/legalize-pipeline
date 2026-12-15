@@ -415,3 +415,38 @@ def test_inline_body_of_a_repeal_revision_is_watched(root):
     change_converted_text(store, '7777')
     assert full_differs(root, 'laws', cache, store, repo)
     refused(root, 'laws', repo, cache, store, 'An attachment change alters the published revision 602 of 000002')
+
+
+@pytest.mark.parametrize('corpus, message', [('laws', '502 of 000001'), ('admrules', '1003 of R1')])
+def test_older_key_of_a_rebuilt_identity_is_watched(root, corpus, message):
+    # The key 1003 is only in the published future revision. The update rebuilds that identity
+    # and must keep the keys of all its revisions, not only of the new one.
+    repo, manifest, cache, store = adopted(root, corpus)
+    update(on(root, corpus, repo, cache, store, manifest))
+    add(cache, corpus, NEW[corpus])
+    assert update(on(root, corpus, repo, cache, store))['new_sources'] == 1
+    assert update(on(root, corpus, repo, cache, store))['checked_attachment_identities'] == 1
+    change_converted_text(store, '1003')
+    assert full_differs(root, corpus, cache, store, repo)
+    refused(root, corpus, repo, cache, store, f'An attachment change alters the published revision {message}')
+
+
+@pytest.mark.parametrize('change', [False, True])
+def test_check_build_leaves_out_a_new_same_name_copy(root, change):
+    # The published source is retired/2001.xml. A new active 2001.xml with other bytes shadows it.
+    # The check of the identity (here after a change that keeps the output) uses published sources
+    # only; the new copy goes to the subset build of the plan.
+    store = attachment_store(root)
+    sources = {'1001': SOURCES['admrules']['1001'], '1003': SOURCES['admrules']['1003'],
+               'retired/2001': SOURCES['admrules']['2001']}
+    output, manifest, cache = build(root / 'base', 'admrules', sources, store)
+    repo = root / 'target.git'
+    shutil.copytree(output, repo)
+    update(on(root, 'admrules', repo, cache, store, manifest))
+    new = {'2001': rule('R2', '2001', '나 지침', '20200115', '20200301', '나 지침 본문1 다시 받음', ['2001'])}
+    add(cache, 'admrules', new)
+    if change:
+        new_converter_name(store, '2001')
+    stats = update(on(root, 'admrules', repo, cache, store))
+    assert stats['new_sources'] == 1 and stats['checked_attachment_identities'] == (1 if change else 0)
+    assert_same_as_full(root, 'admrules', repo, {**sources, **new}, store, 'full')
