@@ -7,6 +7,8 @@ import subprocess
 
 import yaml
 
+from .frontmatter import load_front_matter
+
 class PublicationReadError(RuntimeError):
     """Publication evidence cannot be read safely."""
 
@@ -15,7 +17,12 @@ _ZERO = b"0" * 40
 _KEYS = {"laws": ("법령ID", "법령MST"), "admrules": ("행정규칙ID", "행정규칙일련번호")}
 
 
-def document_fields(raw: bytes) -> dict:
+def document_fields(raw: bytes, *, cached: bool = True) -> dict:
+    """Read the front matter fields of a document.
+
+    Work-tree scans repeat the same documents, so they use the shared parse
+    cache. A history read parses each blob once and does not use it.
+    """
     raw = raw.replace(b"\r\n", b"\n")
     if not raw.startswith(b"---\n"):
         return {}
@@ -23,7 +30,8 @@ def document_fields(raw: bytes) -> dict:
     if not separator:
         return {}
     try:
-        value = yaml.safe_load(front.decode("utf-8"))
+        text = front.decode("utf-8")
+        value = load_front_matter(text) if cached else yaml.safe_load(text)
     except (UnicodeError, yaml.YAMLError):
         return {}
     return value if isinstance(value, dict) else {}
@@ -157,7 +165,7 @@ def _read_fields(repo: str, commits: dict, fields: dict) -> None:
             raw = process.stdout.read(size)
             if len(raw) != size or process.stdout.read(1) != b"\n":
                 raise RuntimeError("Truncated publication object")
-            fields[oid] = document_fields(raw)
+            fields[oid] = document_fields(raw, cached=False)
         process.stdin.close()
         if process.wait():
             raise RuntimeError("Publication object read failed")

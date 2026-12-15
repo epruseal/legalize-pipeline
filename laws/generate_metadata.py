@@ -236,6 +236,34 @@ def save_if_published(repo: Path) -> None:
         save()
 
 
+def _head_blobs(repo: Path, oids: list[str]):
+    """Yield the exact bytes of each blob through one Git process."""
+    process = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        for oid in oids:
+            process.stdin.write(oid.encode("ascii") + b"\n")
+            process.stdin.flush()
+            header = process.stdout.readline().split()
+            if len(header) != 3 or header[0].decode("ascii") != oid or header[1] != b"blob":
+                raise subprocess.CalledProcessError(1, "git cat-file --batch")
+            size = int(header[2])
+            raw = process.stdout.read(size)
+            if len(raw) != size or process.stdout.read(1) != b"\n":
+                raise subprocess.CalledProcessError(1, "git cat-file --batch")
+            yield raw
+        process.stdin.close()
+        if process.wait():
+            raise subprocess.CalledProcessError(process.returncode, "git cat-file --batch")
+    finally:
+        process.stdout.close()
+        if not process.stdin.closed:
+            process.stdin.close()
+        if process.poll() is None:
+            process.terminate()
+            process.wait()
+
+
 def _require_metadata_source(repo: Path) -> dict | None:
     from .import_laws import strict_ledgers, PathCollision
     from core.publication import source_tip
@@ -257,10 +285,10 @@ def _require_metadata_source(repo: Path) -> dict | None:
                 if set(actual) != set(tracked):
                     raise PathCollision("Metadata document paths differ from HEAD")
                 documents = {}
-                for relative, path in actual.items():
-                    blob = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", tracked[relative]], capture_output=True, check=True)
+                blobs = _head_blobs(repo, [tracked[relative] for relative in actual])
+                for (relative, path), blob in zip(actual.items(), blobs, strict=True):
                     raw = path.read_bytes()
-                    if raw != blob.stdout:
+                    if raw != blob:
                         raise PathCollision("Metadata document bytes differ from HEAD")
                     documents[path] = raw
                 changed = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD", "--", "kr"], capture_output=True, check=True)

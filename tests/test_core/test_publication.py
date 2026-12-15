@@ -254,3 +254,28 @@ def test_merge_deletion_from_second_parent_is_publication(tmp_path):
         "행정규칙ID: A\n행정규칙일련번호: 10\n제개정구분: 폐지")
     assert b"D" in git("diff", "--name-status", "HEAD^2", "HEAD")
     assert published(repo, "admrules_repeal", "A", "10")
+
+
+def test_history_read_and_new_commit_do_not_fill_front_matter_cache(tmp_path):
+    from core import frontmatter, publication
+    from core.git_engine import commit_with_historical_date
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args])
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    path = repo / "kr/A.md"
+    path.parent.mkdir()
+    for mst in ("10", "20"):
+        path.write_text(f"---\n법령ID: 'A'\n법령MST: '{mst}'\n---\nbody\n")
+        git("add", ".")
+        git("commit", "-m", f"법령MST: {mst}")
+    publication._SESSION_RECORDS.pop(str(repo.resolve()), None)
+    frontmatter._load.cache_clear()
+    assert published(repo, "laws", "A", "20")
+    path.write_text("---\n법령ID: 'A'\n법령MST: '30'\n---\nbody\n")
+    assert commit_with_historical_date(repo, [path], "법령MST: 30", "2024-01-01")
+    assert published(repo, "laws", "A", "30")
+    assert frontmatter._load.cache_info().currsize == 0
