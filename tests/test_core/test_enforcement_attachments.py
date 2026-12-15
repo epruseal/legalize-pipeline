@@ -336,3 +336,15 @@ def test_admrules_undated_copy_with_attachments_equals_full_build(root):
     assert_same_as_full(root, 'admrules', repo, {**sources, **NEW['admrules']}, store, 'full')
     change_converted_text(store, '2001')
     refused(root, 'admrules', repo, cache, store, 'An attachment change alters the published revision')
+
+
+def test_rebuilt_identity_with_the_same_keys_is_checked_again(root):
+    # The new revision only reuses a published key, so the key list and the signature stay. The
+    # next run must still check the identity: the cache could change during the subset build.
+    repo, manifest, cache, store = adopted(root, 'laws')
+    update(on(root, 'laws', repo, cache, store, manifest))
+    same = {'503': law('000001', '가법', '503', '20261201', '20261215', '가 본문3', ['1001'])}
+    add(cache, 'laws', same)
+    assert update(on(root, 'laws', repo, cache, store))['new_sources'] == 1
+    assert_same_as_full(root, 'laws', repo, {**SOURCES['laws'], **same}, store, 'full')
+    assert update(on(root, 'laws', repo, cache, store))['checked_attachment_identities'] == 1
