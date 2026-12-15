@@ -475,9 +475,10 @@ def update(
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
                         step="update", law_name=name)
             errors += 1
-
-        if i % 50 == 0:
-            logger.info(f"Progress: {i}/{len(new_laws)} (committed={committed}, errors={errors})")
+        finally:
+            # Skipped candidates leave through continue, so the progress line is here.
+            if i % 50 == 0:
+                logger.info(f"Progress: {i}/{len(new_laws)} (committed={committed}, errors={errors})")
 
     if not dry_run and selected_candidates:
         set_last_update(format_date(today))
