@@ -813,14 +813,14 @@ def _run_kordoc(kordoc: str, source: Path, directory: Path, timeout: float,
                 worker: KordocWorker | None = None) -> tuple[str, str]:
     """Return ("ok", markdown) or ("failed", reason).
 
-    A worker converts first. When it does not report success, the per-file command runs
-    and decides the result, so failure reasons stay the per-file reasons.
+    A worker converts first. When it does not report success with an output file, the
+    per-file command runs and decides the result, so failure reasons stay the per-file reasons.
     """
     fd, output = tempfile.mkstemp(dir=directory, prefix=".converted.md.tmp-", suffix=".md")
     os.close(fd)
     os.unlink(output)
     try:
-        if worker is not None and worker.convert(source, output, timeout):
+        if worker is not None and worker.convert(source, output, timeout) and os.path.exists(output):
             return _read_kordoc_output(output)
         _remove(Path(output))
         try:
