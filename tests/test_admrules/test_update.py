@@ -270,3 +270,117 @@ def test_candidate_tree_lives_beside_the_repository(tmp_path, monkeypatch):
     assert update._publish_incremental(repo, [], selection)["errors"] == 0
     assert len(seen) == 1 and seen[0].parent.parent == repo.parent
     assert seen[0].parent.name.startswith(".admrule-update-")
+
+
+def _exempt(monkeypatch, *serials):
+    """Replace the fixed source-absent list and refuse every real source request."""
+    from admrules import absent_published_details, api_client
+
+    monkeypatch.setattr(absent_published_details, "SOURCE_ABSENT_PUBLISHED_SERIALS", frozenset(serials))
+    monkeypatch.setattr(api_client, "_request", lambda *args, **kwargs: pytest.fail("source request"))
+
+
+def test_source_absent_list_is_the_issue_29_table():
+    from admrules.absent_published_details import SOURCE_ABSENT_PUBLISHED_SERIALS
+
+    assert SOURCE_ABSENT_PUBLISHED_SERIALS == {
+        "2000000002205", "2100000001014", "2100000001016", "2100000225900", "2100000236740",
+        "2100000244186", "2100000256022", "2100000265358", "2100000277812", "2100000277934",
+        "2100000277960", "2100000279712", "2100000279728", "2100000279756", "2100000280320",
+        "2200000106139", "2200000107953", "3507",
+    }
+
+
+def test_listed_absent_detail_is_exempt_without_source_call(tmp_path, monkeypatch):
+    import subprocess
+
+    from admrules import cache
+
+    repo, head, selection, _ = _published_without_detail(tmp_path, monkeypatch, "1")
+    _exempt(monkeypatch, "1")
+    calls = []
+    _source(monkeypatch, {}, calls)
+    result = update._publish_incremental(repo, [], selection)
+    assert calls == []
+    assert result["errors"] == 0 and result["committed"] == 0
+    assert _head(repo) == head
+    assert "행정규칙일련번호: 1" in subprocess.check_output(["git", "-C", str(repo), "log", "--format=%B"]).decode()
+    assert cache.get_detail("1") is None
+
+
+def test_unlisted_absent_detail_is_still_refetched_and_named(tmp_path, monkeypatch):
+    from admrules.snapshot import RebuildRequired
+
+    repo, head, selection, _ = _published_without_detail(tmp_path, monkeypatch, "1", "2")
+    _exempt(monkeypatch, "1")
+    calls = []
+    _source(monkeypatch, {}, calls)
+    with pytest.raises(RebuildRequired, match=r"published detail input is absent: count=1 serials=2$"):
+        update._publish_incremental(repo, [], selection)
+    assert calls == [("2", True)]
+    assert _head(repo) == head
+
+
+def test_unlisted_absent_detail_is_recovered_beside_a_listed_one(tmp_path, monkeypatch):
+    repo, _, selection, sources = _published_without_detail(tmp_path, monkeypatch, "1", "2")
+    _exempt(monkeypatch, "1")
+    calls = []
+    _source(monkeypatch, {"2": sources["2"]}, calls)
+    assert update._publish_incremental(repo, [], selection)["errors"] == 0
+    assert calls == [("2", True)]
+
+
+def test_listed_serial_with_cached_detail_is_still_compared(tmp_path, monkeypatch):
+    from admrules import cache
+    from admrules.snapshot import RebuildRequired
+    from tests.test_admrules.test_snapshot import detail
+
+    repo, head, selection, _ = _published_without_detail(tmp_path, monkeypatch, "1")
+    _exempt(monkeypatch, "1")
+    cache.put_detail("1", detail("1", issue="20240101", name="다른 이름"))
+    calls = []
+    _source(monkeypatch, {}, calls)
+    with pytest.raises(RebuildRequired, match="original publication body differs"):
+        update._publish_incremental(repo, [], selection)
+    assert calls == []
+    assert _head(repo) == head
+
+
+def test_run_pre_recovery_skips_listed_absent_detail(tmp_path, monkeypatch):
+    class Counter:
+        def snapshot(self):
+            return 0, 0, 0
+
+    class Reached(Exception):
+        pass
+
+    repo, head, _, _ = _published_without_detail(tmp_path, monkeypatch, "1")
+    _exempt(monkeypatch, "1")
+    calls = []
+    _source(monkeypatch, {}, calls)
+    import core.compiler_handoff as handoff
+    monkeypatch.setattr(handoff, "require_compiler_handoff", lambda *args, **kwargs: None)
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [])
+    monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
+    monkeypatch.setattr(update, "_committed_serials", lambda repo: set())
+
+    def snapshot(*args, **kwargs):
+        raise Reached
+
+    monkeypatch.setattr(update, "write_current_snapshot", snapshot)
+    with pytest.raises(Reached):
+        update.run(repo=repo, commit=True)
+    assert calls == []
+    assert _head(repo) == head
+
+
+def test_recover_published_details_skips_listed_serials(tmp_path, monkeypatch):
+    from admrules import fetch_cache
+
+    monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(fetch_cache, "committed_serials", lambda repo: {"1", "2", "3"})
+    _exempt(monkeypatch, "1")
+    recovered = []
+    monkeypatch.setattr(fetch_cache, "recover_details", lambda serials: recovered.append(serials) or [])
+    fetch_cache.recover_published_details(tmp_path, [{"행정규칙일련번호": "3"}])
+    assert recovered == [["2"]]
