@@ -134,3 +134,18 @@ def test_same_identity_at_other_path_blocks_older_revision(law_repo, monkeypatch
         with pytest.raises(import_laws.OlderRevision, match="at kr/민법/법률.md"):
             require_monotonic_revision("kr/새민법/법률.md", candidate, "100")
     require_monotonic_revision("kr/새민법/법률.md", {**candidate, "공포일자": "20250101"}, "400")
+
+
+def test_candidate_checks_reject_a_dirty_document(law_repo, monkeypatch):
+    from laws.import_laws import PathCollision, prepare_revision
+    monkeypatch.setattr(import_laws, "KR_DIR", law_repo / "kr")
+    _commit_version(law_repo, "kr/민법/법률.md", "300", "2024-01-15", "00031")
+    candidate = {"공포일자": "20250101", "공포번호": "1"}
+    prepare_revision("400", candidate, "kr/신법/법률.md", True, lambda: None)
+    require_monotonic_revision("kr/신법/법률.md", candidate, "400")
+    target = law_repo / "kr" / "민법" / "법률.md"
+    target.write_bytes(target.read_bytes().replace(b"300", b"301"))
+    with pytest.raises(PathCollision):
+        prepare_revision("400", candidate, "kr/신법/법률.md", True, lambda: None)
+    with pytest.raises(PathCollision):
+        require_monotonic_revision("kr/신법/법률.md", candidate, "400")

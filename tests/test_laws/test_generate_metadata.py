@@ -406,3 +406,21 @@ def test_verified_owners_reject_undecodable_document(tmp_path: Path):
     for _ in range(2):
         with pytest.raises(PublicationReadError, match="occupied"):
             gen_meta.verified_occupied_paths(repo)
+
+
+def test_verified_owners_follow_a_changed_identity_at_the_same_path(tmp_path: Path, monkeypatch):
+    from laws import import_laws
+    repo = tmp_path
+    path = repo / "kr" / "법" / "법률.md"
+    _write_law(path, "1", "법")
+    original = path.read_text(encoding="utf-8")
+    path.write_text(original.replace("법령MST:", "법령ID: '001'\n법령MST:", 1), encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "kr")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "seed")
+    monkeypatch.setattr(import_laws, "KR_DIR", repo / "kr")
+    assert gen_meta.verified_occupied_paths(repo) == {"kr/법/법률.md": "001"}
+    path.write_text(original.replace("법령MST:", "법령ID: '002'\n법령MST:", 1), encoding="utf-8")
+    _git(repo, "add", "kr")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "next")
+    assert gen_meta.verified_occupied_paths(repo) == import_laws._occupied_paths() == {"kr/법/법률.md": "002"}
