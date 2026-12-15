@@ -1,5 +1,6 @@
 """Generate metadata.json index at repository root."""
 
+import hashlib
 import json
 import logging
 import subprocess
@@ -264,39 +265,131 @@ def _head_blobs(repo: Path, oids: list[str]):
             process.wait()
 
 
-def _require_metadata_source(repo: Path) -> dict | None:
+# The source check runs before each law candidate. HEAD changes only when a
+# revision is committed, so the HEAD listing is kept for one tip. A blob is
+# read from Git once and compared byte for byte with the document. After that
+# match, the same document bytes give the same blob ID, so later checks hash
+# the document and compare the ID. Git uses the same ID to name the bytes.
+_SOURCE_CACHE: dict = {"repo": None, "tip": None, "tracked": {}, "verified": set(), "identities": {}}
+_UNREADABLE = object()
+
+
+def _source_cache(repo: Path) -> dict:
+    key = str(Path(repo).resolve())
+    if _SOURCE_CACHE["repo"] != key:
+        _SOURCE_CACHE.update(repo=key, tip=None, tracked={}, verified=set(), identities={})
+    return _SOURCE_CACHE
+
+
+def _head_tree(repo: Path, tip: str, cache: dict) -> dict[str, str]:
+    """Return the HEAD blob ID of each tracked Markdown path under kr/."""
+    if cache["tip"] == tip:
+        return cache["tracked"]
+    from core.publication import PublicationReadError
+    listing = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", tip, "--", "kr"], capture_output=True, check=True)
+    tracked = {}
+    for record in listing.stdout.split(b"\0"):
+        if not record:
+            continue
+        header, name = record.split(b"\t", 1)
+        relative = name.decode("utf-8")
+        if relative.endswith(".md"):
+            kind, oid = header.split()[1:3]
+            if kind != b"blob":
+                raise PublicationReadError("Metadata document is not a blob at HEAD")
+            tracked[relative] = oid.decode("ascii")
+    cache.update(tip=tip, tracked=tracked)
+    return tracked
+
+
+def _blob_id(raw: bytes, oid: str) -> str:
+    digest = hashlib.sha256() if len(oid) == 64 else hashlib.sha1()
+    digest.update(b"blob %d\0" % len(raw))
+    digest.update(raw)
+    return digest.hexdigest()
+
+
+def _document_identity(raw: bytes):
+    from core.publication import document_fields
+    try:
+        raw.decode("utf-8")
+    except UnicodeError:
+        return _UNREADABLE
+    return str(document_fields(raw).get("법령ID") or "")
+
+
+def _verify_source(repo: Path, *, keep_documents: bool, identities: bool):
+    """Check that kr/ documents equal HEAD and return what the caller asks for.
+
+    The result is (documents, occupied). documents maps each path to its bytes.
+    occupied maps each relative path to its non-empty 법령ID. It returns None
+    when the repository has no commit.
+    """
     from .import_laws import strict_ledgers, PathCollision
     from core.publication import source_tip
     strict_ledgers()
-    if (repo / ".git").exists():
-        if source_tip(repo):
-            from core.publication import PublicationReadError
-            try:
-                listing = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", "HEAD", "--", "kr"], capture_output=True, check=True)
-                tracked = {}
-                for record in listing.stdout.split(b"\0"):
-                    if not record:
-                        continue
-                    header, name = record.split(b"\t", 1)
-                    relative = name.decode("utf-8")
-                    if relative.endswith(".md"):
-                        tracked[relative] = header.split()[2].decode()
-                actual = {str(path.relative_to(repo)): path for path in (repo / "kr").rglob("*.md")}
-                if set(actual) != set(tracked):
-                    raise PathCollision("Metadata document paths differ from HEAD")
-                documents = {}
-                blobs = _head_blobs(repo, [tracked[relative] for relative in actual])
-                for (relative, path), blob in zip(actual.items(), blobs, strict=True):
-                    raw = path.read_bytes()
-                    if raw != blob:
-                        raise PathCollision("Metadata document bytes differ from HEAD")
-                    documents[path] = raw
-                changed = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD", "--", "kr"], capture_output=True, check=True)
-                if any(path.endswith(b".md") for path in changed.stdout.split(b"\0")):
-                    raise PathCollision("Metadata document index differs from HEAD")
-                return documents
-            except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
-                raise PublicationReadError("Cannot verify metadata source") from exc
+    if not (repo / ".git").exists():
+        return None
+    tip = source_tip(repo)
+    if not tip:
+        return None
+    from core.publication import PublicationReadError
+    cache = _source_cache(repo)
+    try:
+        tracked = _head_tree(repo, tip, cache)
+        actual = {str(path.relative_to(repo)): path for path in (repo / "kr").rglob("*.md")}
+        if set(actual) != set(tracked):
+            raise PathCollision("Metadata document paths differ from HEAD")
+        verified = cache["verified"]
+        unseen = {relative for relative in actual if tracked[relative] not in verified}
+        blobs = _head_blobs(repo, [tracked[relative] for relative in actual if relative in unseen]) if unseen else iter(())
+        documents = {}
+        occupied = {}
+        unreadable = False
+        for relative, path in actual.items():
+            oid = tracked[relative]
+            raw = path.read_bytes()
+            if relative in unseen:
+                if raw != next(blobs):
+                    raise PathCollision("Metadata document bytes differ from HEAD")
+                verified.add(oid)
+            elif _blob_id(raw, oid) != oid:
+                raise PathCollision("Metadata document bytes differ from HEAD")
+            if keep_documents:
+                documents[path] = raw
+            if identities:
+                identity = cache["identities"].get(oid)
+                if identity is None:
+                    identity = cache["identities"][oid] = _document_identity(raw)
+                if identity is _UNREADABLE:
+                    unreadable = True
+                elif identity:
+                    occupied[relative] = identity
+        # Finish the Git process so that its exit status is checked.
+        for _ in blobs:
+            raise subprocess.CalledProcessError(1, "git cat-file --batch")
+        changed = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD", "--", "kr"], capture_output=True, check=True)
+        if any(path.endswith(b".md") for path in changed.stdout.split(b"\0")):
+            raise PathCollision("Metadata document index differs from HEAD")
+    except (OSError, UnicodeError, StopIteration, subprocess.CalledProcessError) as exc:
+        raise PublicationReadError("Cannot verify metadata source") from exc
+    if unreadable:
+        raise PublicationReadError("Cannot read occupied law document")
+    return documents, occupied
+
+
+def _require_metadata_source(repo: Path) -> dict | None:
+    result = _verify_source(repo, keep_documents=True, identities=False)
+    return result[0] if result is not None else None
+
+
+def verified_occupied_paths(repo: Path) -> dict[str, str] | None:
+    """Check the documents against HEAD and return each path's 법령ID.
+
+    It returns None when the repository has no commit to check against.
+    """
+    result = _verify_source(repo, keep_documents=False, identities=True)
+    return result[1] if result is not None else None
 
 
 def save(metadata: dict | None = None) -> int:

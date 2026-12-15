@@ -120,3 +120,17 @@ def test_csv_backfill_requires_rebuild_without_detail_fetch(law_repo, monkeypatc
     assert "법령MST: 300" in subprocess.check_output(
         ["git", "show", "HEAD:kr/민법/법률.md"], cwd=law_repo, text=True
     )
+
+
+def test_same_identity_at_other_path_blocks_older_revision(law_repo, monkeypatch):
+    monkeypatch.setattr(import_laws, "KR_DIR", law_repo / "kr")
+    rel = "kr/민법/법률.md"
+    (law_repo / rel).write_text(_frontmatter("300", "2024-01-15", "00031", quoted=False).replace("---\n", "---\n법령ID: '7'\n", 1),
+                                encoding="utf-8")
+    _git(law_repo, "add", "-A")
+    _git(law_repo, "commit", "-qm", "법령MST: 300")
+    candidate = {"법령ID": "7", "공포일자": "20200101", "공포번호": "1"}
+    for _ in range(2):
+        with pytest.raises(import_laws.OlderRevision, match="at kr/민법/법률.md"):
+            require_monotonic_revision("kr/새민법/법률.md", candidate, "100")
+    require_monotonic_revision("kr/새민법/법률.md", {**candidate, "공포일자": "20250101"}, "400")
