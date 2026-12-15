@@ -255,7 +255,7 @@ def test_refuses_mismatched_state_compiler_and_attachments(root):
     attached = options(root, 'laws', repo, cache, manifest)
     attached.compiler_attachments = 'on'
     before = repository_state(repo)
-    with pytest.raises(EnforcementUpdateError, match='#22'):
+    with pytest.raises(EnforcementUpdateError, match='requires --attachments-dir'):
         update(attached)
     wrong = options(root, 'laws', repo, cache, manifest)
     wrong.compiler_sha256 = '0' * 64
