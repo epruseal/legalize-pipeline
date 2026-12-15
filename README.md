@@ -468,7 +468,7 @@ pipeline은 캐시 항목을 compiler가 받을지 스스로 판단하지 않습
 | 법령 `history` 폴더 | `check_input_domain`, `_history_files` | 계약 일치 | 없으면 history가 없는 것으로 봅니다(compiler `is_dir()`과 같음). 그 밖은 영역 밖입니다. |
 | history 항목의 내용 | `_history_files`, `_check_history` | compiler 판단 | 항목 지문이 상태 ref와 다르면(인수 뒤 첫 실행 포함) 앵커와 실제 history 폴더로 compiler를 실행합니다. 이름은 UTF-8 원문으로 상태에 둡니다. |
 | history 값 읽기 | `_laws_history` | 계약 일치 | compiler가 받은 뒤에만 읽습니다. 파일을 이름 바이트 순서로 읽고 뒤 값이 이깁니다. 정수와 실수는 문자열로 두어 크기 제한이 없고, 모르는 필드의 잘못된 UTF-8도 읽기를 막지 않습니다. serde가 받는 두 형식(객체, 필드 순서 배열과 기본값)을 같은 값으로 읽습니다. |
-| 게시 판본의 history 표지 | `_check_published_history` | compiler 판단 | 해당 신원을 다시 빌드해 판본 요약이 같으면 받아들입니다. |
+| 게시 판본의 history 표지 | `_check_published` | compiler 판단 | 해당 신원을 다시 빌드해 판본 요약이 같으면 받아들입니다. |
 | 빈 입력 판정 | `_anchor` | compiler 판단 | 진단 문자열 대조를 없앴습니다. 앵커가 있으므로 종료 코드 0이 유일한 성공 신호입니다. 앵커는 지문이 `copy_id`와 같은 첫 게시 원천입니다. |
 | compiler 정렬 이웃 | `plan_update` | 계약 일치 | compiler는 원문 공포일 문자열과 이름이 같은 원천끼리 공포번호와 MST를 숫자로 비교하고, 숫자가 아니면 중단(panic)합니다. 같은 키의 기존 식별자를 부분 빌드에 넣어 전체 빌드의 실패를 그대로 재현합니다. |
 | 묶음 안 순서 | `_merge` | 정책 거부 | 부분 빌드가 기존 판본끼리의 순서를 바꾸면 거부합니다. |

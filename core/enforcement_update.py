@@ -1295,7 +1295,7 @@ def adopt(options, git: Git, head: str) -> dict:
         "llm_ledger": None if ledger is None else {"path": ledger.get("ledger"), "sha256": digest},
         # The baseline build history is not known here: the manifest has no history digest. An
         # empty history makes the adoption run check every published MST that the current history
-        # names (``_check_published_history``) before it writes the first state.
+        # names (``_check_published``) before it writes the first state.
         "history": {},
         "ignored": {}, "head": head,
     }

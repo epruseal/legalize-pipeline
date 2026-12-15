@@ -1,6 +1,7 @@
 """Compare attachment-rendering incremental effective-date updates with real full compiler builds (#22)."""
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 
@@ -348,3 +349,69 @@ def test_rebuilt_identity_with_the_same_keys_is_checked_again(root):
     assert update(on(root, 'laws', repo, cache, store))['new_sources'] == 1
     assert_same_as_full(root, 'laws', repo, {**SOURCES['laws'], **same}, store, 'full')
     assert update(on(root, 'laws', repo, cache, store))['checked_attachment_identities'] == 1
+
+
+def full_differs(root, corpus, cache, store, repo):
+    """Return True when the full build of the same caches fails or differs from ``repo``."""
+    command = [str(compiler(corpus)[0]), str(cache), '-o', str(root / 'check.git'), '--commit-date-basis', 'enforcement',
+               '--manifest', str(root / 'check.json'), '--attachments-dir', str(store)]
+    result = subprocess.run(command, capture_output=True)
+    return bool(result.returncode) or history_log(root / 'check.git') != history_log(repo)
+
+
+def updated_with_new_revision(root):
+    repo, manifest, cache, store = adopted(root, 'laws')
+    update(on(root, 'laws', repo, cache, store, manifest))
+    memo = root / 'work' / 'attachment-index-laws.json'
+    adopted_memo = memo.read_bytes()
+    add(cache, 'laws', NEW['laws'])
+    update(on(root, 'laws', repo, cache, store))
+    assert update(on(root, 'laws', repo, cache, store))['checked_attachment_identities'] == 1
+    return repo, cache, store, memo, adopted_memo
+
+
+def test_key_of_a_revision_added_by_an_update_is_watched(root):
+    # The key 3001 is only in the revision 503 that the update added (index update after replay).
+    repo, cache, store, _, _ = updated_with_new_revision(root)
+    change_converted_text(store, '3001')
+    assert full_differs(root, 'laws', cache, store, repo)
+    refused(root, 'laws', repo, cache, store, 'An attachment change alters the published revision 503 of 000001')
+
+
+def test_memo_of_another_main_is_rebuilt(root):
+    # A run that stops between publication and the memo write leaves the memo of the old main.
+    repo, cache, store, memo, adopted_memo = updated_with_new_revision(root)
+    memo.write_bytes(adopted_memo)
+    change_converted_text(store, '3001')
+    refused(root, 'laws', repo, cache, store, 'An attachment change alters the published revision 503 of 000001')
+
+
+def test_same_size_rewrite_with_restored_modification_time_is_checked(root):
+    repo, manifest, cache, store = adopted(root, 'laws')
+    update(on(root, 'laws', repo, cache, store, manifest))
+    path = cache_records.key_dir(store, '2001') / 'converted.md'
+    info = os.stat(path)
+    path.write_bytes(path.read_bytes().replace('변환'.encode(), '변화'.encode()))
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    assert os.stat(path).st_size == info.st_size
+    # convert.json keeps the old SHA-256, so the compiler stops on the mismatch.
+    refused(root, 'laws', repo, cache, store, 'Compiler subset build failed')
+
+
+def test_inline_body_of_a_repeal_revision_is_watched(root):
+    # The laws compiler keeps the body of a repeal revision inline in the date index.
+    store = attachment_store(root)
+    converted(store, '7777')
+    repeal = law('000002', '나법', '602', '20220101', '20220201', '나 폐지', ['7777']).replace(
+        '일부개정'.encode(), '폐지'.encode())
+    output, manifest, cache = build(root / 'base', 'laws', {**SOURCES['laws'], '602': repeal}, store)
+    head = git(output, 'rev-parse', 'refs/heads/main').strip()
+    index = enforcement_update.read_index(enforcement_update.Git(output), head, 'laws')
+    assert {key[1]: value['body']['kind'] for key, value in index.revisions.items()}['602'] == 'inline'
+    repo = root / 'target.git'
+    shutil.copytree(output, repo)
+    update(on(root, 'laws', repo, cache, store, manifest))
+    assert '7777' in json.loads((root / 'work' / 'attachment-index-laws.json').read_text())['keys']['000002']
+    change_converted_text(store, '7777')
+    assert full_differs(root, 'laws', cache, store, repo)
+    refused(root, 'laws', repo, cache, store, 'An attachment change alters the published revision 602 of 000002')
