@@ -151,6 +151,7 @@ python -m laws.update --attachments
 첨부 링크는 캐시된 상세 XML의 `별표단위`에서 읽습니다. 한 저장소는 처음 빌드한 모드를 계속 씁니다.
 update는 이미 게시한 판을 다시 렌더링하지 않으므로 게시 뒤 수집과 변환 결과는 rebuild에서 반영됩니다.
 캐시 배치, kordoc 설치, 저장소 모드 불변식은 상위 [README](../README.md#5-별표와-별지-첨부-원문-선택)를 참조하세요.
+첨부 ON 시행일 기준본의 일일 증분(`core.enforcement_update --compiler-attachments on`)은 상위 README의 "첨부 ON 기준본" 절을 따릅니다.
 
 ### 메타데이터 재생성
 

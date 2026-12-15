@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 
 from .atomic_io import atomic_write_bytes
+from .attachments import key_dir as attachment_key_dir
 from .compiler_handoff import CompilerHandoffError
 
 MAIN = "refs/heads/main"
@@ -391,21 +392,163 @@ def _check_history(options, base: "Index", root: Path) -> None:
         raise EnforcementUpdateError("The compiler refuses the law history cache") from exc
 
 
-def _check_published_history(options, base: "Index", changed: set, root: Path) -> None:
-    """Refuse a history change only when the compiler output of a published revision changes.
+def _check_published(options, base: "Index", history: set, attached: set, changed: set, root: Path) -> None:
+    """Refuse a cache change only when the compiler output of a published revision changes.
 
-    The compiler rebuilds every identity with a changed history label from its published sources.
-    Each revision summary, without path and ranks, must equal the baseline. A label that the XML
-    also holds, for example, does not change the output.
+    ``history`` holds the law identities with a changed history label (MSTs in ``changed``), and
+    ``attached`` the identities whose attachment files changed (``AttachmentIndex``). One compiler
+    run rebuilds all of them from their published sources, with the same-name copies. Each revision
+    summary of these identities, without path and ranks, must equal the baseline. The body SHA-256
+    stays in the comparison, so an attachment state that changes a published body is refused. A
+    label that the XML also holds, or a new ``fetched_at`` of a failed fetch, does not change it.
     """
-    identities = {key[0] for key in base.revisions if key[1] in changed}
+    identities = history | attached
     sources = {name: options.sources[name] for name, key in base.sources.items() if key[0] in identities}
-    build = compile_subset(options, sources, root)
+    build = compile_subset(options, _with_copies(options, base, sources, set()), root)
     expected = {key: value for key, value in base.revisions.items() if key[0] in identities}
-    if set(build.index.revisions) != set(expected) or any(
-            _normalized(build.index.revisions[key], False) != _normalized(value, False)
-            for key, value in expected.items()):
-        raise EnforcementUpdateError(f"Law history changed for a published revision: {sorted(changed)[0]}")
+    found = {key: value for key, value in build.index.revisions.items() if key[0] in identities}
+    for key in sorted(set(found) | set(expected)):
+        if key in found and key in expected and _normalized(found[key], False) == _normalized(expected[key], False):
+            continue
+        if key[0] in history:
+            raise EnforcementUpdateError(f"Law history changed for a published revision: {sorted(changed)[0]}")
+        raise EnforcementUpdateError(f"An attachment change alters the published revision {key[1]} of {key[0]}")
+
+
+# ----------------------------------------------------------------------------
+# Attachments
+
+
+ATTACHMENT_FILES = ("meta.json", "convert.json", "converted.md")
+_FRONTMATTER_END = b"\n---\n"
+_ITEM = "- 별표번호: "
+_KEY = re.compile(r"""  원문키: (['"]?)(\d{1,20})\1""")
+_STATUS = re.compile(r"""  (원문상태|변환상태): (['"]?)(\S+?)\2""")
+TRANSIENT = {"미수집", "미변환"}
+
+
+def attachment_items(text: bytes) -> list[tuple[str, str | None, str | None]]:
+    """Return (source status, key, conversion status) of each attachment item in a compiler body.
+
+    The compiler writes one ``첨부파일`` item per attachment. An item starts with ``- 별표번호:`` and
+    each field is one line with two leading spaces (laws ``serde_yaml``, admrules
+    ``render_attachments_yaml``). An attachment-rendering build gives every item one ``원문상태``,
+    and every item with another status than ``링크오류`` a ``원문키``. A body that breaks this rule
+    cannot show its keys, so the update refuses it. A body of an attachment-free build breaks it too.
+    """
+    end = text.find(_FRONTMATTER_END, 3)
+    if not text.startswith(b"---\n") or end < 0:
+        raise EnforcementUpdateError("A published body has no frontmatter")
+    items = []
+    for line in text[4:end].decode("utf-8", "surrogateescape").split("\n"):
+        if line.startswith(_ITEM):
+            items.append({})
+        elif items and (match := _KEY.fullmatch(line) or _STATUS.fullmatch(line)):
+            name, value = ("key", match.group(2)) if match.re is _KEY else (match.group(1), match.group(3))
+            if name in items[-1]:
+                raise EnforcementUpdateError("A published body repeats an attachment field")
+            items[-1][name] = value
+    for item in items:
+        status = item.get("원문상태")
+        if status is None or (status != "링크오류") != ("key" in item):
+            raise EnforcementUpdateError("A published body has no attachment state for each item; "
+                                         "the baseline was not built with attachments")
+    return [(item["원문상태"], item.get("key"), item.get("변환상태")) for item in items]
+
+
+def _bodies(git: Git, revisions: dict):
+    """Yield (revision key, body bytes) for date-index revision summaries, in small Git batches."""
+    pending = []
+    for key, revision in revisions.items():
+        body = revision.get("body") or {}
+        if body.get("kind") == "inline" and isinstance(body.get("text"), str):
+            yield key, body["text"].encode()
+        elif body.get("kind") == "git" and isinstance(body.get("blob_sha"), str):
+            pending.append((key, body["blob_sha"]))
+        else:
+            raise EnforcementUpdateError("A date-index revision has no readable body")
+    for start in range(0, len(pending), 128):
+        chunk = pending[start:start + 128]
+        for (key, _), (kind, data) in zip(chunk, git.objects([blob for _, blob in chunk])):
+            if kind != "blob":
+                raise EnforcementUpdateError("A date-index body is not a blob")
+            yield key, data
+
+
+def _attachment_keys(git: Git, revisions: dict) -> dict:
+    """Map each identity with at least one attachment key to its sorted keys."""
+    found = defaultdict(set)
+    for key, text in _bodies(git, revisions):
+        found[key[0]].update(item[1] for item in attachment_items(text) if item[1] is not None)
+    return {identity: sorted(keys) for identity, keys in found.items() if keys}
+
+
+class AttachmentIndex:
+    """Work-folder memo: the attachment keys of each published identity and its verified signature.
+
+    The keys come from the published bodies (compiler output) of ``head``. The memo is not an
+    authority: when it is missing, unreadable or for another ``main``, the update reads every body
+    again and checks every identity with the compiler. A signature is the stat data (size,
+    modification time, change time, inode) of the three files that the compiler reads for each key.
+    Any write sets a new change time, so a byte change gives a new signature.
+    """
+
+    def __init__(self, path: Path, corpus: str):
+        self.path = path
+        self.corpus = corpus
+        self.head = None
+        self.keys = {}
+        self.verified = {}
+        try:
+            value = json.loads(path.read_bytes())
+            if value.get("schema") == 1 and value.get("corpus") == corpus:
+                self.head, self.keys, self.verified = value["head"], value["keys"], value["verified"]
+        except (OSError, ValueError, KeyError, AttributeError):
+            pass
+
+    def load(self, git: Git, head: str, base: "Index") -> None:
+        if self.head != head or not isinstance(self.keys, dict) or not isinstance(self.verified, dict):
+            self.head, self.keys, self.verified = head, _attachment_keys(git, base.revisions), {}
+
+    @staticmethod
+    def signature(root: Path, keys: list) -> str:
+        digest = hashlib.sha256()
+        for key in keys:
+            directory = attachment_key_dir(root, key)
+            for name in ATTACHMENT_FILES:
+                try:
+                    info = os.stat(directory / name)
+                    fields = [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino]
+                except FileNotFoundError:
+                    fields = ["missing"]
+                except OSError as exc:
+                    fields = ["error", exc.errno]
+                digest.update(json.dumps([key, name, fields]).encode() + b"\n")
+        return digest.hexdigest()
+
+    def changed(self, root: Path) -> dict:
+        """Return the current signature of each identity that differs from its verified one."""
+        current = {identity: self.signature(root, keys) for identity, keys in self.keys.items()}
+        return {identity: value for identity, value in current.items() if self.verified.get(identity) != value}
+
+    def save(self) -> None:
+        data = {"schema": 1, "corpus": self.corpus, "head": self.head, "keys": self.keys, "verified": self.verified}
+        atomic_write_bytes(self.path, json.dumps(data, ensure_ascii=False, sort_keys=True).encode())
+
+
+def _check_new_attachments(plan: "Plan") -> None:
+    """Refuse a new revision with an attachment that is not collected or not converted yet.
+
+    Policy refusal: the state is temporary. Once the cache holds the attachment, the published body
+    differs from a full build, and each later update refuses (``_check_published``).
+    """
+    index = plan.build.index
+    revisions = {key: index.revisions[key] for key in {index.sources[okey[2]] for okey in plan.new}}
+    for key, text in _bodies(plan.build.git, revisions):
+        for status, attachment, conversion in attachment_items(text):
+            if status in TRANSIENT or conversion in TRANSIENT:
+                raise EnforcementUpdateError(
+                    f"A new revision {key[1]} has an attachment that is not collected or converted: {attachment}")
 
 
 def list_sources(corpus: str, cache: Path) -> dict:
@@ -548,6 +691,8 @@ def compile_subset(options, sources: dict, root: Path) -> Build:
                "--commit-date-basis", "enforcement"]
     if options.llm_ledger is not None:
         command += ["--llm-ledger", str(options.llm_ledger)]
+    if options.attachments_dir is not None:
+        command += ["--attachments-dir", str(options.attachments_dir)]
     result = subprocess.run(command, capture_output=True)
     (root / "compiler.stderr").write_bytes(result.stderr)
     if result.returncode:
@@ -1146,7 +1291,7 @@ def adopt(options, git: Git, head: str) -> dict:
     return {
         "schema_version": STATE_SCHEMA, "corpus": options.corpus, "basis": "enforcement",
         "origin": {"manifest_sha256": _sha256(raw), "head": head},
-        "compiler_sha256": options.compiler_sha256, "attachments": "off",
+        "compiler_sha256": options.compiler_sha256, "attachments": options.compiler_attachments,
         "llm_ledger": None if ledger is None else {"path": ledger.get("ledger"), "sha256": digest},
         # The baseline build history is not known here: the manifest has no history digest. An
         # empty history makes the adoption run check every published MST that the current history
@@ -1232,6 +1377,7 @@ class Options:
     work_dir: Path
     compiler_manifest: Path | None = None
     compiler_attachments: str = "off"
+    attachments_dir: Path | None = None
     llm_ledger: Path | None = None
     dry_run: bool = False
     sources: dict = field(default_factory=dict)
@@ -1241,8 +1387,13 @@ def update(options: Options) -> dict:
     """Run one incremental effective-date update and return its statistics."""
     if options.corpus not in BINARIES:
         raise EnforcementUpdateError("Unsupported effective-date corpus")
-    if options.compiler_attachments != "off":
-        raise EnforcementUpdateError("Attachment-rendering effective-date baselines are not supported (#22)")
+    if options.compiler_attachments not in {"on", "off"} or \
+            (options.compiler_attachments == "on") != (options.attachments_dir is not None):
+        raise EnforcementUpdateError("--compiler-attachments on requires --attachments-dir, and off forbids it")
+    if options.attachments_dir is not None:
+        options.attachments_dir = Path(os.path.realpath(options.attachments_dir))
+        if not options.attachments_dir.is_dir():
+            raise EnforcementUpdateError("The attachment cache root is not a folder")
     if _file_sha256(options.compiler) != options.compiler_sha256:
         raise EnforcementUpdateError("Compiler binary differs from the declared SHA-256")
     options.cache = Path(os.path.realpath(options.cache))
@@ -1263,6 +1414,8 @@ def update(options: Options) -> dict:
             raise EnforcementUpdateError("Effective-date state differs from the repository main branch")
         if state.get("compiler_sha256") != options.compiler_sha256:
             raise EnforcementUpdateError("Compiler binary differs from the adopted baseline")
+        if state.get("attachments") != options.compiler_attachments:
+            raise EnforcementUpdateError("Attachment mode differs from the adopted baseline")
         if options.compiler_manifest is not None and \
                 _file_sha256(options.compiler_manifest) != state["origin"]["manifest_sha256"]:
             raise EnforcementUpdateError("Compiler manifest differs from the adopted baseline")
@@ -1298,6 +1451,7 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
         elif ignored.get(source) != digest:
             new_sources[source] = path
     history, history_files = state.get("history", {}), state.get("history_files", {})
+    changed = set()
     if options.corpus == "laws":
         history_files = _history_files(options.cache)
         if history_files != state.get("history_files"):
@@ -1306,12 +1460,24 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
             _check_history(options, base, run_dir / "history-check")
         history = _laws_history(options.cache)
         changed = {key[1] for key in base.revisions if state["history"].get(key[1]) != history.get(key[1])}
-        if changed:
-            _check_published_history(options, base, changed, run_dir / "history-revisions")
+    attached, signatures = None, {}
+    if options.attachments_dir is not None:
+        attached = AttachmentIndex(options.work_dir / f"attachment-index-{options.corpus}.json", options.corpus)
+        attached.load(target, head, base)
+        # Measure before the compiler run, so a write during the run gives a new signature.
+        signatures = attached.changed(options.attachments_dir)
+    relabeled = {key[0] for key in base.revisions if key[1] in changed}
+    if relabeled or signatures:
+        _check_published(options, base, relabeled, set(signatures), changed, run_dir / "published-revisions")
     plan = plan_update(options, base, new_sources, run_dir) if new_sources else None
+    rebuilt_keys = {}
     if plan:
         _check_single_copy(plan)
         _check_existing(target, head, base, plan)
+        if attached is not None:
+            _check_new_attachments(plan)
+            rebuilt_keys = _attachment_keys(plan.build.git, {key: value for key, value in plan.build.index.revisions.items()
+                                                             if key[0] in plan.identities})
     used = {key[2] for key in plan.new} if plan else set()
     for source in new_sources:
         if source not in used:
@@ -1319,6 +1485,9 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
     new_state = {**state, "history": history, "history_files": history_files, "ignored": ignored}
     stats = {"new_sources": len(used), "ignored_sources": len(new_sources) - len(used),
              "hashed_sources": digests.hashed, "head": head}
+    if attached is not None:
+        stats["checked_attachment_identities"] = len(signatures)
+        attached.verified.update(signatures)
     candidate_dir = run_dir / "candidate.git"
     subprocess.run(["git", "init", "-q", "--bare", str(candidate_dir)], check=True, capture_output=True)
     (candidate_dir / "objects" / "info" / "alternates").write_text(
@@ -1335,6 +1504,17 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
     if new_head != head or new_state != state or state_sha is None:
         _publish(target, candidate, head, new_head, state_sha, new_state)
     digests.save()
+    if attached is not None:
+        if plan is not None:
+            # The next run checks the rebuilt identities again: the cache could change between the
+            # subset build and any signature taken here.
+            for identity in plan.identities:
+                attached.verified.pop(identity, None)
+                attached.keys.pop(identity, None)
+                if identity in rebuilt_keys:
+                    attached.keys[identity] = rebuilt_keys[identity]
+        attached.head = new_head
+        attached.save()
     stats["head"] = new_head
     return stats
 
@@ -1349,6 +1529,8 @@ def main(argv=None) -> None:
     parser.add_argument("--compiler-sha256", required=True)
     parser.add_argument("--compiler-manifest", type=Path, help="Compiler manifest for the first adoption")
     parser.add_argument("--compiler-attachments", choices=("on", "off"), required=True)
+    parser.add_argument("--attachments-dir", type=Path,
+                        help="Attachment cache root of the baseline build; required with --compiler-attachments on")
     parser.add_argument("--llm-ledger", type=Path, help="LLM judgment folder used by the compiler build")
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
@@ -1357,7 +1539,7 @@ def main(argv=None) -> None:
     options = Options(corpus=args.corpus, repo=args.repo, cache=args.cache, compiler=args.compiler,
                       compiler_sha256=args.compiler_sha256, work_dir=args.work_dir,
                       compiler_manifest=args.compiler_manifest, compiler_attachments=args.compiler_attachments,
-                      llm_ledger=args.llm_ledger, dry_run=args.dry_run)
+                      attachments_dir=args.attachments_dir, llm_ledger=args.llm_ledger, dry_run=args.dry_run)
     try:
         stats = update(options)
     except EnforcementUpdateError as exc:
