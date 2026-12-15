@@ -13,7 +13,7 @@ from core.github_actions import report_partial_fetch
 from core.recovery import pending
 
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
-from .fetch_cache import fetch_all_current, fetch_details
+from .fetch_cache import fetch_all_current, fetch_details, recover_details
 from .git_engine import committed_serials as _committed_serials
 from .import_admrules import import_from_cache
 from .snapshot import RebuildRequired, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
@@ -38,6 +38,21 @@ def _current_serials(entries: list[dict], limit: int | None = None) -> list[str]
     return serials[:limit] if limit is not None else serials
 
 
+def _require_published_details(cache, evidence) -> None:
+    """Refetch only the absent published details, then name the serials the source lacks."""
+    if not evidence:
+        return
+    absent = sorted(set(evidence) - set(cache.list_cached_serials()))
+    if absent:
+        logger.warning("published admrule details are absent from the cache; refetching count=%s", len(absent))
+        recover_details(absent)
+    missing = [serial for serial in absent if cache.get_detail(serial) is None]
+    if missing:
+        shown = ",".join(missing[:50]) + (",..." if len(missing) > 50 else "")
+        raise RebuildRequired("Administrative rule rebuild required: published detail input is absent: "
+                              f"count={len(missing)} serials={shown}")
+
+
 def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False) -> dict[str, int]:
     def git(*args, check=True):
         return subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True)
@@ -57,9 +72,10 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     evidence = revision_evidence(state)
     from . import cache
     serials = list(dict.fromkeys(serials + list(selection["rules"].values()) + sorted(evidence)))
+    _require_published_details(cache, evidence)
     for serial in evidence:
         if cache.get_validated_detail(serial) is None:
-            raise RebuildRequired("Administrative rule rebuild required: published detail input is absent")
+            raise RebuildRequired(f"Administrative rule rebuild required: published detail input is absent: count=1 serials={serial}")
     with TemporaryDirectory(prefix="admrule-update-") as temporary:
         candidate = Path(temporary) / "candidate"
         git("worktree", "add", "--detach", str(candidate), base.stdout.decode().strip())
@@ -115,6 +131,11 @@ def run(
     if full_run and fetch_errors:
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")
     observed_serials: set[str] = set()
+    if full_run and commit:
+        # Recover absent published details before the snapshot rechecks earlier selections.
+        from core.publication import publication_state, revision_evidence
+        from . import cache
+        _require_published_details(cache, revision_evidence(publication_state(repo)))
     if full_run:
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
                                            observed_serials=observed_serials)
