@@ -161,8 +161,11 @@ def recover_details(serials: list[str]) -> list[str]:
 
 def recover_published_details(repo: Path, entries: list[dict]) -> None:
     """Recover previously published XML no longer listed by the source."""
+    from .absent_published_details import SOURCE_ABSENT_PUBLISHED_SERIALS
+
     listed = {row["행정규칙일련번호"] for row in entries}
-    recover_details(sorted(committed_serials(repo) - listed - set(cache.list_cached_serials())))
+    recover_details(sorted(committed_serials(repo) - listed - set(cache.list_cached_serials())
+                           - SOURCE_ABSENT_PUBLISHED_SERIALS))
 
 
 def prune_stale_cache(entries: list[dict]) -> list[str]:

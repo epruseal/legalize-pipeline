@@ -12,6 +12,7 @@ from .attachments import CORPUS as ATTACHMENT_CORPUS
 from core.github_actions import report_partial_fetch
 from core.recovery import pending
 
+from . import absent_published_details
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
 from .fetch_cache import fetch_all_current, fetch_details, recover_details
 from .git_engine import committed_serials as _committed_serials
@@ -38,11 +39,18 @@ def _current_serials(entries: list[dict], limit: int | None = None) -> list[str]
     return serials[:limit] if limit is not None else serials
 
 
-def _require_published_details(cache, evidence) -> None:
-    """Refetch only the absent published details, then name the serials the source lacks."""
+def _require_published_details(cache, evidence) -> set[str]:
+    """Refetch only the absent published details, then name the serials the source lacks.
+
+    Return the listed source-absent serials that the check skips. See absent_published_details.
+    """
     if not evidence:
-        return
-    absent = sorted(set(evidence) - set(cache.list_cached_serials()))
+        return set()
+    absent = set(evidence) - set(cache.list_cached_serials())
+    exempt = absent & absent_published_details.SOURCE_ABSENT_PUBLISHED_SERIALS
+    if exempt:
+        logger.warning("published admrule details absent from the source and the cache are exempt; count=%s", len(exempt))
+    absent = sorted(absent - exempt)
     if absent:
         logger.warning("published admrule details are absent from the cache; refetching count=%s", len(absent))
         recover_details(absent)
@@ -51,6 +59,7 @@ def _require_published_details(cache, evidence) -> None:
         shown = ",".join(missing[:50]) + (",..." if len(missing) > 50 else "")
         raise RebuildRequired("Administrative rule rebuild required: published detail input is absent: "
                               f"count={len(missing)} serials={shown}")
+    return exempt
 
 
 def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False) -> dict[str, int]:
@@ -74,9 +83,9 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     del state
     from . import cache
     serials = list(dict.fromkeys(serials + list(selection["rules"].values()) + sorted(evidence)))
-    _require_published_details(cache, evidence)
+    exempt = _require_published_details(cache, evidence)
     for serial in evidence:
-        if cache.get_validated_detail(serial) is None:
+        if serial not in exempt and cache.get_validated_detail(serial) is None:
             raise RebuildRequired(f"Administrative rule rebuild required: published detail input is absent: count=1 serials={serial}")
     # Keep the candidate tree and the import spool on the data disk. /tmp can be RAM-backed.
     with TemporaryDirectory(prefix=".admrule-update-", dir=repo.parent) as temporary:
