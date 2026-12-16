@@ -1,10 +1,12 @@
 """Fixed list of published admrule serials that the source and the cache both lack.
 
-The daily update exempts these serials from the published detail check only while
-their detail XML is absent from the cache. It does not call the source for them.
-The Git publication history keeps their revisions. A cached detail still gets the
-original publication comparison. This is an explicit list, not a general rule.
-Any other absent published serial is refetched and rejected as before.
+The published detail check of the daily update exempts these serials only while
+their detail XML is absent from the cache. The check and recover_published_details
+(fetch_cache --published-repo) do not call the source for them. The Git publication
+history keeps their revisions. A cached detail still gets the original publication
+comparison. This is an explicit list, not a general rule. Any other absent
+published serial is refetched and rejected as before. The current selection
+recheck in snapshot.py does not use this list.
 
 Evidence (issue 29):
 - Observation: https://github.com/epruseal/legalize-pipeline/issues/29#issuecomment-7752486574
