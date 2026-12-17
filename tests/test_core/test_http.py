@@ -392,3 +392,27 @@ def test_quoted_oc_in_url(status):
         make_request(url, {}, throttle=_throttle(), api_key="synthetic-only", max_retries=0, backoff_base=0)
     assert "beta" not in str(caught.value)
     assert "OC=***&target=law" in str(caught.value)
+
+
+@pytest.mark.parametrize("encoded", ["Test%2bkey%20a%2Fb", "Test%2Bkey+a%2fb", "Test%2Bkey%20a/b"])
+def test_encoded_key_variants_in_notes(monkeypatch, encoded):
+    error = ConnectionError("failure")
+    error.add_note(f"encoded {encoded}")
+    monkeypatch.setattr("core.http.requests.get", MagicMock(side_effect=error))
+    with pytest.raises(ConnectionError) as caught:
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key="Test+key a/b", max_retries=0)
+    assert caught.value.__notes__ == ["encoded ***"]
+
+
+def test_grouped_cause_hides_key(monkeypatch):
+    import traceback
+
+    key = "synthetic-only"
+    child = ValueError("nested")
+    child.add_note(key)
+    error = ConnectionError("failure")
+    error.__cause__ = ExceptionGroup("group", [child])
+    monkeypatch.setattr("core.http.requests.get", MagicMock(side_effect=error))
+    with pytest.raises(ConnectionError) as caught:
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key=key, max_retries=0)
+    assert key not in "".join(traceback.format_exception(caught.value))

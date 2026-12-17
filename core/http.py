@@ -18,8 +18,12 @@ logger = logging.getLogger(__name__)
 def _redact_key(text: str, api_key: str) -> str:
     """Hide authentication values in diagnostics without changing the request."""
     if api_key:
-        for value in sorted({api_key, quote(api_key, safe=""), quote_plus(api_key)}, key=len, reverse=True):
-            text = text.replace(value, "***")
+        encoded = {quote(api_key), quote(api_key, safe=""), quote_plus(api_key), quote_plus(api_key, safe="/")}
+        for value in sorted(encoded, key=len, reverse=True):
+            # Ignore case only in percent escapes, not in the key itself.
+            pattern = re.sub(r"%[0-9A-F]{2}", r"(?i:\g<0>)", re.escape(value))
+            text = re.sub(pattern, "***", text)
+        text = text.replace(api_key, "***")
     return re.sub(r"(?i)(\bOC=)[^&\s\"<>]*", r"\1***", text)
 
 
@@ -40,6 +44,8 @@ def _redact_exception(error: BaseException, api_key: str) -> None:
         if id(current) in seen:
             continue
         seen.add(id(current))
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
         pending.extend(arg for arg in current.args if isinstance(arg, BaseException))
         pending.extend(item for item in (current.__cause__, current.__context__) if item is not None)
         current.args = tuple(redact(arg) for arg in current.args)
