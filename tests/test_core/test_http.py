@@ -297,6 +297,8 @@ def test_request_errors_hide_keys_in_logs_and_tracebacks(caplog, non_retry):
     assert len(responses_lib.calls) == (1 if non_retry else 2)
     # Redaction changes diagnostics, not the HTTP request.
     assert "OC=" + quote_plus(key) in responses_lib.calls[0].request.url
+    assert caught.value.response.url == responses_lib.calls[-1].request.url
+    assert "OC=" + quote_plus(key) in caught.value.response.url
 
 
 def test_nested_request_exception_hides_keys(monkeypatch, caplog):
@@ -365,3 +367,28 @@ def test_request_masks_other_oc_and_encoded_key_in_notes(monkeypatch, caplog):
     assert "encoded *** and ***" in output
     for value in ("other-synthetic", quote(key, safe=""), quote_plus(key)):
         assert value not in output + caplog.text
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_bytes_in_connection_errors(monkeypatch, caplog, nested):
+    import traceback
+
+    key = "synthetic-only"
+    data = b"\xffOC=synthetic-only&target=law"
+    error = ConnectionError(ValueError(data) if nested else data)
+    monkeypatch.setattr("core.http.requests.get", MagicMock(side_effect=error))
+    with pytest.raises(ConnectionError) as caught:
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key=key, max_retries=1, backoff_base=0)
+    assert key not in caplog.text + "".join(traceback.format_exception(caught.value))
+    assert "OC=***&target=law" in caplog.text
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@responses_lib.activate
+def test_quoted_oc_in_url(status):
+    url = TEST_URL + "?OC=alpha'beta&target=law"
+    responses_lib.add(responses_lib.GET, TEST_URL, status=status)
+    with pytest.raises(RuntimeError if status == 429 else HTTPError) as caught:
+        make_request(url, {}, throttle=_throttle(), api_key="synthetic-only", max_retries=0, backoff_base=0)
+    assert "beta" not in str(caught.value)
+    assert "OC=***&target=law" in str(caught.value)

@@ -20,11 +20,19 @@ def _redact_key(text: str, api_key: str) -> str:
     if api_key:
         for value in sorted({api_key, quote(api_key, safe=""), quote_plus(api_key)}, key=len, reverse=True):
             text = text.replace(value, "***")
-    return re.sub(r"(?i)(\bOC=)[^&\s\"'<>]*", r"\1***", text)
+    return re.sub(r"(?i)(\bOC=)[^&\s\"<>]*", r"\1***", text)
 
 
 def _redact_exception(error: BaseException, api_key: str) -> None:
     """Hide the key in exception messages that callers can log, including nested exceptions."""
+    def redact(value: object) -> object:
+        if isinstance(value, bytes):
+            text = value.decode(errors="surrogateescape")
+            return _redact_key(text, api_key).encode(errors="surrogateescape")
+        if isinstance(value, str):
+            return _redact_key(value, api_key)
+        return value
+
     pending = [error]
     seen = set()
     while pending:
@@ -34,15 +42,15 @@ def _redact_exception(error: BaseException, api_key: str) -> None:
         seen.add(id(current))
         pending.extend(arg for arg in current.args if isinstance(arg, BaseException))
         pending.extend(item for item in (current.__cause__, current.__context__) if item is not None)
-        current.args = tuple(_redact_key(arg, api_key) if isinstance(arg, str) else arg for arg in current.args)
+        current.args = tuple(redact(arg) for arg in current.args)
         notes = getattr(current, "__notes__", None)
         if isinstance(notes, list):
-            notes[:] = [_redact_key(note, api_key) if isinstance(note, str) else note for note in notes]
+            notes[:] = [redact(note) for note in notes]
         if isinstance(current, OSError):
             for name in ("strerror", "filename", "filename2"):
                 value = getattr(current, name, None)
-                if isinstance(value, str):
-                    setattr(current, name, _redact_key(value, api_key))
+                if isinstance(value, (str, bytes)):
+                    setattr(current, name, redact(value))
 
 
 def make_request(
