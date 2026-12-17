@@ -272,3 +272,96 @@ def test_detail_maintenance_does_not_write_cache(package, detail_name, monkeypat
 
     assert len(responses_lib.calls) == api.MAX_RETRIES + 1
     put_detail.assert_not_called()
+
+
+@pytest.mark.parametrize("non_retry", [(), (503,)])
+@responses_lib.activate
+def test_request_errors_hide_keys_in_logs_and_tracebacks(caplog, non_retry):
+    import logging
+    import traceback
+    from urllib.parse import quote, quote_plus
+
+    key = "synthetic+secret value/only"
+    for _ in range(2):
+        responses_lib.add(responses_lib.GET, TEST_URL, status=503)
+    with pytest.raises(HTTPError) as caught:
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key=key,
+                     max_retries=1, backoff_base=0, non_retry_statuses=non_retry)
+    logging.getLogger(__name__).error("Caller failure: %s", caught.value)
+    output = caplog.text + "".join(traceback.format_exception(caught.value))
+    for secret in (key, quote(key, safe=""), quote_plus(key)):
+        assert secret not in output
+    assert "OC=***" in output
+    assert caplog.text.count("Request failed:") == (0 if non_retry else 1)
+    assert caught.value.response.status_code == 503
+    assert len(responses_lib.calls) == (1 if non_retry else 2)
+    # Redaction changes diagnostics, not the HTTP request.
+    assert "OC=" + quote_plus(key) in responses_lib.calls[0].request.url
+
+
+def test_nested_request_exception_hides_keys(monkeypatch, caplog):
+    import traceback
+
+    key = "synthetic-secret-only"
+    nested = ValueError(f"url?OC={key}&target=law")
+    cause = ValueError(f"key {key}")
+    error = RequestException(nested)
+    error.__cause__ = cause
+    monkeypatch.setattr("core.http.requests.get", MagicMock(side_effect=error))
+    with pytest.raises(RequestException) as caught:
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key=key, max_retries=0)
+    assert caught.value is error
+    assert error.args[0] is nested
+    assert key not in "".join(traceback.format_exception(error)) + caplog.text
+    assert "OC=***" in str(error)
+
+
+@responses_lib.activate
+def test_exhausted_rate_limit_hides_url_key():
+    key = "synthetic-secret-only"
+    url = TEST_URL + "?oC=" + key
+    responses_lib.add(responses_lib.GET, url + "&OC=" + key, status=429)
+    with pytest.raises(RuntimeError) as caught:
+        make_request(url, {}, throttle=_throttle(), api_key=key, max_retries=0, backoff_base=0)
+    assert key not in str(caught.value)
+    assert "oC=***" in str(caught.value)
+
+
+@pytest.mark.parametrize("nested_oserror", [False, True])
+def test_raw_key_fragments_and_oserror_attributes_are_hidden(monkeypatch, caplog, nested_oserror):
+    import traceback
+
+    key = "synthetic+secret value/only"
+    text = f"upstream?OC={key}&target=law"
+    inner = OSError(5, text, text) if nested_oserror else ValueError(text)
+    error = ConnectionError(inner)
+    monkeypatch.setattr("core.http.requests.get", MagicMock(side_effect=error))
+    with pytest.raises(ConnectionError) as caught:
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key=key, max_retries=1, backoff_base=0)
+    output = caplog.text + "".join(traceback.format_exception(caught.value))
+    assert key not in output
+    assert "value/only" not in output
+    assert caught.value is error
+    if nested_oserror:
+        assert inner.errno == 5
+        assert "value/only" not in inner.strerror
+        assert "value/only" not in inner.filename
+
+
+def test_request_masks_other_oc_and_encoded_key_in_notes(monkeypatch, caplog):
+    import traceback
+    from urllib.parse import quote, quote_plus
+
+    key = "synthetic+secret value/only"
+    cause = ValueError("upstream")
+    cause.add_note(f"encoded {quote(key, safe='')} and {quote_plus(key)}")
+    error = ConnectionError("url?oC=other-synthetic&target=law")
+    error.__cause__ = cause
+    monkeypatch.setattr("core.http.requests.get", MagicMock(side_effect=error))
+    with pytest.raises(ConnectionError) as caught:
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key=key, max_retries=1, backoff_base=0)
+    output = "".join(traceback.format_exception(caught.value))
+    assert "oC=***&target=law" in caplog.text
+    assert "encoded *** and ***" in output
+    for value in ("other-synthetic", quote(key, safe=""), quote_plus(key)):
+        assert value not in output + caplog.text
