@@ -137,6 +137,16 @@ def test_parse_xml_strip_nul_repairs_entity_and_keeps_nul(caplog):
     ]
 
 
+@pytest.mark.parametrize("section", [b"<![CD\x00ATA[&x;]]>", b"<![CDATA[&x;]]\x00>"])
+def test_parse_xml_strip_nul_recognizes_cdata_boundaries(section):
+    raw = b"<r>" + section + b"&bad;</r>"
+    with pytest.raises(ElementTree.ParseError):
+        parse_xml(raw, strip_nul=False)
+    root, returned = parse_xml(raw, strip_nul=True)
+    assert root.text == "&x;&bad;"
+    assert returned == b"<r>" + section + b"&amp;bad;</r>"
+
+
 def test_parse_xml_strip_nul_keeps_other_defects(caplog):
     with caplog.at_level(logging.WARNING, logger="core.xml"):
         with pytest.raises(ElementTree.ParseError, match="mismatched tag"):

@@ -11,9 +11,18 @@ _UNDEFINED_ENTITY = re.compile(
 )
 
 
+def _section_pattern(start: str, end: str) -> str:
+    # Match the parser's NUL-free delimiters without moving the original bytes.
+    opening = r"\x00*".join(map(re.escape, start))
+    closing = r"\x00*".join(map(re.escape, end))
+    return rf"{opening}.*?(?:{closing}|\Z)"
+
+
 # Comments and processing instructions can contain literal CDATA markers.
 _XML_SECTIONS = re.compile(
-    r"<!--.*?(?:-->|\Z)|<\?.*?(?:\?>|\Z)|(?P<cdata><!\[CDATA\[.*?(?:\]\]>|\Z))",
+    _section_pattern("<!--", "-->")
+    + "|" + _section_pattern("<?", "?>")
+    + "|(?P<cdata>" + _section_pattern("<![CDATA[", "]]>") + ")",
     re.DOTALL,
 )
 
