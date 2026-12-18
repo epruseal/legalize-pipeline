@@ -3,11 +3,12 @@
 import argparse
 import hashlib
 import json
-import os
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+from core.atomic_io import atomic_write_text
 
 
 def sha256_file(path: Path) -> str:
@@ -135,9 +136,7 @@ def build_manifest(
 
 
 def write_atomic(path: Path, content: str) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_text(path, content)
 
 
 def render_markdown(manifest: dict, date_str: str) -> str:
