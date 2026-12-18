@@ -131,9 +131,9 @@ def test_parse_xml_strip_nul_repairs_entity_and_keeps_nul(caplog):
     assert returned == b"<root>A &amp; B<c><![CDATA[x&nbsp;\x00]]></c></root>"
     assert returned != raw
     assert returned.count(b"\x00") == raw.count(b"\x00") == 1
-    assert sorted(_xml_warnings(caplog)) == [
-        "Removed 1 NUL character(s) from fixture before parsing",
+    assert _xml_warnings(caplog) == [
         "Repaired undefined XML entity in fixture",
+        "Removed 1 NUL character(s) from fixture before parsing",
     ]
 
 
@@ -175,12 +175,25 @@ def test_fromstring_without_nul(caplog):
     assert _xml_warnings(caplog) == ["Removed 3 NUL character(s) from fixture before parsing"]
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="core.xml"):
-        with pytest.raises(ElementTree.ParseError):
-            fromstring_without_nul(b"<root>A & B\x00</root>", context="fixture")
-        with pytest.raises(ElementTree.ParseError):
-            fromstring_without_nul("<root>A & B\x00</root>", context="fixture")
-    assert _xml_warnings(caplog) == []
-    with caplog.at_level(logging.WARNING, logger="core.xml"):
         root = fromstring_without_nul("<root>A\x00</root>", context="fixture")
     assert root.text == "A"
     assert _xml_warnings(caplog) == ["Removed 1 NUL character(s) from fixture before parsing"]
+
+
+@pytest.mark.parametrize("raw", [b"<root>A\x00 & B</root>", "<root>A\x00 & B</root>"])
+def test_fromstring_without_nul_reports_cleaned_error(raw, caplog):
+    from core.xml import fromstring_without_nul
+
+    data = raw.encode("utf-8") if isinstance(raw, str) else raw
+    with pytest.raises(ElementTree.ParseError) as original:
+        ElementTree.fromstring(raw)
+    with pytest.raises(ElementTree.ParseError) as cleaned:
+        ElementTree.fromstring(data.replace(b"\x00", b""))
+    assert original.value.position != cleaned.value.position
+
+    with caplog.at_level(logging.WARNING, logger="core.xml"):
+        with pytest.raises(ElementTree.ParseError) as raised:
+            fromstring_without_nul(raw, context="fixture")
+    assert str(raised.value) == str(cleaned.value)
+    assert raised.value.position == cleaned.value.position
+    assert _xml_warnings(caplog) == []
