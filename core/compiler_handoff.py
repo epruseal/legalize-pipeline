@@ -7,7 +7,7 @@ import re
 import subprocess
 
 from .attachments import rendering_root
-from .publication import PublicationReadError, _KEYS, _publications, publication_state, source_tip
+from .publication import PublicationReadError, _KEYS, _publications, discard_state, publication_state, source_tip
 
 
 class CompilerHandoffError(PublicationReadError):
@@ -126,10 +126,7 @@ def require_compiler_handoff(
     revisions = index.get("revisions")
     if not isinstance(revisions, list) or not revisions:
         raise CompilerHandoffError("Compiler baseline has no revision identities")
-    try:
-        state = publication_state(repo) if build == tip else _publications(str(repo.resolve()), build)
-    except Exception as exc:
-        raise CompilerHandoffError("Cannot read compiler baseline publications") from exc
+    _check_build_revisions(repo, corpus, build, tip, revisions)
     identity_key, revision_key = _KEYS[corpus]
     current = publication_state(repo)
     if corpus == "admrules":
@@ -137,6 +134,17 @@ def require_compiler_handoff(
     for fields in current.fields.values():
         if not fields.get(identity_key) or not fields.get(revision_key):
             raise CompilerHandoffError("Compiler historical body has no publication identity")
+
+
+def _check_build_revisions(repo: Path, corpus: str, build: str, tip: str, revisions: list) -> None:
+    """Finish the build check before the caller loads the current history."""
+    if build != tip:
+        # The CLI can already have cached the current history before the API call.
+        discard_state(repo)
+    try:
+        state = publication_state(repo) if build == tip else _publications(str(repo.resolve()), build)
+    except Exception as exc:
+        raise CompilerHandoffError("Cannot read compiler baseline publications") from exc
     declared = []
     for revision in revisions:
         if (not isinstance(revision, dict) or not isinstance(revision.get("identity"), str)

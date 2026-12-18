@@ -383,6 +383,11 @@ def remember_commit(repo: Path, previous: str, paths: list[Path], message: str =
     state.tip, state.tree = tip, commit.tree
 
 
+def discard_state(repo: Path) -> None:
+    """Release only this checkout's cached publication evidence."""
+    _SESSION_RECORDS.pop(str(Path(repo).resolve()), None)
+
+
 def publication_state(repo: Path) -> _State:
     """Return the shared publication evidence for the current HEAD."""
     key = str(Path(repo).resolve())
