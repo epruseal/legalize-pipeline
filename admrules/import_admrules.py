@@ -176,6 +176,13 @@ def publication_path(metadata: dict, paths: dict, *, reserve: bool = True) -> st
     return path
 
 
+class _BodyMismatch(RebuildRequired):
+    def __init__(self, count: int, serials: list[str]):
+        shown = ",".join(serials) + (",..." if count > len(serials) else "")
+        super().__init__("Administrative rule rebuild required: original publication body differs: "
+                         f"count={count} serials={shown}")
+
+
 def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *, selected: bool = False) -> None:
     """Reject revised publication bytes except one nonselected Y/N observation."""
     serial = entry["serial"]
@@ -219,7 +226,7 @@ def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *,
                 and old_body == new_body
                 and re.sub(pattern, b"status: OBSERVED", old_header) == re.sub(pattern, b"status: OBSERVED", new_header)):
             return
-    raise RebuildRequired("Administrative rule rebuild required: original publication body differs")
+    raise _BodyMismatch(1, [serial])
 
 
 def import_from_cache(
@@ -286,7 +293,8 @@ def import_from_cache(
                 counters["errors"] += 1
 
         entries = sorted(entries, key=_sort_key)
-
+        mismatch_count = 0
+        shown = []
         latest_paths: dict[str, str] = _current_paths_by_identity(repo_dir)
         for entry in entries:
             entry["markdown"] = (spool / f"{entry.pop('spool')}.md").read_bytes().decode("utf-8")
@@ -296,7 +304,16 @@ def import_from_cache(
                 previous_path = latest_paths.get(entry["identity"])
                 from core.publication import published
                 if original_publications is not None:
-                    verify_original(repo_dir, entry, original_publications, publication_evidence or {}, selected=entry["serial"] in (selected_serials or set()))
+                    try:
+                        verify_original(repo_dir, entry, original_publications, publication_evidence or {},
+                                        selected=entry["serial"] in (selected_serials or set()))
+                    except _BodyMismatch:
+                        mismatch_count += 1
+                        if len(shown) < 50:
+                            shown.append(entry["serial"])
+                    # Preserve earlier recovery records. Only check originals after the first mismatch.
+                    if mismatch_count:
+                        continue
                 if published(repo_dir, "admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]):
                     counters["skipped"] += 1
                     continue
@@ -361,6 +378,8 @@ def import_from_cache(
                 counters["errors"] += 1
             finally:
                 del entry["markdown"]
+        if mismatch_count:
+            raise _BodyMismatch(mismatch_count, shown)
     recovery_count = len(pending(recovery_repo or repo_dir))
     if recovery_count:
         counters["recovery_pending"] = recovery_count
