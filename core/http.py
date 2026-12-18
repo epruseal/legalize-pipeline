@@ -6,12 +6,57 @@ import random
 import re
 import time
 from collections.abc import Callable, Collection
+from urllib.parse import quote, quote_plus
 
 import requests
 
 from .throttle import Throttle
 
 logger = logging.getLogger(__name__)
+
+
+def _redact_key(text: str, api_key: str) -> str:
+    """Hide authentication values in diagnostics without changing the request."""
+    if api_key:
+        encoded = {quote(api_key), quote(api_key, safe=""), quote_plus(api_key), quote_plus(api_key, safe="/")}
+        for value in sorted(encoded, key=len, reverse=True):
+            # Ignore case only in percent escapes, not in the key itself.
+            pattern = re.sub(r"%[0-9A-F]{2}", r"(?i:\g<0>)", re.escape(value))
+            text = re.sub(pattern, "***", text)
+        text = text.replace(api_key, "***")
+    return re.sub(r"(?i)(\bOC=)[^&\s\"<>]*", r"\1***", text)
+
+
+def _redact_exception(error: BaseException, api_key: str) -> None:
+    """Hide the key in exception messages that callers can log, including nested exceptions."""
+    def redact(value: object) -> object:
+        if isinstance(value, bytes):
+            text = value.decode(errors="surrogateescape")
+            return _redact_key(text, api_key).encode(errors="surrogateescape")
+        if isinstance(value, str):
+            return _redact_key(value, api_key)
+        return value
+
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+        pending.extend(arg for arg in current.args if isinstance(arg, BaseException))
+        pending.extend(item for item in (current.__cause__, current.__context__) if item is not None)
+        current.args = tuple(redact(arg) for arg in current.args)
+        notes = getattr(current, "__notes__", None)
+        if isinstance(notes, list):
+            notes[:] = [redact(note) for note in notes]
+        if isinstance(current, OSError):
+            for name in ("strerror", "filename", "filename2"):
+                value = getattr(current, name, None)
+                if isinstance(value, (str, bytes)):
+                    setattr(current, name, redact(value))
 
 
 def make_request(
@@ -53,6 +98,7 @@ def make_request(
                 )
             return resp
         except requests.RequestException as e:
+            _redact_exception(e, api_key)
             status = e.response.status_code if e.response is not None else None
             if status in non_retry_statuses:
                 raise
@@ -62,4 +108,4 @@ def make_request(
             logger.warning(f"Request failed: {e}. Retry {attempt + 1}/{max_retries} in {wait}s")
             time.sleep(wait)
 
-    raise RuntimeError(f"Exceeded {max_retries} retries for {url}")
+    raise RuntimeError(f"Exceeded {max_retries} retries for {_redact_key(url, api_key)}")
