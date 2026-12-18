@@ -435,3 +435,36 @@ def test_body_mismatch_does_not_hide_later_kind_change(tmp_path, monkeypatch):
     with pytest.raises(RebuildRequired, match='published revision kind changed'):
         update._publish_incremental(repo, [], selection)
     assert _head(repo) == head
+
+
+def test_body_rejection_keeps_earlier_recovery_after_window_moves(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from admrules import cache
+    from core.recovery import pending
+    from tests.test_admrules.test_snapshot import detail
+
+    repo, head, selection, sources = _published_without_detail(tmp_path, monkeypatch)
+    body = next(repo.rglob('본문.md'))
+    original = body.read_bytes()
+    cache.put_detail('3', detail('3', issue='20231231'))
+    cache.put_detail('1', sources['1'].replace('본문'.encode(), '교정'.encode()))
+
+    def rows(history=True, **kwargs):
+        serials = (['3', '1', '2'] if kwargs.get('date_range') == '20231231~20240102' else ['1', '2'])
+        return [{'행정규칙일련번호': serial} for serial in (serials if history else ['2'])]
+
+    windows = iter(['20231231~20240102', '20240101~20240103'])
+    monkeypatch.setattr(update, '_date_range', lambda days: next(windows))
+    monkeypatch.setattr(update, 'fetch_all_current', rows)
+    monkeypatch.setattr(update, 'fetch_details', lambda entries, **kw: SimpleNamespace(snapshot=lambda: (len(entries), 0, 0)))
+    monkeypatch.setattr(update, 'write_current_snapshot', lambda *a, **kw: dict(selection, refreshed_details=0))
+    monkeypatch.setattr(sys, 'argv', ['admrules.update', '--repo', str(repo), '--commit'])
+    for reason in ['body differs: count=1 serials=1$', "'recovery_pending': 1"]:
+        with pytest.raises(SystemExit, match=reason):
+            update.main()
+        assert _head(repo) == head
+        assert body.read_bytes() == original
+        assert set(pending(repo)) == {'admrules:3'}
+        cache.put_detail('1', sources['1'])
