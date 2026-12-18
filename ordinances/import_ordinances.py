@@ -15,7 +15,7 @@ from core.atomic_io import atomic_write_text
 from . import cache
 from .config import ORDINANCE_REPO
 from .converter import UnsupportedOrdinanceType, format_date, parse_ordinance_xml, reset_path_registry, source_fields_to_markdown, xml_to_markdown
-from .git_engine import commit_ordinance, commit_ordinance_deletion, committed_metadata
+from .git_engine import SerialIndex, commit_ordinance, commit_ordinance_deletion, committed_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +215,8 @@ def _publish(
     repo_dir: Path, entries: list[dict], latest_paths: dict[str, str], counters: dict[str, int],
     *, commit: bool, skip_dedup: bool,
 ) -> None:
-    committed_serials, published_versions = committed_metadata(repo_dir) if commit else (set(), {})
+    index = SerialIndex() if commit and not skip_dedup else None
+    committed_serials, published_versions = committed_metadata(repo_dir, index=index) if commit else (set(), {})
     for entry in sorted(entries, key=_sort_key):
         if not skip_dedup and entry["serial"] in committed_serials:
             counters["skipped"] += 1
@@ -251,6 +252,7 @@ def _publish(
                         date,
                         entry["serial"],
                         skip_dedup=skip_dedup,
+                        index=index,
                         preserve_message=bool(source),
                     ):
                         counters["committed"] += 1
@@ -275,6 +277,7 @@ def _publish(
                     entry["ordinance_id"],
                     entry["serial"],
                     skip_dedup=skip_dedup,
+                    index=index,
                     stale_paths=stale_paths,
                 ):
                     counters["committed"] += 1
