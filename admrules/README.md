@@ -53,6 +53,23 @@ import는 게시판보다 과거인 후보를 복구 대기로 보존하고 최�
 
 증분 게시는 게시된 일련번호 전부를 다시 렌더해 원래 게시본과 대조합니다. 그래서 import는 상세 XML을 한 건씩 읽고, 렌더한 본문은 대상 저장소 옆의 임시 디렉터리(`.admrule-import-*`)에 두며 메모리에는 정렬용 메타데이터만 남깁니다. candidate worktree(`.admrule-update-*`)도 `/tmp`가 아닌 데이터 저장소의 상위 디렉터리에 만듭니다. `/tmp`가 tmpfs인 머신에서 RAM을 쓰지 않기 위해서입니다. 두 임시 디렉터리는 실행이 끝나면 지웁니다. spool은 렌더한 본문 전체(수 GB)이므로 데이터 디스크에 그만큼 여유가 있어야 합니다. 비정상 종료 뒤에 남은 디렉터리는 지우고 `git -C <저장소> worktree prune`으로 candidate 등록을 정리합니다. 게시 근거(`core.publication`)는 프로세스에 한 벌만 둡니다. candidate는 같은 tip의 근거를 넘겨받습니다. tip이 바뀌어 근거를 다시 읽을 때는 낡은 사본을 먼저 버립니다. 근거는 이력 blob마다 식별 필드만 보관합니다.
 
+원 게시는 커밋 메시지의 `행정규칙ID`와 `행정규칙일련번호` 표식이 본문 frontmatter와 같은 커밋입니다. upstream `1c6ae30`(2026-07-05) 이전 형식 메시지에는 `행정규칙ID` 줄이 없습니다. 이 경우 메시지의 `행정규칙일련번호`가 본문과 같고 본문 frontmatter에 `행정규칙ID`가 있으면 원 게시로 인정합니다(#50). 메시지에 `행정규칙ID` 줄이 있으면 본문과 같아야 합니다. 일련번호 표식이 없는 커밋은 계속 원 게시가 아닙니다.
+
+## 같은 판본의 원 게시 충돌
+
+전체 증분 게시에서 같은 ID와 일련번호에 서로 다른 `(경로, blob)`이 있으면 당회 국가법령정보센터 상세 응답을 사용합니다. 같은 경로에 서로 다른 본문이 있는 경우도 포함합니다. 옛 형식 판정 뒤 충돌 집합을 계산합니다. 최초 게시, 최신 Git 커밋, 현행 경로 또는 캐시와 일치하는 후보를 자동으로 고르지 않습니다.
+
+- 당회 응답은 한 번만 수집합니다. 응답의 명시적 ID와 일련번호, 종류, 원문 유무를 확인합니다. 충돌 판본에는 상세 부재 면제를 적용하지 않습니다. 다른 판본의 면제는 유지합니다.
+- `source-evidence/<실행 ID>/`에 판본별 XML, 렌더링 결과, 관측 시각과 검증 해시를 보존합니다. `source_run.replay`는 따로 보관한 영수증 해시와 파일을 대조합니다. 이 대조는 그 실행만 재현하며 새 실행의 원천 증명이 아닙니다.
+- 원 게시 이력은 유지합니다. 현행 선택분만 표식 없는 현행 트리 커밋으로 정정합니다. 비현행판은 증거만 남깁니다. 다음 증분은 이전 결정표를 재사용하지 않습니다.
+- 목록, 일반 상세, 누락 복구와 충돌 조회는 기존 일일 예산을 공유합니다. HTTP 재시도도 요청마다 차감합니다. 같은 실행의 응답 재사용은 차감하지 않습니다. 한도 초과나 원천 확인 실패는 게시를 중단합니다. 다른 코퍼스와 병렬로 예산 파일을 쓰지 마십시오.
+- 증분 게시에서 기게시 상세를 복구하기 직전에 일련번호 중복, 캐시 적중과 유효한 면제를 제외합니다. 결손이 없으면 검사하지 않습니다. 결손이 있으면 일일 장부의 여유와 활성 예약의 잔량을 각각 확인합니다. 예약 모듈이 없는 구버전은 일일 장부만 확인합니다. 한쪽이라도 결손 수보다 적으면 복구 요청을 보내지 않고 전체 결손 수(`count`)를 보고합니다. 같은 값이면 허용합니다.
+- 일괄 검사는 예산을 차감하거나 확보하지 않습니다. 동시 사용이나 재시도로 복구가 중단될 수 있습니다. 격리 실행에서는 송신할 때마다 예약 잔량과 미결 상태를 먼저 확인합니다. 일일 장부는 한 번 읽고 같은 데이터로 한도를 검사하고 기록합니다. 두 한도가 동시에 소진되면 예약 오류가 우선합니다.
+- 정상 한도 거부 시 해당 시도는 양쪽 사용량을 늘리지 않습니다. 예약 거부는 봉인을 유지하고 일일 거부는 다시 봉인합니다. 예외가 실행 범위 밖으로 전파되면 정산하지 않고 예약 원금 전액을 미결로 유지합니다.
+- 예약 검사 중 일일 장부를 읽거나 저장하지 못하면 송신을 중단합니다. 봉인이 무효로 남아 다른 실행도 차단됩니다. 파일 교체 뒤 장애가 나면 일일 차감이 남을 수 있습니다. 자동 환급하지 않습니다.
+
+첨부 렌더링을 켜면 링크 없는 항목, 원문 누락, 원문 크기나 해시 불일치를 거부합니다. 기존 경로를 다른 ID가 소유하면 접미사를 배정합니다. 충돌 판본 상세와 스냅샷은 실행별로 검증한 뒤 게시 직전에 반영합니다. 쓰기 오류나 게시 거부 시 이전 캐시를 복원합니다. 프로세스 강제 종료나 복원 중 저장 장치 장애에는 자동 복구를 보장하지 않습니다.
+
 ## 자동 첨부 준비
 
 `admrules.update --prepare-attachments`는 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 준비 실패는 import와 게시를 차단합니다. 묶음 원문 첨부는 파일명마다 링크를 확인하며 정상 파일 앞뒤의 링크 없는 파일도 실패합니다. 기존 worktree 검증, fast-forward 및 `RebuildRequired`는 유지합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
@@ -153,7 +170,7 @@ A failed fetch or identity mismatch stops the update before publication.
 A lost body stops the update if the published document previously contained text or original document attachments.
 The update reports the additional published-body detail checks as `snapshot_refetched`.
 The daily update tests new revisions in a detached worktree and fast-forwards only if the resulting files match the verified selection.
-The update can restore a selected revision when its rendered bytes match its original publication and the stored snapshot.
+For a single original, the update can restore a selected revision when its rendered bytes match its original publication and the stored snapshot.
 The candidate retains the same identity set and rejects another identity at the selected path.
 The update reports `rebuild required` for unverified removals, changed publication bytes, or a missing stored selection.
 Validate and compare a fresh compiler output before replacing the published repository.

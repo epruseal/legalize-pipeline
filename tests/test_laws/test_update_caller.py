@@ -135,7 +135,7 @@ def test_resolve_write_path_moves_existing_file_to_current_group(tmp_path, monke
 
         return Result()
 
-    monkeypatch.setattr(update_mod.subprocess, "run", subprocess_run_stub)
+    monkeypatch.setattr(subprocess, "run", subprocess_run_stub)
 
     path, extra_paths = update_mod._resolve_write_path_for_law(
         "송유관 안전관리법",
@@ -179,7 +179,7 @@ def test_resolve_write_path_uses_qualified_current_path_on_collision(tmp_path, m
     )
 
     calls = []
-    monkeypatch.setattr(update_mod.subprocess, "run", lambda args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(subprocess, "run", lambda args, **kwargs: calls.append((args, kwargs)))
 
     path, extra_paths = update_mod._resolve_write_path_for_law("충돌법", "법률", "SAME")
 
@@ -234,7 +234,7 @@ def test_empty_body_in_update_quarantines_existing_markdown(tmp_path, monkeypatc
     law_dir = kr_dir / "foo법"
     law_dir.mkdir()
     existing_md = law_dir / "법률.md"
-    existing_md.write_text("stale", encoding="utf-8")
+    existing_md.write_text("---\n법령ID: '000123'\n---\nstale", encoding="utf-8")
 
     # Stub search_laws to return one entry
     monkeypatch.setattr(update_mod, "search_laws", lambda **kw: {
@@ -247,7 +247,7 @@ def test_empty_body_in_update_quarantines_existing_markdown(tmp_path, monkeypatc
         "metadata": {
             "법령명한글": "foo법",
             "법령MST": "123",
-            "법령ID": "",
+            "법령ID": "000123",
             "법령구분": "법률",
             "법령구분코드": "",
             "소관부처명": "",
@@ -281,8 +281,6 @@ def test_empty_body_in_update_quarantines_existing_markdown(tmp_path, monkeypatc
     # Stub reset_path_registry
     monkeypatch.setattr(update_mod, "reset_path_registry", lambda: None)
 
-    # Stub get_law_path to return predictable path
-    monkeypatch.setattr(update_mod, "get_law_path", lambda name, law_type, law_id="": f"kr/{name}/법률.md")
 
     update_mod.update(days=1, dry_run=False)
 
@@ -324,7 +322,6 @@ def test_update_skips_existing_git_commit_before_rewriting_file(tmp_path, monkey
         lambda mst: {"metadata": {"법령ID": "A", "법령명한글": "foo법", "법령구분": "법률"}},
     )
     monkeypatch.setattr(update_mod, "law_to_markdown", lambda detail: "# foo")
-    monkeypatch.setattr(update_mod, "get_law_path", lambda name, law_type, law_id="": f"kr/{name}/법률.md")
     monkeypatch.setattr(update_mod, "reset_path_registry", lambda: None)
     monkeypatch.setattr(update_mod, "get_last_update", lambda: None)
     monkeypatch.setattr(update_mod, "get_processed_msts", lambda: {"123"})
@@ -698,3 +695,64 @@ def test_progress_line_counts_skipped_candidates(tmp_path, monkeypatch, sample_l
         assert mod.update(augment_history=False) == 0
     progress = [record.getMessage() for record in caplog.records if record.getMessage().startswith("Progress:")]
     assert progress == ["Progress: 50/100 (committed=0, errors=0)", "Progress: 100/100 (committed=0, errors=0)"]
+
+
+def test_incremental_collision_matches_batch_and_replays(tmp_path, monkeypatch, sample_law_detail):
+    from laws import checkpoint, converter, git_engine, import_laws, update
+
+    kr = tmp_path / "kr"
+    for module in (import_laws, update):
+        monkeypatch.setattr(module, "KR_DIR", kr)
+    monkeypatch.setattr(git_engine, "LAW_REPO", tmp_path)
+    monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "cursor.json")
+    monkeypatch.setattr(update, "LAW_API_KEY", "fixture")
+    details = {}
+    for mst, identity in enumerate(("005319", "005320", "010147", "010147", "010148"), 1):
+        metadata = {**sample_law_detail["metadata"], "법령명한글": "모의법 시행령", "법령구분": "대통령령",
+                    "법령ID": identity, "법령MST": str(mst), "공포일자": f"2024010{mst}"}
+        details[str(mst)] = {**sample_law_detail, "metadata": metadata}
+    rows = [{"법령일련번호": mst} for mst in details]
+    monkeypatch.setattr(update, "search_laws", lambda **kw: {"laws": rows, "totalCnt": len(rows)})
+    monkeypatch.setattr(update, "get_law_detail", details.__getitem__)
+    writes = {}
+    monkeypatch.setattr(import_laws, "_published_or_exact", lambda mst, *args: mst in writes)
+
+    def record(path, message, date, mst, **kwargs):
+        assert mst not in writes
+        assert not kwargs["extra_paths"]
+        writes[mst] = path
+        return True
+
+    monkeypatch.setattr(update, "commit_law", record)
+    assert update.update(augment_history=False) == len(details)
+    assert writes == converter.plan_current_law_paths(list(details.items()))
+    assert writes["3"] == writes["4"] == "kr/모의법/시행령(대통령령)_010147.md"
+    assert writes["5"] == "kr/모의법/시행령(대통령령)_010148.md"
+    owners = import_laws._occupied_paths()
+    assert owners == {writes[mst]: detail["metadata"]["법령ID"] for mst, detail in details.items()}
+    assert converter.plan_current_law_paths(list(reversed(details.items())), occupied=owners) == writes
+    before = {p: p.read_bytes() for p in kr.rglob("*.md")}
+    assert update.update(augment_history=False) == 0
+    assert before == {p: p.read_bytes() for p in kr.rglob("*.md")}
+
+
+@pytest.mark.parametrize("identity, owners", [
+    ("", ["A"]), ("C", [""]), ("C", ["A", ""]), ("C", ["A", "B", ""]),
+    ("C", ["A", "B", "D"]), ("../C", ["A", "B"]),
+])
+def test_collision_refuses_unsafe_owners(tmp_path, monkeypatch, identity, owners):
+    from laws import converter, import_laws, update
+
+    for module in (import_laws, update):
+        monkeypatch.setattr(module, "KR_DIR", tmp_path / "kr")
+    folder = tmp_path / "kr" / "모의법"
+    folder.mkdir(parents=True)
+    for stem, owner in zip(["법률", "법률(법률)", "법률(법률)_C"], owners):
+        (folder / f"{stem}.md").write_text(f"---\n법령ID: '{owner}'\n---\n본문", encoding="utf-8")
+    before = {p: p.read_bytes() for p in folder.iterdir()}
+    with pytest.raises(converter.PathCollision):
+        update._resolve_write_path_for_law("모의법", "법률", identity)
+    meta = {"법령명한글": "모의법", "법령구분": "법률", "법령ID": identity}
+    with pytest.raises(converter.PathCollision):
+        converter.plan_current_law_paths([("1", {"metadata": meta})], occupied=import_laws._occupied_paths())
+    assert before == {p: p.read_bytes() for p in folder.iterdir()}

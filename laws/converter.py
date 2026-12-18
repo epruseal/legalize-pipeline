@@ -2,6 +2,7 @@
 
 import datetime
 import re
+from collections.abc import Callable
 
 import yaml
 
@@ -57,22 +58,22 @@ def format_date(date_str: str) -> str:
     return f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
 
 
+def _as_int(value: str) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def revision_order(prom_date: str, prom_num: str, mst: str) -> tuple[str, int, int]:
+    """Compare revisions of one law without using the title as a tie breaker."""
+    return str(prom_date or "").replace("-", ""), _as_int(prom_num), _as_int(mst)
+
+
 def entry_sort_key(
     prom_date: str, law_name: str, prom_num: str, mst: str
 ) -> tuple[str, str, int, int]:
-    """Canonical ingestion sort key matching ``compiler/src/main.rs``.
-
-    Order: (공포일자, 법령명, 공포번호 as int, MST as int). First-write-wins
-    in ``PathRegistry`` makes this key the canonical-path tiebreaker, so any
-    divergence between Python and Rust produces different canonical files for
-    same-법령ID lineages.
-    """
-    def _as_int(value: str) -> int:
-        try:
-            return int(value or 0)
-        except (TypeError, ValueError):
-            return 0
-
+    """Keep the compiler ingestion order across laws."""
     return (prom_date or "", law_name or "", _as_int(prom_num), _as_int(mst))
 
 
@@ -118,6 +119,7 @@ def get_group_and_filename(law_name: str, law_type: str) -> tuple[str, str]:
 # always resolve to the path that was first assigned to that 법령ID.
 _assigned_paths: dict[str, str] = {}
 _by_id: dict[str, str] = {}
+_anonymous_paths: set[str] = set()
 
 
 class PathCollision(RuntimeError):
@@ -126,7 +128,7 @@ class PathCollision(RuntimeError):
 
 def require_path_identity(path: str, identity: str, occupied: dict[str, str]) -> None:
     existing = occupied.get(path)
-    if existing and existing != str(identity):
+    if path in occupied and (not (existing or "").strip() or existing != str(identity)):
         raise PathCollision(f"Law path collision: {path}")
 
 
@@ -140,55 +142,74 @@ def reset_path_registry():
     """Clear the collision registry (call before each import run)."""
     _assigned_paths.clear()
     _by_id.clear()
+    _anonymous_paths.clear()
+
+
+def law_path_candidates(law_name: str, law_type: str, law_id: str) -> list[str]:
+    group, filename = get_group_and_filename(law_name, law_type)
+    stem = f"kr/{group}/{filename}"
+    candidates = [f"{stem}.md", f"{stem}({law_type}).md"]
+    if re.fullmatch(r"[A-Za-z0-9_-]+", law_id):
+        candidates.append(f"{stem}({law_type})_{law_id}.md")
+
+    return candidates
+
+
+def select_law_path(
+    law_name: str, law_type: str, law_id: str, owner: Callable[[str], str | None],
+) -> str:
+    """Reuse a current title candidate before allocating the first free path.
+
+    The owner callback returns None for a free path and an empty string for an unknown owner.
+    """
+    candidates = law_path_candidates(law_name, law_type, law_id)
+    if not law_id or not law_id.strip():
+        # An empty owner permits an exact HEAD comparison, never a write.
+        if owner(candidates[0]) in (None, ""):
+            return candidates[0]
+        raise PathCollision(f"Unknown law ID at {candidates[0]}")
+    owners = {}
+    for path in candidates:
+        owners[path] = owner(path)
+        if owners[path] == law_id:
+            return path
+    for path, existing in owners.items():
+        if existing is None:
+            return path
+        if not existing.strip():
+            raise PathCollision(f"Unknown law path owner: {path}")
+    raise PathCollision(f"Law path collision: {candidates[-1]}")
 
 
 def get_law_path(law_name: str, law_type: str, law_id: str = "") -> str:
-    """Get the relative file path for a law (e.g., kr/민법/법률.md).
-
-    Semantics match ``compiler::PathRegistry::get_law_path``:
-
-    1. If ``law_id`` already has an assigned path (from an earlier revision),
-       reuse it — even if the current ``law_name`` would compute a different
-       structural path (handles renames) or another law now occupies the
-       canonical path.
-    2. Otherwise, if the canonical ``kr/{group}/{filename}.md`` is free or
-       holds the same ``law_id``, return it.
-    3. Otherwise, a *different* law already holds the canonical path, so
-       return the qualified ``kr/{group}/{filename}({law_type}).md``.
-    """
+    """Keep the first assigned path across renames in a streaming import."""
+    law_id = str(law_id or "")
     if law_id and law_id in _by_id:
         require_path_identity(_by_id[law_id], law_id, _assigned_paths)
         return _by_id[law_id]
 
-    group, filename = get_group_and_filename(law_name, law_type)
-    path = f"kr/{group}/{filename}.md"
-    existing_id = _assigned_paths.get(path)
-
-    if existing_id is None or existing_id == law_id:
-        _assigned_paths[path] = law_id
-        if law_id:
-            _by_id[law_id] = path
-        return path
-
-    if not law_id:
-        return path
-    # Genuine collision: a *different* law already holds this canonical path.
-    qualified = f"kr/{group}/{filename}({law_type}).md"
-    require_path_identity(qualified, law_id, _assigned_paths)
-    _assigned_paths[qualified] = law_id
-    if law_id:
-        _by_id[law_id] = qualified
-    return qualified
+    path = select_law_path(law_name, law_type, law_id, _assigned_paths.get)
+    if path in _anonymous_paths:
+        raise PathCollision(f"Unknown law ID at {path}")
+    _assigned_paths[path] = law_id
+    if law_id.strip():
+        _by_id[law_id] = path
+    else:
+        _anonymous_paths.add(path)
+    return path
 
 
 def _lineage_key(mst: str, metadata: dict) -> str:
     """Return the stable key used to group revisions of the same law."""
 
     law_id = metadata.get("법령ID", "")
-    return f"id:{law_id}" if law_id else f"mst:{mst}"
+    return f"id:{law_id}" if str(law_id or "").strip() else f"mst:{mst}"
 
 
-def plan_current_law_paths(entries: list[tuple[str, dict]], *, occupied: dict[str, str] | None = None) -> dict[str, str]:
+def plan_current_law_paths(
+    entries: list[tuple[str, dict]], *, occupied: dict[str, str] | None = None,
+    current_titles: dict[str, tuple[str, str]] | None = None,
+) -> dict[str, str]:
     """Plan output paths so each 법령ID lineage uses its latest law title.
 
     ``get_law_path`` intentionally keeps first-write-wins behavior for streaming
@@ -204,29 +225,35 @@ def plan_current_law_paths(entries: list[tuple[str, dict]], *, occupied: dict[st
         if key in identities and identities[key] != identity:
             raise PathCollision(f"Conflicting law identities for MST {key}")
         identities[key] = identity
-    latest_by_lineage: dict[str, tuple[tuple[str, str, int, int], dict]] = {}
-    lineage_order: list[str] = []
-
-    for mst, detail in entries:
+    # Register a lineage when it reaches its current group, not at its first old title.
+    latest_by_lineage = {}
+    arrival = {}
+    for index, (mst, detail) in enumerate(entries):
         metadata = detail["metadata"]
         lineage = _lineage_key(mst, metadata)
-        if lineage not in latest_by_lineage:
-            lineage_order.append(lineage)
-        sort_key = entry_sort_key(
-            metadata.get("공포일자", ""),
-            metadata.get("법령명한글", ""),
-            metadata.get("공포번호", ""),
-            mst,
-        )
-        if lineage not in latest_by_lineage or sort_key > latest_by_lineage[lineage][0]:
-            latest_by_lineage[lineage] = (sort_key, metadata)
+        order = revision_order(metadata.get("공포일자", ""), metadata.get("공포번호", ""), mst)
+        law_type = metadata.get("법령구분", "")
+        location = (*get_group_and_filename(metadata.get("법령명한글", ""), law_type), law_type)
+        previous = latest_by_lineage.get(lineage)
+        if previous is not None:
+            if order < previous[0]:
+                continue
+            if order == previous[0] and location != previous[1]:
+                raise PathCollision(f"Ambiguous law path for MST {mst}")
+        if previous is None or location != previous[1]:
+            arrival[lineage] = index
+        latest_by_lineage[lineage] = (order, location, metadata)
 
     reset_path_registry()
     if occupied:
         _assigned_paths.update(occupied)
     path_by_lineage: dict[str, str] = {}
-    for lineage in lineage_order:
-        _, metadata = latest_by_lineage[lineage]
+    for lineage in sorted(arrival, key=arrival.__getitem__):
+        _, _, metadata = latest_by_lineage[lineage]
+        if current_titles is not None:
+            current_titles[str(metadata.get("법령ID") or "")] = (
+                metadata.get("법령명한글", ""), metadata.get("법령구분", ""),
+            )
         path_by_lineage[lineage] = get_law_path(
             metadata.get("법령명한글", ""),
             metadata.get("법령구분", ""),

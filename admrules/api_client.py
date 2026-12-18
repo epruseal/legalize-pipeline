@@ -28,6 +28,7 @@ class NoResultError(RuntimeError):
 
 
 def _request(url: str, params: dict) -> requests.Response:
+    from .source_run import active, charge_attempt
     return make_request(
         url,
         params,
@@ -35,6 +36,7 @@ def _request(url: str, params: dict) -> requests.Response:
         api_key=LAW_API_KEY,
         max_retries=MAX_RETRIES,
         backoff_base=BACKOFF_BASE_SECONDS,
+        **({'charge_daily': charge_attempt} if active.get() is not None else {}),
     )
 
 
@@ -118,6 +120,10 @@ def search_admrules(
 def get_admrule_detail(serial_no: str | int, *, refresh: bool = False) -> bytes:
     """Fetch raw administrative rule detail XML by 행정규칙일련번호."""
     serial_no = str(serial_no)
+    from .source_run import active
+    run = active.get()
+    if run and serial_no in run.observed:
+        return run.read(serial_no)
     cached = None if refresh else cache.get_validated_detail(serial_no)
     if cached:
         logger.debug("Cache hit: admrule detail serial_no=%s", serial_no)
@@ -133,7 +139,10 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False) -> bytes:
     _require_no_api_error(root, f"admrul detail ID={serial_no}")
     _require_admrule_detail_root(root, serial_no)
     cache.validate_detail(raw, serial_no)
-    cache.put_detail(serial_no, raw)
+    if run and serial_no in run.targets:
+        run.capture(serial_no, raw)
+    else:
+        cache.put_detail(serial_no, raw)
     return raw
 
 

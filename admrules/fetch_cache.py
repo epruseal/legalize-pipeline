@@ -1,6 +1,7 @@
 """Fetch and cache administrative rule detail XML responses."""
 
 import argparse
+from contextvars import copy_context
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -16,6 +17,12 @@ from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, VALID_ADMRULE_TYPES
 from .git_engine import committed_serials
 
 logger = logging.getLogger(__name__)
+
+
+def _record_unmetered_call() -> None:
+    from .source_run import active
+    if active.get() is None:
+        record_requests(1, corpus="admrules")
 
 
 def _exit_if_errors(errors: int) -> None:
@@ -61,7 +68,7 @@ def fetch_all_current(
                 date_range=date_range,
                 history=history,
             )
-            record_requests(1, corpus="admrules")
+            _record_unmetered_call()
             total = result["totalCnt"]
             if expected_total is None:
                 expected_total = total
@@ -105,7 +112,7 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
             get_admrule_detail(serial_no, refresh=True)
         else:
             get_admrule_detail(serial_no)
-        record_requests(1, corpus="admrules")
+        _record_unmetered_call()
         # mark_detail_processed 를 부르지 않는다: 재개 판정은 위의 cache.get_detail
         # 존재 검사가 이미 담당하고, 이 호출은 매번 체크포인트 전체를 다시 쓰면서
         # 전역 락을 잡아 detail 한 건당 수백 ms 를 태운다(소비자도 없다).
@@ -139,7 +146,7 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
     current_serials = {entry.get("행정규칙일련번호") for entry in entries if entry.get("현행연혁구분") == "현행"}
     counter = Counter()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_fetch_detail_task, serial, counter, refresh_current and serial in current_serials) for serial in serials]
+        futures = [pool.submit(copy_context().run, _fetch_detail_task, serial, counter, refresh_current and serial in current_serials) for serial in serials]
         for future in as_completed(futures):
             future.result()
     return counter
@@ -155,7 +162,7 @@ def recover_details(serials: list[str]) -> list[str]:
             logger.warning("Published admrule %s has no source detail; retain the previous Git history", serial)
             absent.append(serial)
         finally:
-            record_requests(1, corpus="admrules")
+            _record_unmetered_call()
     return absent
 
 

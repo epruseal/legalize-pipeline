@@ -10,9 +10,24 @@ from urllib.parse import quote, quote_plus
 
 import requests
 
+from .quota_run import QuotaError, current_run
 from .throttle import Throttle
 
 logger = logging.getLogger(__name__)
+
+
+class _BudgetAdapter(requests.adapters.HTTPAdapter):
+    def __init__(self, run, charge):
+        super().__init__(max_retries=0)
+        self.run = run
+        self.charge = charge
+
+    def send(self, request, **kwargs):
+        with self.run.attempt(self.charge):
+            response = super().send(request, **kwargs)
+            # Include body failures in the same attempt as the headers.
+            _ = response.content
+            return response
 
 
 def _redact_key(text: str, api_key: str) -> str:
@@ -69,6 +84,7 @@ def make_request(
     backoff_base: float = 2.0,
     non_retry_statuses: Collection[int] = (),
     on_attempt: Callable[[], None] | None = None,
+    charge_daily: Callable[[], None] | None = None,
     timeout: float = 30,
 ) -> requests.Response:
     """Make a throttled HTTP GET with retry and exponential backoff."""
@@ -79,7 +95,19 @@ def make_request(
         try:
             if on_attempt is not None:
                 on_attempt()
-            resp = requests.get(url, params=params, timeout=timeout)
+            run = current_run()
+            if run is None:
+                if charge_daily is not None:
+                    charge_daily()
+                resp = requests.get(url, params=params, timeout=timeout)
+            else:
+                with requests.Session() as session:
+                    session.trust_env = False
+                    for prefix in ('https://', 'http://'):
+                        session.mount(prefix, _BudgetAdapter(run, charge_daily))
+                    resp = session.get(url, params=params, timeout=timeout, allow_redirects=False)
+                if 300 <= resp.status_code < 400:
+                    raise QuotaError("Redirect blocked in isolated run")
             if resp.status_code == 429:
                 wait = backoff_base * (2 ** attempt) + random.uniform(0, backoff_base)
                 logger.warning(f"Rate limited (429). Waiting {wait}s before retry.")

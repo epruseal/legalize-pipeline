@@ -32,6 +32,10 @@ def detail_serial(root, serial_no: str | None = None) -> str:
 
 
 def get_detail(serial_no: str) -> bytes | None:
+    from .source_run import active
+    run = active.get()
+    if run and str(serial_no) in run.observed:
+        return run.read(str(serial_no))
     path = _detail_path(str(serial_no))
     archived = CACHE_DIR / "retired" / path.name
     source = path if path.exists() else archived
@@ -55,9 +59,9 @@ def put_detail(serial_no: str, content: bytes) -> None:
 
 
 def list_cached_serials() -> list[str]:
-    if not CACHE_DIR.exists():
-        return []
-    return sorted({p.stem for directory in (CACHE_DIR, CACHE_DIR / "retired") for p in directory.glob("*.xml")})
+    from .source_run import active
+    run = active.get()
+    return sorted(set(run.observed if run else ()) | {p.stem for directory in (CACHE_DIR, CACHE_DIR / "retired") for p in directory.glob("*.xml")})
 
 
 def prune_details(allowed_serials: set[str]) -> list[str]:

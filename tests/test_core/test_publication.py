@@ -307,3 +307,42 @@ def test_rebuild_after_untracked_commit_drops_the_stale_state_first(tmp_path, mo
     assert published(repo, "admrules", "A", "2")
     assert held == [False]
     publication._SESSION_RECORDS.pop(key, None)
+
+
+LEGACY_MESSAGE = ("고시: A (일부개정)\n\n"
+                  "행정규칙: https://www.law.go.kr/DRF/lawService.do?target=admrul&ID={serial}\n"
+                  "발령일자: 2026-07-08\n발령번호: 1\n소관부처명: 시험부\n행정규칙일련번호: {serial}\n")
+
+
+@pytest.mark.parametrize('front,message,original', [
+    # Legacy message without an identity line, body names the identity (#50).
+    ("행정규칙ID: 'A'\n행정규칙일련번호: '10'\n", LEGACY_MESSAGE.format(serial='10'), True),
+    # The message serial must match the body serial.
+    ("행정규칙ID: 'A'\n행정규칙일련번호: '10'\n", LEGACY_MESSAGE.format(serial='11'), False),
+    # The body must name the identity.
+    ("행정규칙일련번호: '10'\n", LEGACY_MESSAGE.format(serial='10'), False),
+    # A message identity line must still match the body.
+    ("행정규칙ID: 'A'\n행정규칙일련번호: '10'\n", "고시: A\n\n행정규칙ID: B\n행정규칙일련번호: 10", False),
+    # A message without a serial marker is not an original publication.
+    ("행정규칙ID: 'A'\n행정규칙일련번호: '10'\n", "Maintenance import", False),
+    # Two serial markers are ambiguous.
+    ("행정규칙ID: 'A'\n행정규칙일련번호: '10'\n", LEGACY_MESSAGE.format(serial='10') + "행정규칙일련번호: 10\n", False),
+])
+def test_legacy_message_original_needs_body_identity_and_serial(tmp_path, front, message, original):
+    from core import publication
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args])
+    git("init", "-q")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    path = repo / "A" / "본문.md"
+    path.parent.mkdir()
+    path.write_text("---\n" + front + "---\nbody\n")
+    git("add", ".")
+    git("commit", "-qm", message)
+    state = publication._publications(str(repo.resolve()), publication.source_tip(repo))
+    identity = "A" if "행정규칙ID" in front else "10"
+    assert (("admrules", identity, "10") in state.records)
+    assert ((identity, "10") in state.originals) is original

@@ -219,7 +219,7 @@ def test_import_from_cache_uses_latest_title_path_for_same_law_id():
          patch("laws.import_laws.get_cached_law_detail", side_effect=lambda mst: details[mst]), \
          patch("laws.import_laws.get_processed_msts", return_value=set()), \
          patch("laws.import_laws.mark_processed"), \
-         patch("laws.import_laws.law_to_markdown", return_value="# 본문\n\n내용"), \
+         patch("laws.import_laws.law_to_markdown", return_value="---\n법령ID: '000123'\n---\n# 본문\n\n내용"), \
          patch("laws.import_laws.commit_law", return_value="abc1234") as mock_commit:
         mock_cache.list_cached_msts.return_value = ["1", "2"]
         count = import_laws.import_from_cache()

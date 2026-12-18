@@ -19,7 +19,7 @@ import yaml
 
 from . import cache
 from .config import LAW_REPO
-from .converter import entry_sort_key, get_group_and_filename
+from .converter import entry_sort_key, plan_current_law_paths, revision_order
 from .generate_metadata import parse_frontmatter
 
 logger = logging.getLogger(__name__)
@@ -196,29 +196,9 @@ def _metadata_from_xml(path: Path, mst: str, amendment: str) -> dict[str, str] |
         "시행일자": root.findtext(".//시행일자", ""),
         "제개정구분": amendment or root.findtext(".//제개정구분명", ""),
     }
-    if not meta["법령명한글"] or not meta["법령ID"] or not meta["법령구분"]:
+    if not meta["법령명한글"] or not meta["법령ID"].strip() or not meta["법령구분"]:
         return None
     return meta
-
-
-def _current_name_path(
-    law_name: str,
-    law_type: str,
-    law_id: str,
-    assigned_paths: dict[str, str],
-) -> str:
-    """Return the final-path expectation based on the current law name."""
-
-    group, filename = get_group_and_filename(law_name, law_type)
-    path = f"kr/{group}/{filename}.md"
-    existing_id = assigned_paths.get(path)
-    if existing_id is None or existing_id == law_id:
-        assigned_paths[path] = law_id
-        return path
-
-    qualified = f"kr/{group}/{filename}({law_type}).md"
-    assigned_paths[qualified] = law_id
-    return qualified
 
 
 def audit(cache_dir: Path | None = None, repo_dir: Path | None = None) -> AuditReport:
@@ -273,17 +253,22 @@ def audit(cache_dir: Path | None = None, repo_dir: Path | None = None) -> AuditR
 
     final_by_path: dict[str, CacheEntry] = {}
     latest_by_id: dict[str, tuple[str, dict[str, str]]] = {}
-    lineage_order: list[str] = []
+    repo_records = _repo_records(repo_dir)
+    planned = plan_current_law_paths(
+        [(mst, {"metadata": meta}) for mst, meta in entries],
+        occupied={record.path: record.law_id for record in repo_records},
+    )
     for mst, meta in entries:
         law_id = meta["법령ID"]
-        if law_id not in latest_by_id:
-            lineage_order.append(law_id)
+        previous = latest_by_id.get(law_id)
+        if previous is not None:
+            serial, old = previous
+            if revision_order(meta["공포일자"], meta["공포번호"], mst) < revision_order(old["공포일자"], old["공포번호"], serial):
+                continue
         latest_by_id[law_id] = (mst, meta)
 
-    assigned_paths: dict[str, str] = {}
-    for law_id in lineage_order:
-        mst, meta = latest_by_id[law_id]
-        rel = _current_name_path(meta["법령명한글"], meta["법령구분"], meta["법령ID"], assigned_paths)
+    for mst, meta in latest_by_id.values():
+        rel = planned[mst]
         final_by_path[rel] = CacheEntry(
             expected_path=rel,
             mst=mst,
@@ -294,7 +279,6 @@ def audit(cache_dir: Path | None = None, repo_dir: Path | None = None) -> AuditR
             promulgation_number=meta.get("공포번호", ""),
         )
 
-    repo_records = _repo_records(repo_dir)
     by_path: dict[str, list[RepoRecord]] = defaultdict(list)
     by_id: dict[str, list[RepoRecord]] = defaultdict(list)
     for record in repo_records:
@@ -305,7 +289,7 @@ def audit(cache_dir: Path | None = None, repo_dir: Path | None = None) -> AuditR
     missing_content: list[MissingContent] = []
     for rel, entry in sorted(final_by_path.items()):
         expected_records = by_path.get(rel, [])
-        if any(_body_has_content(record) for record in expected_records):
+        if any(record.law_id == entry.law_id and _body_has_content(record) for record in expected_records):
             continue
         same_id = [
             record

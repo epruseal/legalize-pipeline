@@ -17,8 +17,9 @@ def atomic_write_bytes(path: Path, content: bytes) -> None:
                 raise OSError("Atomic write made no progress")
             remaining = remaining[written:]
         os.fsync(fd)
-        os.close(fd)
+        # A failed close can already have released the descriptor.
         fd_closed = True
+        os.close(fd)
         os.replace(tmp, path)
     except BaseException:
         if not fd_closed:

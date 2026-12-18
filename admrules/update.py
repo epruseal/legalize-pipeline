@@ -12,7 +12,7 @@ from .attachments import CORPUS as ATTACHMENT_CORPUS
 from core.github_actions import report_partial_fetch
 from core.recovery import pending
 
-from . import absent_published_details
+from . import absent_published_details, source_run
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
 from .fetch_cache import fetch_all_current, fetch_details, recover_details
 from .git_engine import committed_serials as _committed_serials
@@ -48,10 +48,14 @@ def _require_published_details(cache, evidence) -> set[str]:
         return set()
     absent = set(evidence) - set(cache.list_cached_serials())
     exempt = absent & absent_published_details.SOURCE_ABSENT_PUBLISHED_SERIALS
+    run = source_run.active.get()
+    if run:
+        exempt -= run.targets.keys()
     if exempt:
         logger.warning("published admrule details absent from the source and the cache are exempt; count=%s", len(exempt))
     absent = sorted(absent - exempt)
     if absent:
+        source_run.check_refetch_budget(len(absent))
         logger.warning("published admrule details are absent from the cache; refetching count=%s", len(absent))
         recover_details(absent)
     missing = [serial for serial in absent if cache.get_detail(serial) is None]
@@ -105,7 +109,13 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
                 if compiler_mode:
                     from core.compiler_handoff import require_repeal_sources
                     require_repeal_sources(candidate)
-                publish(repo, expected, head)
+                run = source_run.active.get()
+                if run:
+                    run.finalize()
+                    with run.staged_details():
+                        publish(repo, expected, head)
+                else:
+                    publish(repo, expected, head)
             return stats
         finally:
             try:
@@ -135,6 +145,18 @@ def run(
         configure_preparation_rendering()
     from .publication import identity
     initial = identity(repo) if commit and limit is None and knd is None and not org else None
+    if initial is None:
+        return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial)
+    from core.publication import publication_state
+    run = source_run.SourceRun(publication_state(repo))
+    token = source_run.active.set(run)
+    try:
+        return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial)
+    finally:
+        source_run.active.reset(token)
+
+
+def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial):
     date_range = _date_range(days)
     logger.info("searching administrative rules in date range %s", date_range)
     entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit, date_range=date_range)
@@ -152,6 +174,9 @@ def run(
         # Recover absent published details before the snapshot rechecks earlier selections.
         from core.publication import publication_state, revision_evidence
         from . import cache
+        run = source_run.active.get()
+        run.collect()
+        import_serials = list(dict.fromkeys(import_serials + sorted(run.targets)))
         _require_published_details(cache, revision_evidence(publication_state(repo)))
     if full_run:
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
@@ -164,6 +189,7 @@ def run(
         selected = list(dict.fromkeys(import_serials + (list(selection["rules"].values()) if full_run else [])))
         prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
     if full_run and commit:
+        run.decide(repo, selection["rules"])
         import_stats = _publish_incremental(repo, import_serials, selection, expected=initial,
                                             compiler_mode=compiler_manifest is not None)
     else:

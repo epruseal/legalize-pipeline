@@ -194,7 +194,7 @@ def test_damaged_cache_stops_update(tmp_path, monkeypatch, attachment_store, no_
     kr_dir = tmp_path / "kr"
     existing = kr_dir / "손상법" / "법률.md"
     existing.parent.mkdir(parents=True)
-    existing.write_text("published", encoding="utf-8")
+    existing.write_text("---\n법령ID: '000031'\n---\npublished", encoding="utf-8")
     commit = MagicMock(return_value=True)
     monkeypatch.setattr(update_mod, "KR_DIR", kr_dir)
     monkeypatch.setattr(update_mod, "LAW_API_KEY", "test-key")
@@ -212,11 +212,10 @@ def test_damaged_cache_stops_update(tmp_path, monkeypatch, attachment_store, no_
     monkeypatch.setattr(update_mod, "require_monotonic_revision", lambda *args: None)
     monkeypatch.setattr(update_mod, "commit_law", commit)
     monkeypatch.setattr(update_mod, "reset_path_registry", lambda: None)
-    monkeypatch.setattr(update_mod, "get_law_path", lambda name, law_type, law_id="": f"kr/{name}/법률.md")
     with attachments.configured(attachment_store.root), pytest.raises(attachments.AttachmentCacheError):
         update_mod.update(days=1, dry_run=False)
     commit.assert_not_called()
-    assert existing.read_text(encoding="utf-8") == "published"
+    assert existing.read_text(encoding="utf-8") == "---\n법령ID: '000031'\n---\npublished"
     assert not list(existing.parent.glob(".*.stale"))
 
 

@@ -138,8 +138,13 @@ def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | 
             raise RebuildRequired("Administrative rule rebuild required: ambiguous current identity path")
         identities[identity] = path
         owners[path] = identity
+    from .source_run import resolved_path
     paths = {}
     for key, entries in originals.items():
+        source_path = resolved_path(key, entries)
+        if source_path is not None:
+            paths[key] = source_path
+            continue
         candidates = {path.decode() for path, _ in entries}
         if len(candidates) != 1:
             raise RebuildRequired("Administrative rule rebuild required: ambiguous original publication path")
@@ -185,6 +190,13 @@ def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *,
         if records and not was_repeal:
             raise RebuildRequired("Administrative rule rebuild required: original publication is absent")
         return
+    if len(matches) == 1 and matches[0][0] == entry["identity"]:
+        from .source_run import resolved_path
+        source_path = resolved_path((entry["identity"], serial), matches[0][1], entry["markdown"].encode())
+        if source_path is not None:
+            if entry["repeal"] or entry["rel_path"] != source_path:
+                raise RebuildRequired("Administrative rule source path or kind changed")
+            return
     if len(matches) != 1 or matches[0][0] != entry["identity"] or len(matches[0][1]) != 1:
         raise RebuildRequired("Administrative rule rebuild required: ambiguous original publication identity")
     from core.publication import read_blob

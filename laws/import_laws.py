@@ -28,12 +28,15 @@ from .converter import (
     entry_sort_key,
     format_date,
     get_law_path,
+    law_path_candidates,
+    select_law_path,
     law_to_markdown,
     normalize_law_name,
     parse_departments,
     plan_current_law_paths,
     PathCollision,
     require_path_identity,
+    revision_order,
     revision_value,
     reset_path_registry,
 )
@@ -45,13 +48,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Commit message builder
 # ---------------------------------------------------------------------------
-
-def _as_int(value: str) -> int:
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
-
 
 class RebuildRequired(RuntimeError):
     """An older law revision requires insertion into rebuilt history."""
@@ -71,8 +67,7 @@ def _occupied_paths() -> dict[str, str]:
         except (OSError, UnicodeError) as exc:
             raise PublicationReadError("Cannot read occupied law document") from exc
         identity = str(document_fields(raw).get("법령ID") or "")
-        if identity:
-            occupied[str(path.relative_to(KR_DIR.parent))] = identity
+        occupied[str(path.relative_to(KR_DIR.parent))] = identity
     return occupied
 
 
@@ -140,11 +135,23 @@ def _clean_occupied_paths() -> dict[str, str]:
     return _occupied_paths()
 
 
-def _commit_revision(file_path, message, date, mst, metadata):
+def migrate_law_path(repo: Path, existing_path: str, current_path: str) -> None:
+    """Stage a verified same-ID move before writing the new revision."""
+    target = repo / current_path
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        command = (["git", "rm", "--force", existing_path] if target.exists()
+                   else ["git", "mv", "-f", existing_path, current_path])
+        subprocess.run(command, cwd=repo, check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise PublicationWriteError(f"Cannot move {existing_path} to {current_path}") from exc
+
+
+def _commit_revision(file_path, message, date, mst, metadata, *, extra_paths=None):
     from core.publication import source_tip
     previous = source_tip(KR_DIR.parent)
     try:
-        result = commit_law(file_path, message, date, mst)
+        result = commit_law(file_path, message, date, mst, extra_paths=extra_paths)
     except PublicationReadError:
         raise
     except Exception as exc:
@@ -167,13 +174,46 @@ def _published_or_exact(mst, metadata, file_path=None, content=None):
     return False
 
 
-def prepare_revision(mst, metadata, file_path, selected, render):
+def _title_fields(meta):
+    return (meta.get("법령명한글") or meta.get("법령명", ""),
+            meta.get("법령구분") or meta.get("법령구분명", ""))
+
+
+def pending_law_metadata(mst, metadata, file_path, records=None):
+    """Keep the original pending path for a verified older revision after a move."""
+    candidate = {**metadata, "path": file_path}
+    identity = str(metadata.get("법령ID") or "")
+    if not identity.strip():
+        return candidate
+    if records is None:
+        records = pending(KR_DIR.parent)
+    for key, record in records.items():
+        if not key.startswith("laws:") or revision_value(key[5:]) != revision_value(mst):
+            continue
+        old = record["metadata"]
+        path = old.get("path")
+        if not path or path == file_path or str(old.get("법령ID")) != identity:
+            continue
+        paths = law_path_candidates(*_title_fields(metadata), identity)
+        if (record.get("reason") == "older_revision" and _title_fields(old) == _title_fields(metadata)
+                and path in paths and file_path in paths):
+            try:
+                require_monotonic_revision(file_path, metadata, mst)
+            except OlderRevision:
+                candidate["path"] = path
+    return candidate
+
+
+def prepare_revision(mst, metadata, file_path, selected, render, *, previous_paths: list[str] | None = None):
     """Read candidate evidence before callers change publication state."""
-    pending(KR_DIR.parent)
+    records = pending(KR_DIR.parent)
     occupied = _clean_occupied_paths()
+    identity = str(metadata.get("법령ID") or "")
     if selected:
-        require_path_identity(file_path, str(metadata.get("법령ID") or ""), occupied)
-        defer_revision(KR_DIR.parent, "laws", mst, {**metadata, "path": file_path}, check_only=True)
+        # Only an exact HEAD match may finish an anonymous retry.
+        if identity or occupied.get(file_path) != "":
+            require_path_identity(file_path, identity, occupied)
+        defer_revision(KR_DIR.parent, "laws", mst, pending_law_metadata(mst, metadata, file_path, records), check_only=True)
     if _published_or_exact(mst, metadata):
         return True, None
     try:
@@ -185,6 +225,8 @@ def prepare_revision(mst, metadata, file_path, selected, render):
     if not selected:
         return False, None
     require_monotonic_revision(file_path, metadata, mst)
+    if previous_paths is not None and identity.strip():
+        previous_paths.extend(path for path, owner in occupied.items() if owner == identity and path != file_path)
     return False, content
 
 
@@ -192,27 +234,14 @@ def require_monotonic_revision(file_path: str, metadata: dict, mst: str) -> None
     identity = str(metadata.get("법령ID") or "")
     occupied = _clean_occupied_paths()
     require_path_identity(file_path, identity, occupied)
-    paths = {file_path}
-    if identity:
-        paths.update(path for path, owner in occupied.items() if owner == identity)
-    versions = [(path, head_law_version(path)) for path in paths]
-    for path, version in versions:
-        if version is not None:
-            candidate = (str(metadata.get("공포일자") or "").replace("-", ""),
-                         _as_int(metadata.get("공포번호")), _as_int(mst))
-            if candidate < (version[0], _as_int(version[1]), _as_int(version[2])):
-                raise OlderRevision(f"Law rebuild required: MST {mst} predates published MST {version[2]} at {path}")
-    head = head_law_version(file_path)
-    if head is None:
-        return
-    current = (head[0], _as_int(head[1]), _as_int(head[2]))
-    candidate = (
-        str(metadata.get("공포일자") or "").replace("-", ""),
-        _as_int(metadata.get("공포번호")),
-        _as_int(mst),
-    )
-    if candidate < current:
-        raise OlderRevision(f"Law rebuild required: MST {mst} predates published MST {head[2]} at {file_path}")
+    owned = {path for path, owner in occupied.items() if identity.strip() and owner == identity}
+    if len(owned) > 1:
+        raise PathCollision(f"Ambiguous previous law paths for {file_path}")
+    candidate = revision_order(metadata.get("공포일자", ""), metadata.get("공포번호", ""), mst)
+    for path in owned | {file_path}:
+        version = head_law_version(path)
+        if version is not None and candidate < revision_order(*version):
+            raise OlderRevision(f"Law rebuild required: MST {mst} predates published MST {version[2]} at {path}")
 
 
 def build_commit_msg(law_name: str, law_type: str, mst: str, meta: dict) -> str:
@@ -382,7 +411,7 @@ def import_law_with_history(
         except OlderRevision:
             from core.publication import published
             if not dry_run and not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
-                defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": file_path})
+                defer_revision(KR_DIR.parent, "laws", mst, pending_law_metadata(mst, meta, file_path))
             continue
         except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
@@ -493,6 +522,57 @@ def import_from_api(
 # Cache-based import (offline)
 # ---------------------------------------------------------------------------
 
+class _BatchPaths:
+    """Keep reservations until a successful move releases an occupied path."""
+
+    def __init__(self, entries):
+        self.owners = _occupied_paths()
+        self.titles = {}
+        self.paths = plan_current_law_paths(entries, occupied=self.owners, current_titles=self.titles)
+        for mst, detail in entries:
+            self.owners[self.paths[mst]] = str(detail["metadata"].get("법령ID") or "")
+        self.moved = {}
+        self.released = set()
+
+    def current(self, mst, metadata):
+        identity = str(metadata.get("법령ID") or "")
+        if not identity.strip() or not self.released:
+            return self.paths[mst]
+        if identity in self.moved:
+            return self.moved[identity]
+        planned = self.paths[mst]
+        name, kind = self.titles[identity]
+
+        def owner(path):
+            if path == planned and not (KR_DIR.parent / path).exists():
+                return None
+            return self.owners.get(path)
+        return select_law_path(name, kind, identity, owner)
+
+    def committed(self, mst, metadata, path, previous):
+        identity = str(metadata.get("법령ID") or "")
+        if not identity.strip():
+            return
+        self.released.update(previous)
+        for released in [*previous, self.paths[mst]]:
+            if self.owners.get(released) == identity:
+                self.owners.pop(released)
+        self.owners[path] = identity
+        self.moved[identity] = path
+
+
+def _write_planned_revision(file_path: str, content: str, previous_paths: list[str]) -> None:
+    """Move the previous document only after the final publication and version checks."""
+    target = KR_DIR.parent / file_path
+    for previous in previous_paths:
+        migrate_law_path(KR_DIR.parent, previous, file_path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    except OSError as exc:
+        raise PublicationWriteError(f"Cannot write {file_path}") from exc
+
+
 def import_from_cache(
     law_type_filter: str | None = None,
     limit: int | None = None,
@@ -565,7 +645,7 @@ def import_from_cache(
         x[0],
     ))
 
-    planned_paths = plan_current_law_paths(entries, occupied=_occupied_paths())
+    batch = _BatchPaths(entries)
     from core.publication import published
     require_clean_documents()
     prepared = {}
@@ -573,7 +653,7 @@ def import_from_cache(
         meta = detail["metadata"]
         selected = mst in selected_msts and (not law_type_filter or meta.get("법령구분") == law_type_filter)
         try:
-            prepared[mst] = prepare_revision(mst, meta, planned_paths[mst], selected, lambda detail=detail: law_to_markdown(detail))
+            prepared[mst] = prepare_revision(mst, meta, batch.paths[mst], selected, lambda detail=detail: law_to_markdown(detail))
         except OlderRevision:
             prepared[mst] = None
     if not dry_run:
@@ -610,14 +690,16 @@ def import_from_cache(
         file_path = None
         try:
             law_id = meta.get("법령ID", "")
-            file_path = planned_paths.get(mst) or get_law_path(law_name, law_type, law_id)
-            abs_path = KR_DIR.parent / file_path
+            file_path = batch.current(mst, meta)
             prom_date = format_date(meta.get("공포일자", ""))
 
             key = (str(law_id or ""), str(revision_value(mst)), file_path)
             if key in written:
                 continue
-            complete, content = prepare_revision(mst, meta, file_path, True, lambda: law_to_markdown(detail))
+            previous_paths = []
+            complete, content = prepare_revision(
+                mst, meta, file_path, True, lambda: law_to_markdown(detail), previous_paths=previous_paths,
+            )
             if complete:
                 written.add(key)
                 if not dry_run:
@@ -632,22 +714,22 @@ def import_from_cache(
                 logger.info(f"[DRY-RUN] {file_path}")
                 continue
             written.add(key)
-            abs_path.parent.mkdir(parents=True, exist_ok=True)
-            abs_path.write_text(content, encoding="utf-8")
+            _write_planned_revision(file_path, content, previous_paths)
 
             commit_msg = build_commit_msg(law_name, law_type, mst, meta)
             if not prom_date or len(prom_date) != 10:
                 prom_date = "2000-01-01"
 
-            result = _commit_revision(file_path, commit_msg, prom_date, mst, meta)
+            result = _commit_revision(file_path, commit_msg, prom_date, mst, meta, extra_paths=previous_paths)
             if result:
+                batch.committed(mst, meta, file_path, previous_paths)
                 committed += 1
                 logger.info(f"  [{i}/{len(entries)}] Committed MST={mst} {prom_date} {law_name}")
 
         except OlderRevision:
             from core.publication import published
             if not dry_run and not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
-                defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": file_path})
+                defer_revision(KR_DIR.parent, "laws", mst, pending_law_metadata(mst, meta, file_path))
             continue
         except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.
@@ -793,7 +875,7 @@ def import_from_csv(
     ))
 
     path_entries = [(law["법령MST"], {"metadata": {**law, "법령명한글": law["법령명"], "법령구분": law["법령구분명"]}}) for law in laws]
-    planned_paths = plan_current_law_paths(path_entries, occupied=_occupied_paths())
+    batch = _BatchPaths(path_entries)
     from core.publication import published
     require_clean_documents()
     prepared = {}
@@ -801,7 +883,7 @@ def import_from_csv(
         mst = law["법령MST"]
         selected = not law_type_filter or law["법령구분명"] == law_type_filter
         try:
-            prepared[id(law)] = prepare_revision(law["_original_mst"], law, planned_paths[mst], selected, lambda law=law: build_csv_markdown(law))
+            prepared[id(law)] = prepare_revision(law["_original_mst"], law, batch.paths[mst], selected, lambda law=law: build_csv_markdown(law))
         except OlderRevision:
             prepared[id(law)] = None
     if not dry_run:
@@ -822,13 +904,15 @@ def import_from_csv(
 
         file_path = None
         try:
-            file_path = planned_paths[mst]
-            abs_path = KR_DIR.parent / file_path
+            file_path = batch.current(mst, law)
 
             key = (str(law.get("법령ID") or ""), mst, file_path)
             if key in written:
                 continue
-            complete, content = prepare_revision(law["_original_mst"], law, file_path, True, lambda: build_csv_markdown(law))
+            previous_paths = []
+            complete, content = prepare_revision(
+                law["_original_mst"], law, file_path, True, lambda: build_csv_markdown(law), previous_paths=previous_paths,
+            )
             if complete:
                 written.add(key)
                 if not dry_run:
@@ -842,22 +926,22 @@ def import_from_csv(
                     previewed.add(key)
                 logger.info(f"[DRY-RUN] {file_path}")
                 continue
-            abs_path.parent.mkdir(parents=True, exist_ok=True)
-            abs_path.write_text(content, encoding="utf-8")
+            _write_planned_revision(file_path, content, previous_paths)
 
             commit_msg = build_commit_msg(name, law_type, mst, law)
             date = format_date(law["공포일자"])
             if not date or len(date) != 10:
                 date = "2000-01-01"
 
-            if _commit_revision(file_path, commit_msg, date, mst, law):
+            if _commit_revision(file_path, commit_msg, date, mst, law, extra_paths=previous_paths):
+                batch.committed(mst, law, file_path, previous_paths)
                 committed += 1
                 if law["_original_mst"] != mst:
                     finalize_revision(law["_original_mst"], law)
         except OlderRevision:
             from core.publication import published
             if not dry_run and not published(KR_DIR.parent, "laws", str(law.get("법령ID") or ""), mst):
-                defer_revision(KR_DIR.parent, "laws", mst, {**law, "path": file_path})
+                defer_revision(KR_DIR.parent, "laws", mst, pending_law_metadata(mst, law, file_path))
             continue
         except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, RecoveryStateError):
             raise

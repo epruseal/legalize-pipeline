@@ -31,8 +31,8 @@ def test_qualified_collision_preserves_assignment():
     reset_path_registry()
     assert get_law_path("테스트법 시행규칙", "총리령", "AAA").endswith("시행규칙.md")
     assert get_law_path("테스트법 시행규칙", "부령", "BBB").endswith("시행규칙(부령).md")
-    with pytest.raises(PathCollision):
-        get_law_path("테스트법 시행규칙", "부령", "CCC")
+    assert get_law_path("테스트법 시행규칙", "부령", "CCC").endswith("시행규칙(부령)_CCC.md")
+    assert get_law_path("새법 시행규칙", "부령", "CCC").endswith("테스트법/시행규칙(부령)_CCC.md")
     assert get_law_path("테스트법 시행규칙", "부령", "BBB").endswith("시행규칙(부령).md")
     reset_path_registry()
 
@@ -215,12 +215,11 @@ def test_reset_path_registry():
     assert path == "kr/민법/법률.md"
 
 
-def test_law_path_unknown_id_no_collision():
-    """When law_id is unknown (empty), paths do not collide with each other."""
-    path1 = get_law_path("민법 시행규칙", "총리령", "")
-    path2 = get_law_path("민법 시행규칙", "부령", "")
-    # Both have empty id — treat as same logical law, no collision
-    assert path1 == path2 == "kr/민법/시행규칙.md"
+def test_law_path_unknown_id_cannot_reuse_an_assignment():
+    assert get_law_path("민법 시행규칙", "총리령", "") == "kr/민법/시행규칙.md"
+    for identity in ("", "001111"):
+        with pytest.raises(PathCollision):
+            get_law_path("민법 시행규칙", "부령", identity)
 
 
 def test_law_path_genuine_collision_different_id():
@@ -767,3 +766,19 @@ def test_law_to_markdown_articles_only_passes(sample_law_detail):
     detail = {**sample_law_detail, "addenda": []}
     result = law_to_markdown(detail)
     assert result  # non-empty markdown string
+
+
+@pytest.mark.parametrize("filename", ["법률(법률).md", "법률(법률)_001.md"])
+def test_existing_current_title_wins_over_free_base(filename):
+    path = f"kr/새법/{filename}"
+    meta = {"법령명한글": "새법", "법령구분": "법률", "법령ID": "001"}
+    entries = [("1", {"metadata": {**meta, "법령명한글": "옛법", "공포일자": "20200101"}}),
+               ("2", {"metadata": {**meta, "공포일자": "20240101"}})]
+    assert plan_current_law_paths(entries, occupied={path: "001"}) == {"1": path, "2": path}
+
+
+def test_same_revision_with_conflicting_paths_stops_planning():
+    entries = [("1", _detail("가법", "법률", "003", "20240101", "1")),
+               ("01", _detail("하법", "법률", "003", "20240101", "01"))]
+    with pytest.raises(PathCollision):
+        plan_current_law_paths(entries)
