@@ -227,7 +227,7 @@ def _repeal(commit: _Commit) -> tuple[str, str, bool] | None:
     return values["행정규칙ID"], values["행정규칙일련번호"], explicit
 
 
-def _apply(commit: _Commit, paths: dict, counts: Counter, fields: dict, *, reverse=False):
+def _apply(commit: _Commit, paths: dict, counts: Counter, fields: dict, *, reverse=False, tracked=None):
     changes = reversed(commit.changes) if reverse else commit.changes
     for path, old, new in changes:
         if reverse:
@@ -239,12 +239,16 @@ def _apply(commit: _Commit, paths: dict, counts: Counter, fields: dict, *, rever
         if old != _ZERO:
             identity = _identity(corpus, fields[old])
             counts[(corpus, identity)] -= 1
+            if tracked is not None and corpus == "admrules" and identity in tracked:
+                tracked[identity].remove(path)
         if new == _ZERO:
             paths.pop(path, None)
         else:
             paths[path] = new
             identity = _identity(corpus, fields[new])
             counts[(corpus, identity)] += 1
+            if tracked is not None and corpus == "admrules" and identity in tracked:
+                tracked[identity].add(path)
 
 
 def _record(commit, fields, records, result_counts, parent_counts, parent_trees, deleted_identity=None, originals=None, repeal_sources=None):
@@ -315,6 +319,8 @@ def _publications(repo: str, tip: str) -> _State:
         if repeal:
             for oid in [commit.oid, *commit.parents]:
                 needed[oid].add(("admrules", repeal[0]))
+    # Track only identities requested by the first traversal. Leave unmarked histories alone.
+    tracked = {identity: set() for keys in needed.values() for _, identity in keys} if needed else None
     saved_counts = {}
     parent_paths = {}
     paths, counts, records = {}, Counter(), set()
@@ -324,18 +330,18 @@ def _publications(repo: str, tip: str) -> _State:
         oid, leave = stack.pop()
         commit = commits[oid]
         if leave:
-            _apply(commit, paths, counts, fields, reverse=True)
+            _apply(commit, paths, counts, fields, reverse=True, tracked=tracked)
             continue
-        _apply(commit, paths, counts, fields)
+        _apply(commit, paths, counts, fields, tracked=tracked)
         saved_counts[oid] = {key: counts[key] for key in needed.get(oid, ())}
-        parent_paths[oid] = {identity: {path for path, blob in paths.items()
-                                      if _corpus(path) == "admrules"
-                                      and _identity("admrules", fields[blob]) == identity}
-                             for corpus, identity in needed.get(oid, ())}
+        if tracked is not None and oid in needed:
+            # Each parent keeps its own paths after the traversal reverses its changes.
+            parent_paths[oid] = {identity: tracked[identity].copy() for _, identity in needed[oid]}
         if oid == tip:
             head_paths, head_counts = dict(paths), counts.copy()
         stack.append((oid, True))
         stack.extend((child, False) for child in children[oid])
+    del tracked
     deleted = {}
     stack = [(oid, False) for oid in children[""]]
     while stack:
