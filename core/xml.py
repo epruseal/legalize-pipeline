@@ -59,7 +59,7 @@ def _warn_removed_nul(count: int, context: str) -> None:
 
 
 def fromstring_without_nul(raw: bytes | str, *, context: str) -> ElementTree.Element:
-    """Remove NUL from a copy of the XML and parse the copy.
+    """Remove NUL from a copy of the XML. Parse the copy.
 
     This function does not repair entities. The caller keeps ``raw``
     unchanged. The function logs a warning only when the parse succeeds
@@ -76,14 +76,14 @@ def fromstring_without_nul(raw: bytes | str, *, context: str) -> ElementTree.Ele
 def parse_xml(
     raw: bytes | str, *, context: str = "XML", strip_nul: bool = False
 ) -> tuple[ElementTree.Element, bytes]:
-    """Parse XML and repair law.go.kr's occasional undefined entities.
+    """Parse XML. Retry with repaired entities if law.go.kr supplies undefined entities.
 
-    You can store the returned bytes. They are the input, or the input with
-    only the undefined entities repaired. With ``strip_nul=True``, the
-    function removes NUL only from the bytes that it gives to the parser.
-    The returned bytes can still hold NUL. Read them again with
-    ``strip_nul=True`` or ``fromstring_without_nul``. Each successful parse
-    that removes NUL logs a warning.
+    You can store the returned bytes. The function returns the input bytes
+    unless it repairs undefined entities. In that case, it returns the
+    repaired bytes. With ``strip_nul=True``, the function removes NUL only
+    from the parser input. The returned bytes can still hold NUL.
+    Read them again with ``strip_nul=True`` or ``fromstring_without_nul``.
+    Each successful parse that removes NUL logs a warning.
     """
     if isinstance(raw, str):
         raw = raw.encode("utf-8")
