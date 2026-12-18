@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -159,7 +160,10 @@ def locked_key(root: Path, key: str) -> Iterator[Path]:
         try:
             for leftover in directory.glob(".*.tmp-*"):
                 with contextlib.suppress(FileNotFoundError):
-                    leftover.unlink()
+                    if leftover.name.startswith(".kordoc.tmp-") and not leftover.is_symlink() and leftover.is_dir():
+                        shutil.rmtree(leftover)
+                    else:
+                        leftover.unlink()
             yield directory
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
@@ -816,15 +820,16 @@ def _run_kordoc(kordoc: str, source: Path, directory: Path, timeout: float,
     A worker converts first. When it does not report success with an output file, the
     per-file command runs and decides the result, so failure reasons stay the per-file reasons.
     """
-    fd, output = tempfile.mkstemp(dir=directory, prefix=".converted.md.tmp-", suffix=".md")
-    os.close(fd)
-    os.unlink(output)
-    try:
-        if worker is not None and worker.convert(source, output, timeout) and os.path.exists(output):
-            return _read_kordoc_output(output)
-        _remove(Path(output))
+    if worker is not None:
+        with tempfile.TemporaryDirectory(dir=directory, prefix=".kordoc.tmp-") as stage:
+            output = Path(stage) / (Path(stage).name + ".md")
+            if worker.convert(source, str(output), timeout) and output.exists():
+                return _read_kordoc_output(output, directory)
+    # A failed worker can leave partial images. Never reuse its staging directory.
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".kordoc.tmp-") as stage:
+        output = Path(stage) / (Path(stage).name + ".md")
         try:
-            completed = subprocess.run([kordoc, "--no-ocr", "-o", output, str(source)],
+            completed = subprocess.run([kordoc, "--no-ocr", "-o", str(output), str(source)],
                                        capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return "failed", "timeout"
@@ -834,25 +839,52 @@ def _run_kordoc(kordoc: str, source: Path, directory: Path, timeout: float,
             if b"UNSUPPORTED_FORMAT" in completed.stdout or b"UNSUPPORTED_FORMAT" in completed.stderr:
                 return "failed", "unsupported_format"
             return "failed", "converter_error"
-        return _read_kordoc_output(output)
-    finally:
-        _remove(Path(output))
+        return _read_kordoc_output(output, directory)
 
 
-def _read_kordoc_output(output: str) -> tuple[str, str]:
+def _image_digest(folder: Path) -> str:
+    # kordoc writes a flat bundle of image files and a manifest.
+    files = [(path.name, hashlib.sha256(path.read_bytes()).hexdigest()) for path in sorted(folder.iterdir())]
+    return hashlib.sha256(json.dumps(files, separators=(",", ":")).encode()).hexdigest()
+
+
+def _read_kordoc_output(output: Path, directory: Path) -> tuple[str, str]:
     try:
-        raw = Path(output).read_bytes()
+        raw = output.read_bytes()
     except FileNotFoundError:
         return "failed", "converter_error"
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return "failed", "converter_error"
+    images = output.parent / "images" / output.stem
+    target = None
+    if images.is_dir():
+        digest = _image_digest(images)
+        target = directory / "images" / digest
+        # Match only the two link forms that kordoc emits for this invocation.
+        prefix = re.escape(f"images/{output.stem}/")
+        link = re.compile(r'(!\[image\]\(|<img\b[^>]*?\ssrc=")' + prefix + r'(image_[\w.-]+)(?=[)"])')
+
+        def stable_link(match: re.Match[str]) -> str:
+            name = match[2]
+            if not (images / name).is_file():
+                return match[0]
+            return f"{match[1]}images/{digest}/{name}"
+
+        text = link.sub(stable_link, text)
     markdown = normalize_converted(text)
     if markdown == "":
         return "failed", "empty_output"
     if len(markdown.encode("utf-8")) > MAX_CONVERTED_BYTES:
         return "failed", "output_too_large"
+    if target is not None:
+        # The key lock serializes publication. Never overwrite a previous generation.
+        target.parent.mkdir(exist_ok=True)
+        if not target.exists():
+            images.rename(target)
+        elif _image_digest(target) != target.name:
+            return "failed", "converter_error"
     return "ok", markdown
 
 

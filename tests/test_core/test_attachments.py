@@ -163,6 +163,8 @@ def test_dump_record_format():
 def test_lock_removes_leftover_temporary_files(tmp_path):
     directory = att.key_dir(tmp_path, "123")
     directory.mkdir(parents=True)
+    (directory / ".kordoc.tmp-stale").mkdir()
+    (directory / ".kordoc.tmp-stale" / "output.md").write_text("partial")
     (directory / ".meta.json.tmp-abc").write_text("x")
     (directory / ".converted.md.tmp-1.md").write_text("x")
     (directory / "meta.json").write_text("{}")
@@ -883,7 +885,7 @@ def test_convert_success_normalizes_and_records(attachment_store, kordoc, monkey
     assert record["sha256"] == hashlib.sha256((directory / "converted.md").read_bytes()).hexdigest()
     call = kordoc.log.read_text().split()
     assert call[:2] == ["--no-ocr", "-o"]
-    assert Path(call[2]).parent == directory and Path(call[2]).name.startswith(".converted.md.tmp-")
+    assert Path(call[2]).parent.parent == directory and not Path(call[2]).parent.exists()
     assert call[3] == str(directory / "file.bin")
     assert sorted(p.name for p in directory.iterdir()) == [".lock", "convert.json", "converted.md", "file.bin", "meta.json"]
 
@@ -1062,6 +1064,131 @@ def test_preparation_uses_one_worker_and_closes_it(attachment_store, kordoc, mon
     assert (attachment_store.dir("81") / "converted.md").read_text() == "81\n"
     assert _worker_log(kordoc) == ["worker-start", "worker", "worker"]
     assert len(workers) == 1 and workers[0]._process is None
+
+
+def test_real_kordoc_image_links_are_repeatable(attachment_store, monkeypatch):
+    from base64 import b64decode
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    kordoc = os.environ.get("KORDOC_BIN") or str(Path.home() / ".local/lib/kordoc/node_modules/.bin/kordoc")
+    if not Path(kordoc).exists():
+        pytest.skip("kordoc is not installed")
+    body = "별표 본문 images/.converted.md.tmp-abc/image_001.png"
+    image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aB7sAAAAASUVORK5CYII=")
+    source = BytesIO()
+    with ZipFile(source, "w") as doc:
+        doc.writestr("[Content_Types].xml", '''<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+            <Override PartName="/word/document.xml"
+            ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>''')
+        doc.writestr("word/document.xml", f'''<w:document
+            xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <w:body><w:p><w:r><w:t>{body}</w:t></w:r></w:p>
+            <w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>''')
+        doc.writestr("word/_rels/document.xml.rels", '''<Relationships
+            xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+            Target="media/image1.png"/></Relationships>''')
+        doc.writestr("word/media/image1.png", image)
+    results = []
+    version = att.kordoc_version(kordoc)
+    with att.KordocWorker(kordoc) as worker:
+        for key, engine in (("71", None), ("72", worker)):
+            attachment_store.fetched(key, source.getvalue(), "zip")
+            if engine:
+                monkeypatch.setattr(att.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected fallback"))
+            assert att.convert_key(attachment_store.root, key, kordoc=kordoc, converter=f"kordoc {version}",
+                                   worker=engine) == "converted"
+            directory = attachment_store.dir(key)
+            markdown = (directory / "converted.md").read_bytes()
+            bundle, = (directory / "images").iterdir()
+            assert markdown.decode().split() == f"{body} ![image](images/{bundle.name}/image_001.png)".split()
+            assert (bundle / "image_001.png").read_bytes() == image
+            results.append((markdown, (directory / "convert.json").read_bytes()))
+    assert results[0] == results[1]
+
+
+def test_image_generations_survive_interruption(attachment_store, monkeypatch):
+    store = attachment_store
+    store.fetched("72")
+    directory = store.dir("72")
+    literal = ('본문 images/.converted.md.tmp-abc/image_001.png\n```\n![image](images/.kordoc.tmp-demo/image_001.png)\n'
+               '```\n![image](https://example.org/image_001.png)\n[링크](images/other/image_001.png)\n')
+    pictures = [b"one", b"two"]
+
+    class Worker:
+        def convert(self, source, output, timeout):
+            path = Path(output)
+            folder = path.parent / "images" / path.stem
+            folder.mkdir(parents=True)
+            links = []
+            for i, data in enumerate(pictures):
+                image = folder / f"image_{i}.png"
+                image.write_bytes(data)
+                links.append(f'<img alt="그림" src="{image.relative_to(path.parent)}">')
+            path.write_text(literal + "\n".join(links))
+            return True
+
+    def convert():
+        return att.convert_key(store.root, "72", kordoc="unused", converter="kordoc x", worker=Worker())
+
+    assert convert() == "converted"
+    old, = (directory / "images").iterdir()
+    markdown = directory / "converted.md"
+    before = markdown.read_text()
+    assert before == literal + ''.join(f'<img alt="그림" src="images/{old.name}/image_{i}.png">\n' for i in range(2))
+    (directory / "convert.json").unlink()  # Force another conversion of the same source.
+    pictures[:] = [b"new"]
+    with monkeypatch.context() as m:
+        def interrupt(path, content):
+            assert path == markdown
+            raise InterruptedError
+        m.setattr(att, "_replace_file", interrupt)
+        with pytest.raises(InterruptedError):
+            convert()
+    assert markdown.read_text() == before
+    assert [p.read_bytes() for p in sorted(old.iterdir())] == [b"one", b"two"]
+    assert convert() == "converted"
+    new, = set((directory / "images").iterdir()) - {old}
+    assert markdown.read_text() == literal + f'<img alt="그림" src="images/{new.name}/image_0.png">\n'
+    assert [p.read_bytes() for p in new.iterdir()] == [b"new"]
+    assert not list(directory.glob(".*.tmp-*"))
+
+
+def test_partial_worker_images_do_not_reach_fallback(attachment_store, kordoc):
+    class PartialWorker:
+        def convert(self, source, output, timeout):
+            path = Path(output)
+            folder = path.parent / "images" / path.stem
+            folder.mkdir(parents=True)
+            (folder / "image_001.png").write_bytes(b"partial")
+            path.write_text("partial")
+            return False
+
+    assert _convert(attachment_store, "74", b"no_output", kordoc, worker=PartialWorker()) == "failed"
+    directory = attachment_store.dir("74")
+    assert not (directory / "converted.md").exists()
+    assert not (directory / "images").exists()
+    assert not list(directory.glob(".*.tmp-*"))
+
+
+def test_same_key_converts_once_under_contention(attachment_store, kordoc):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    attachment_store.fetched("73", b"MODE:ok\ncontent")
+    ready = Barrier(2)
+
+    def convert():
+        ready.wait(timeout=5)
+        return att.convert_key(attachment_store.root, "73", kordoc=str(kordoc), converter="kordoc x")
+
+    with ThreadPoolExecutor(2) as pool:
+        results = [pool.submit(convert) for _ in range(2)]
+        assert sorted(f.result() for f in results) == ["converted", "skipped"]
+    assert _worker_log(kordoc) == ["per-file"]
 
 
 def test_real_kordoc_worker_when_available(attachment_store):
