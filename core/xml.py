@@ -11,15 +11,30 @@ _UNDEFINED_ENTITY = re.compile(
 )
 
 
+# Comments and processing instructions can contain literal CDATA markers.
+_XML_SECTIONS = re.compile(
+    r"<!--.*?(?:-->|\Z)|<\?.*?(?:\?>|\Z)|(?P<cdata><!\[CDATA\[.*?(?:\]\]>|\Z))",
+    re.DOTALL,
+)
+
+
 def repair_undefined_entities(raw: bytes | str) -> bytes:
-    """Escape bare/unknown ampersands without changing valid XML entities."""
+    """Escape bare or unknown ampersands outside CDATA. Keep valid XML references."""
     if isinstance(raw, str):
         raw = raw.encode("utf-8")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return raw
-    repaired = _UNDEFINED_ENTITY.sub("&amp;", text)
+    parts = []
+    start = 0
+    for section in _XML_SECTIONS.finditer(text):
+        if section.lastgroup == "cdata":
+            parts.append(_UNDEFINED_ENTITY.sub("&amp;", text[start:section.start()]))
+            parts.append(section.group())
+            start = section.end()
+    parts.append(_UNDEFINED_ENTITY.sub("&amp;", text[start:]))
+    repaired = "".join(parts)
     return repaired.encode("utf-8") if repaired != text else raw
 
 
