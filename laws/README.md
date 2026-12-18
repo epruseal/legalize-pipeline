@@ -155,6 +155,9 @@ update는 이미 게시한 판을 다시 렌더링하지 않으므로 게시 뒤
 
 ### 메타데이터 재생성
 
+HEAD가 있으면 저장 전에 작업 파일을 Git과 대조합니다. 자동 생성 시 같은 바이트 전체를 UTF-8로 검사합니다.
+본문은 보관하지 않고 YAML 부분과 오류 상태만 남깁니다. 원본과 장부 검증 후 경로 순으로 YAML을 해석합니다.
+
 ```bash
 # kr/ 아래 모든 .md 파일 스캔 → metadata.json + stats.json
 python -m laws.generate_metadata

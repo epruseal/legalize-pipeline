@@ -1,5 +1,7 @@
 """Tests for ordinances/import_ordinances.py."""
 
+from pathlib import Path
+
 import pytest
 
 from ordinances import import_ordinances
@@ -256,3 +258,177 @@ def test_history_key_mismatch_rejects_revision_and_keeps_valid_sibling(tmp_path,
     publications = list(repo.rglob("본문.md"))
     assert len(publications) == 1
     assert "자치법규일련번호: '12346'" in publications[0].read_text()
+
+
+def test_import_body_lifetimes_and_publication(tmp_path, monkeypatch):
+    def tracked(base):
+        class Body(base):
+            live = peak = 0
+
+            def __new__(cls, value):
+                obj = super().__new__(cls, value)
+                cls.live += 1
+                cls.peak = max(cls.live, cls.peak)
+                return obj
+
+            def __del__(self):
+                type(self).live -= 1
+
+        return Body
+
+    Raw, Markdown, Source = tracked(bytes), tracked(str), tracked(str)
+    rendered = []
+    published = []
+
+    def detail(key, *, historical):
+        assert historical
+        xml = SAMPLE_XML.replace("12345", key).replace("2000111", key)
+        if int(key) % 2:
+            xml = xml.replace("일부개정", "폐지")
+        return Raw(xml.encode())
+
+    parse = import_ordinances.parse_ordinance_xml
+
+    def parse_with_errors(raw):
+        result = parse(raw)
+        result["source_errors"] = ["test"]
+        return result
+
+    def render(raw, *, use_registry):
+        assert use_registry
+        key = parse(raw)["metadata"]["자치법규일련번호"]
+        rendered.append(key)
+        return f"{key}.md", Markdown(f"본문\r\n{key}\n")
+
+    def commit(repo, path, msg, date, identity, serial, **kwargs):
+        assert (repo / path).read_bytes() == f"본문\r\n{serial}\n".encode()
+        published.append(serial)
+        return True
+
+    def delete(repo, path, msg, date, serial, **kwargs):
+        assert kwargs["preserve_message"] and msg.endswith(f"\n\n원문\r\n{serial}")
+        published.append(serial)
+        return True
+
+    monkeypatch.setattr(import_ordinances.cache, "get_detail", detail)
+    monkeypatch.setattr(import_ordinances, "parse_ordinance_xml", parse_with_errors)
+    monkeypatch.setattr(
+        import_ordinances,
+        "source_fields_to_markdown",
+        lambda d: Source("원문\r\n" + d["metadata"]["자치법규일련번호"]),
+    )
+    monkeypatch.setattr(import_ordinances, "xml_to_markdown", render)
+    monkeypatch.setattr(import_ordinances, "commit_ordinance", commit)
+    monkeypatch.setattr(import_ordinances, "commit_ordinance_deletion", delete)
+    peaks = []
+    for size in (12, 48):
+        rendered.clear()
+        published.clear()
+        Raw.peak = Markdown.peak = Source.peak = 0
+        keys = [str(n) for n in range(1, size + 1)]
+        counters = import_ordinances.import_from_cache(tmp_path / str(size), commit=True, serials=keys[::-1])
+        assert counters == dict(written=size // 2, committed=size, deleted=0, skipped=0, errors=0)
+        assert rendered == sorted(keys)
+        assert published == keys
+        peaks.append((Raw.peak, Markdown.peak, Source.peak))
+        print(size, peaks[-1])
+    assert peaks[0] == peaks[1]
+
+
+@pytest.mark.parametrize("stage", ["write", "read", "source", "attachment"])
+def test_staging_failure_keeps_old_path(tmp_path, monkeypatch, stage):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    old = repo / "본문.md"
+    original = "---\n자치법규ID: 2000111\n---\n기존".encode()
+    old.write_bytes(original)
+    xml = SAMPLE_XML
+    if stage == "source":
+        xml = xml.replace("일부개정", "폐지").replace("</자치법규>", SAMPLE_XML[SAMPLE_XML.index("<조문단위>") :])
+    monkeypatch.setattr(
+        import_ordinances.cache, "get_detail", lambda key, **kw: xml.replace("12345", key).encode()
+    )
+    read = Path.read_bytes
+    write = Path.write_bytes
+    render = import_ordinances.xml_to_markdown
+
+    def fail_write(path, data):
+        if stage == "write" and path.parent.name.startswith(".ordinance-import-"):
+            raise OSError("staging")
+        return write(path, data)
+
+    def fail_read(path):
+        data = read(path)
+        if path.parent.name.startswith(".ordinance-import-"):
+            if (stage == "read" and data.startswith(b"---")) or (stage == "source" and path.suffix == ".source"):
+                raise OSError("staging")
+        return data
+
+    def fail_render(raw, **kwargs):
+        if stage == "attachment" and "<자치법규일련번호>2<" in raw.decode():
+            raise import_ordinances.AttachmentCacheError("staging")
+        return render(raw, **kwargs)
+
+    monkeypatch.setattr(Path, "write_bytes", fail_write)
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    monkeypatch.setattr(import_ordinances, "xml_to_markdown", fail_render)
+    with pytest.raises(
+        import_ordinances.AttachmentCacheError if stage == "attachment" else OSError, match="staging"
+    ):
+        import_ordinances.import_from_cache(repo, serials=["1", "2"], commit=True)
+    assert list(repo.iterdir()) == [old]
+    assert old.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [repo]
+
+
+def test_import_continues_after_record_errors(tmp_path, monkeypatch):
+    def detail(key, **kwargs):
+        return SAMPLE_XML.replace("12345", key).encode()
+
+    parse = import_ordinances.parse_ordinance_xml
+
+    def parse_one(raw):
+        if "<자치법규일련번호>1<" in raw.decode():
+            raise import_ordinances.UnsupportedOrdinanceType("test")
+        return parse(raw)
+
+    def render(raw, **kwargs):
+        key = parse(raw)["metadata"]["자치법규일련번호"]
+        if key == "2":
+            raise ValueError("render")
+        return key, "본문"
+
+    write = import_ordinances.atomic_write_text
+
+    def publish(path, body):
+        if path.name == "3":
+            raise OSError("publish")
+        write(path, body)
+
+    monkeypatch.setattr(import_ordinances.cache, "get_detail", detail)
+    monkeypatch.setattr(import_ordinances, "parse_ordinance_xml", parse_one)
+    monkeypatch.setattr(import_ordinances, "xml_to_markdown", render)
+    monkeypatch.setattr(import_ordinances, "atomic_write_text", publish)
+    counts = import_ordinances.import_from_cache(tmp_path, serials=list("1234"))
+    assert counts == dict(written=1, deleted=0, committed=0, skipped=1, errors=2)
+    assert (tmp_path / "4").read_bytes() == "본문".encode()
+
+
+def test_equal_priority_replacement_drops_previous_source(tmp_path, monkeypatch):
+    clean = SAMPLE_XML.replace("일부개정", "폐지")
+    damaged = clean.replace("</자치법규>", clean[clean.index("<조문단위>") :])
+    records = iter([damaged.encode(), clean.encode()])
+    messages = []
+
+    def delete(repo, path, msg, date, serial, **kwargs):
+        messages.append((msg, kwargs["preserve_message"]))
+        return True
+
+    monkeypatch.setattr(import_ordinances.cache, "get_detail", lambda key, **kw: next(records))
+    monkeypatch.setattr(import_ordinances, "commit_ordinance_deletion", delete)
+    repo = tmp_path / "repo"
+    counts = import_ordinances.import_from_cache(repo, serials=["12345", "12345"], commit=True)
+    assert counts["committed"] == 1
+    meta = import_ordinances.parse_ordinance_xml(clean)["metadata"]
+    assert messages == [(import_ordinances.build_commit_msg(meta), False)]
+    assert list(tmp_path.iterdir()) == [repo]

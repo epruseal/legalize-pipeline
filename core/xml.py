@@ -11,15 +11,39 @@ _UNDEFINED_ENTITY = re.compile(
 )
 
 
+def _section_pattern(start: str, end: str) -> str:
+    # Match the parser's NUL-free delimiters without moving the original bytes.
+    opening = r"\x00*".join(map(re.escape, start))
+    closing = r"\x00*".join(map(re.escape, end))
+    return rf"{opening}.*?(?:{closing}|\Z)"
+
+
+# Comments and processing instructions can contain literal CDATA markers.
+_XML_SECTIONS = re.compile(
+    _section_pattern("<!--", "-->")
+    + "|" + _section_pattern("<?", "?>")
+    + "|(?P<cdata>" + _section_pattern("<![CDATA[", "]]>") + ")",
+    re.DOTALL,
+)
+
+
 def repair_undefined_entities(raw: bytes | str) -> bytes:
-    """Escape bare/unknown ampersands without changing valid XML entities."""
+    """Escape bare or unknown ampersands outside CDATA. Keep valid XML references."""
     if isinstance(raw, str):
         raw = raw.encode("utf-8")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return raw
-    repaired = _UNDEFINED_ENTITY.sub("&amp;", text)
+    parts = []
+    start = 0
+    for section in _XML_SECTIONS.finditer(text):
+        if section.lastgroup == "cdata":
+            parts.append(_UNDEFINED_ENTITY.sub("&amp;", text[start:section.start()]))
+            parts.append(section.group())
+            start = section.end()
+    parts.append(_UNDEFINED_ENTITY.sub("&amp;", text[start:]))
+    repaired = "".join(parts)
     return repaired.encode("utf-8") if repaired != text else raw
 
 
@@ -35,7 +59,7 @@ def _warn_removed_nul(count: int, context: str) -> None:
 
 
 def fromstring_without_nul(raw: bytes | str, *, context: str) -> ElementTree.Element:
-    """Remove NUL from a copy of the XML and parse the copy.
+    """Remove NUL from a copy of the XML. Parse the copy.
 
     This function does not repair entities. The caller keeps ``raw``
     unchanged. The function logs a warning only when the parse succeeds
@@ -52,14 +76,14 @@ def fromstring_without_nul(raw: bytes | str, *, context: str) -> ElementTree.Ele
 def parse_xml(
     raw: bytes | str, *, context: str = "XML", strip_nul: bool = False
 ) -> tuple[ElementTree.Element, bytes]:
-    """Parse XML and repair law.go.kr's occasional undefined entities.
+    """Parse XML. Retry with repaired entities if law.go.kr supplies undefined entities.
 
-    You can store the returned bytes. They are the input, or the input with
-    only the undefined entities repaired. With ``strip_nul=True``, the
-    function removes NUL only from the bytes that it gives to the parser.
-    The returned bytes can still hold NUL. Read them again with
-    ``strip_nul=True`` or ``fromstring_without_nul``. Each successful parse
-    that removes NUL logs a warning.
+    You can store the returned bytes. The function returns the input bytes
+    unless it repairs undefined entities. In that case, it returns the
+    repaired bytes. With ``strip_nul=True``, the function removes NUL only
+    from the parser input. The returned bytes can still hold NUL.
+    Read them again with ``strip_nul=True`` or ``fromstring_without_nul``.
+    Each successful parse that removes NUL logs a warning.
     """
     if isinstance(raw, str):
         raw = raw.encode("utf-8")

@@ -6,7 +6,13 @@ import argparse
 import json
 import math
 import os
+import sys
 from pathlib import Path
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core.atomic_io import atomic_write_text
 
 
 SUBDIRS = ("detail", "history", "precedent", "images", "admrule", "ordinance")
@@ -34,9 +40,7 @@ def regressions(
 
 def write_json(path: Path, payload: dict[str, int]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
 def validate_and_update(cache_dir: Path, output: Path) -> dict[str, int]:

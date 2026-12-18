@@ -13,6 +13,48 @@ def test_repair_undefined_entities_preserves_valid_entities():
     assert repaired == b"<root>A &amp; B &amp; C &#35; &#x23;</root>"
 
 
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_parse_xml_keeps_cdata_without_repair(as_bytes, caplog):
+    xml = "<root><![CDATA[한글 & &nbsp; &amp;]]></root>"
+    raw = xml.encode() if as_bytes else xml
+    assert repair_undefined_entities(raw) == xml.encode()
+    root, returned = parse_xml(raw)
+    assert root.text == "한글 & &nbsp; &amp;"
+    assert returned == xml.encode()
+    assert _xml_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_parse_xml_repairs_only_outside_cdata(as_bytes):
+    sections = "<![CDATA[한글 &\n&nbsp;]]><![CDATA[]]><![CDATA[&amp;]]>"
+    valid = "&amp;&lt;&gt;&apos;&quot;&#35;&#x23;"
+    xml = f'<r a="A & B">&bad;{sections}&{valid}<![CDATA[&end;]]>&</r>'
+    expected = f'<r a="A &amp; B">&amp;bad;{sections}&amp;{valid}<![CDATA[&end;]]>&amp;</r>'
+    raw = xml.encode() if as_bytes else xml
+    assert repair_undefined_entities(raw) == expected.encode()
+    root, returned = parse_xml(raw)
+    assert returned == expected.encode()
+    assert root.get("a") == "A & B"
+    assert root.text == "&bad;한글 &\n&nbsp;&amp;&&<>'\"##&end;&"
+
+
+@pytest.mark.parametrize("marker", [b"<!-- <![CDATA[ -->", b"<?test <![CDATA[ ?>"])
+def test_parse_xml_ignores_false_cdata_start(marker):
+    root, returned = parse_xml(b"<r>" + marker + b"&bad;<![CDATA[&]]></r>")
+    assert returned == b"<r>" + marker + b"&amp;bad;<![CDATA[&]]></r>"
+    assert root.text == "&bad;&"
+
+
+def test_unclosed_cdata_preserves_tail_and_first_error():
+    raw = b"<r>&bad;<![CDATA[&more; &"
+    assert repair_undefined_entities(raw) == b"<r>&amp;bad;<![CDATA[&more; &"
+    with pytest.raises(ElementTree.ParseError) as first:
+        ElementTree.fromstring(raw)
+    with pytest.raises(ElementTree.ParseError) as raised:
+        parse_xml(raw)
+    assert str(raised.value) == str(first.value)
+
+
 def test_parse_xml_returns_repaired_bytes():
     root, raw = parse_xml(b"<root>A & B</root>", context="test")
     assert root.text == "A & B"
@@ -82,17 +124,27 @@ def test_parse_xml_strip_nul_does_not_repair_cdata_entity_text(caplog):
 
 
 def test_parse_xml_strip_nul_repairs_entity_and_keeps_nul(caplog):
-    raw = b"<root>A & B<c><![CDATA[x\x00]]></c></root>"
+    raw = b"<root>A & B<c><![CDATA[x&nbsp;\x00]]></c></root>"
     with caplog.at_level(logging.WARNING, logger="core.xml"):
         root, returned = parse_xml(raw, context="fixture", strip_nul=True)
-    assert "".join(root.itertext()) == "A & Bx"
-    assert returned == repair_undefined_entities(raw)
+    assert "".join(root.itertext()) == "A & Bx&nbsp;"
+    assert returned == b"<root>A &amp; B<c><![CDATA[x&nbsp;\x00]]></c></root>"
     assert returned != raw
     assert returned.count(b"\x00") == raw.count(b"\x00") == 1
-    assert sorted(_xml_warnings(caplog)) == [
-        "Removed 1 NUL character(s) from fixture before parsing",
+    assert _xml_warnings(caplog) == [
         "Repaired undefined XML entity in fixture",
+        "Removed 1 NUL character(s) from fixture before parsing",
     ]
+
+
+@pytest.mark.parametrize("section", [b"<![CD\x00ATA[&x;]]>", b"<![CDATA[&x;]]\x00>"])
+def test_parse_xml_strip_nul_recognizes_cdata_boundaries(section):
+    raw = b"<r>" + section + b"&bad;</r>"
+    with pytest.raises(ElementTree.ParseError):
+        parse_xml(raw, strip_nul=False)
+    root, returned = parse_xml(raw, strip_nul=True)
+    assert root.text == "&x;&bad;"
+    assert returned == b"<r>" + section + b"&amp;bad;</r>"
 
 
 def test_parse_xml_strip_nul_keeps_other_defects(caplog):
@@ -123,12 +175,25 @@ def test_fromstring_without_nul(caplog):
     assert _xml_warnings(caplog) == ["Removed 3 NUL character(s) from fixture before parsing"]
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="core.xml"):
-        with pytest.raises(ElementTree.ParseError):
-            fromstring_without_nul(b"<root>A & B\x00</root>", context="fixture")
-        with pytest.raises(ElementTree.ParseError):
-            fromstring_without_nul("<root>A & B\x00</root>", context="fixture")
-    assert _xml_warnings(caplog) == []
-    with caplog.at_level(logging.WARNING, logger="core.xml"):
         root = fromstring_without_nul("<root>A\x00</root>", context="fixture")
     assert root.text == "A"
     assert _xml_warnings(caplog) == ["Removed 1 NUL character(s) from fixture before parsing"]
+
+
+@pytest.mark.parametrize("raw", [b"<root>A\x00 & B</root>", "<root>A\x00 & B</root>"])
+def test_fromstring_without_nul_reports_cleaned_error(raw, caplog):
+    from core.xml import fromstring_without_nul
+
+    data = raw.encode("utf-8") if isinstance(raw, str) else raw
+    with pytest.raises(ElementTree.ParseError) as original:
+        ElementTree.fromstring(raw)
+    with pytest.raises(ElementTree.ParseError) as cleaned:
+        ElementTree.fromstring(data.replace(b"\x00", b""))
+    assert original.value.position != cleaned.value.position
+
+    with caplog.at_level(logging.WARNING, logger="core.xml"):
+        with pytest.raises(ElementTree.ParseError) as raised:
+            fromstring_without_nul(raw, context="fixture")
+    assert str(raised.value) == str(cleaned.value)
+    assert raised.value.position == cleaned.value.position
+    assert _xml_warnings(caplog) == []

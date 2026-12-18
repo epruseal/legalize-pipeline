@@ -10,7 +10,7 @@ from core.attachments import PreparationOptions, add_preparation_arguments, appl
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from core.github_actions import report_partial_fetch
 
-from . import cache, deferred_revisions
+from . import cache, deferred_revisions, detail_failure_allowlist
 from .config import CONCURRENT_WORKERS, ORDINANCE_REPO
 from .converter import UnsupportedOrdinanceType, parse_ordinance_xml, require_storage_type
 from .fetch_cache import fetch_all_current, fetch_details, fetch_history_for_entries
@@ -24,6 +24,15 @@ def _date_range(days: int) -> str:
     today = datetime.now()
     since = today - timedelta(days=days)
     return f"{since:%Y%m%d}~{today:%Y%m%d}"
+
+
+def _listed_missing_detail(entry: dict) -> bool:
+    serial = str(entry.get("자치법규일련번호", ""))
+    return bool(serial) and (
+        detail_failure_allowlist.is_listed(serial)
+        and serial not in deferred_revisions.load_entries()
+        and cache.get_detail(serial, historical=True) is None
+    )
 
 
 def _current_serials(entries: list[dict], limit: int | None = None) -> list[str]:
@@ -119,6 +128,8 @@ def run(
     entries = fetch_history_for_entries(current_entries, types) if current_entries else []
     if not entries:
         entries = current_entries
+    # Filter rows before an ID fallback can share a key with a listed serial.
+    entries = [entry for entry in entries if not _listed_missing_detail(entry)]
     pending = []
     if commit and limit is None and not (types or org or sborg):
         committed_serials, _ = _committed_metadata(repo)

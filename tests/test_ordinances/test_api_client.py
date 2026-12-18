@@ -250,7 +250,7 @@ def test_get_ordinance_detail_caches_entity_repair_with_nul(tmp_path, monkeypatc
     assert cached == repair_undefined_entities(response)
     assert cached != response
     assert cached.count(b"\x00") == response.count(b"\x00") == 3
-    assert sorted(_xml_warnings(caplog)) == [
-        "Removed 3 NUL character(s) from ordin detail ID=2000159 MST=480037 before parsing",
+    assert _xml_warnings(caplog) == [
         "Repaired undefined XML entity in ordin detail ID=2000159 MST=480037",
+        "Removed 3 NUL character(s) from ordin detail ID=2000159 MST=480037 before parsing",
     ]
