@@ -1,5 +1,8 @@
 import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 
 import pytest
@@ -48,3 +51,9 @@ def test_failed_replace_preserves_report(tmp_path, monkeypatch, write, value):
 
     assert target.read_bytes() == b"previous"
     assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("script", ["baseline.py", "pack.py"])
+def test_direct_script_imports(script, tmp_path):
+    path = Path(__file__).resolve().parents[2] / "cache" / script
+    subprocess.run([sys.executable, "-I", str(path), "--help"], cwd=tmp_path, check=True)
