@@ -1,5 +1,6 @@
 """Shared Git operations for historical-date data commits."""
 
+from collections.abc import Callable
 import datetime as dt
 import logging
 import os
@@ -110,6 +111,7 @@ def commit_with_historical_date(
     *,
     author: str = BOT_AUTHOR,
     dedup_grep_key: str | None = None,
+    known_absent: Callable[[Path, str, str], bool] | None = None,
     allow_empty: bool = False,
     preserve_message: bool = False,
 ) -> bool:
@@ -137,7 +139,9 @@ def commit_with_historical_date(
         logger.error("File not found: %s", ", ".join(missing))
         return False
 
-    if dedup_grep_key and commit_exists(repo_dir, dedup_grep_key):
+    if (dedup_grep_key
+            and not (known_absent and known_absent(repo_dir, previous_tip, dedup_grep_key))
+            and commit_exists(repo_dir, dedup_grep_key)):
         logger.info("Commit already exists for %s, skipping", dedup_grep_key)
         return False
 
