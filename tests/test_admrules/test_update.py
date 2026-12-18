@@ -181,7 +181,7 @@ def test_refetched_detail_that_differs_from_publication_is_rejected(tmp_path, mo
     calls = []
     _source(monkeypatch, {"1": detail("1", issue="20240101", name="다른 이름")}, calls)
     for _ in range(2):
-        with pytest.raises(RebuildRequired, match="original publication body differs"):
+        with pytest.raises(RebuildRequired, match=r"original publication body differs: count=1 serials=1$"):
             update._publish_incremental(repo, [], selection)
         assert _head(repo) == head
     assert calls == [("1", True)]
@@ -344,7 +344,7 @@ def test_listed_serial_with_cached_detail_is_still_compared(tmp_path, monkeypatc
     cache.put_detail("1", detail("1", issue="20240101", name="다른 이름"))
     calls = []
     _source(monkeypatch, {}, calls)
-    with pytest.raises(RebuildRequired, match="original publication body differs"):
+    with pytest.raises(RebuildRequired, match=r"original publication body differs: count=1 serials=1$"):
         update._publish_incremental(repo, [], selection)
     assert calls == []
     assert _head(repo) == head
@@ -388,3 +388,50 @@ def test_recover_published_details_skips_listed_serials(tmp_path, monkeypatch):
     monkeypatch.setattr(fetch_cache, "recover_details", lambda serials: recovered.append(serials) or [])
     fetch_cache.recover_published_details(tmp_path, [{"행정규칙일련번호": "3"}])
     assert recovered == [["2"]]
+
+
+@pytest.mark.parametrize('order', [['2', '1', '2'], ['1', '2', '1']])
+def test_body_mismatches_follow_publication_order_once(tmp_path, monkeypatch, order):
+    from admrules import cache
+    from admrules.snapshot import RebuildRequired
+
+    repo, head, selection, sources = _published_without_detail(tmp_path, monkeypatch)
+    for serial, raw in sources.items():
+        cache.put_detail(serial, raw.replace('본문'.encode(), '교정'.encode()))
+    with pytest.raises(RebuildRequired, match=r'original publication body differs: count=2 serials=1,2$'):
+        update._publish_incremental(repo, order, selection)
+    assert _head(repo) == head
+
+
+@pytest.mark.parametrize('count', [50, 51, 52])
+def test_body_mismatch_limit_only_bounds_display(tmp_path, monkeypatch, count):
+    from admrules import cache
+    from admrules.import_admrules import import_from_cache
+    from admrules.snapshot import RebuildRequired
+    from tests.test_admrules.test_snapshot import detail, init_repo
+
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    repo = tmp_path / 'repo'
+    init_repo(repo)
+    serials = [str(i) for i in range(count, 0, -1)]
+    for serial in serials:
+        cache.put_detail(serial, detail(serial))
+    originals = {('123', serial): {(b'body.md', serial)} for serial in serials}
+    monkeypatch.setattr('core.publication.read_blob', lambda repo, oid: b'old')
+    shown = ','.join(map(str, range(1, 51))) + (',...' if count > 50 else '')
+    with pytest.raises(RebuildRequired) as error:
+        import_from_cache(repo, serials=serials, original_publications=originals)
+    assert str(error.value).endswith(f'original publication body differs: count={count} serials={shown}')
+
+
+def test_body_mismatch_does_not_hide_later_kind_change(tmp_path, monkeypatch):
+    from admrules import cache
+    from admrules.snapshot import RebuildRequired
+    from tests.test_admrules.test_snapshot import detail
+
+    repo, head, selection, sources = _published_without_detail(tmp_path, monkeypatch)
+    cache.put_detail('1', sources['1'].replace('본문'.encode(), '교정'.encode()))
+    cache.put_detail('2', detail('2', issue='20240102', amendment='폐지', code='200404', status='N'))
+    with pytest.raises(RebuildRequired, match='published revision kind changed'):
+        update._publish_incremental(repo, [], selection)
+    assert _head(repo) == head
