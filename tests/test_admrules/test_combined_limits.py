@@ -108,3 +108,87 @@ def test_daily_io_error(monkeypatch, ledger, wire, after):
     with pytest.raises(q.QuotaError):
         q._Reservation(ledger, 'peer', 1)
     print('STORAGE', after, daily.used_today(), 'no send, unsettled, peer denied')
+
+
+def _send_daily():
+    from core import http
+    from core.throttle import Throttle
+
+    return http.make_request('https://example.invalid/', {}, api_key='mock', throttle=Throttle(0),
+                             charge_daily=source_run.charge_attempt)
+
+
+@pytest.mark.parametrize('fault', ['io', 'json'])
+@pytest.mark.parametrize('stage', ['limit', 'write'])
+def test_daily_charge_never_reloads(monkeypatch, ledger, wire, stage, fault):
+    from pathlib import Path
+
+    monkeypatch.setattr(daily, 'DEFAULT_DAILY_BUDGET', 10)
+    daily.record_requests(7 if stage == 'limit' else 3, corpus='other')
+    path = daily.STATE_FILE
+    before = path.read_bytes()
+    original = Path.read_text
+    reads = []
+
+    def faulty_reload(self, *args, **kwargs):
+        if self == path:
+            reads.append(self)
+            if len(reads) == (1 if stage == 'limit' else 2):
+                if fault == 'io':
+                    raise OSError('daily reload failed')
+                return '{'
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', faulty_reload)
+    if stage == 'limit':
+        with pytest.raises(daily.DailyLimitExceeded), q.reserved_run(ledger, 'limit', 1):
+            _send_daily()
+        assert not wire[0] and path.read_bytes() == before
+        with q._locked(ledger) as (data, _):
+            assert data['runs']['limit']['settled'] is None
+    else:
+        with q.reserved_run(ledger, 'write', 1):
+            _send_daily()
+        assert len(wire[0]) == 1
+        assert json.loads(path.read_bytes())[daily.today_key()] == {'other': 3, 'admrules': 1}
+    assert not reads
+
+
+@pytest.mark.parametrize('fault', ['io', 'json'])
+def test_daily_read_failure_blocks_send(monkeypatch, ledger, wire, fault):
+    from pathlib import Path
+
+    path = daily.STATE_FILE
+    before = b'{' if fault == 'json' else b'{"previous":{"other":3}}'
+    path.write_bytes(before)
+    original = Path.read_bytes
+    reads = []
+
+    def read(self):
+        if self == path:
+            reads.append(self)
+            if fault == 'io':
+                raise OSError('daily read failed')
+        return original(self)
+
+    monkeypatch.setattr(Path, 'read_bytes', read)
+    expected = OSError if fault == 'io' else json.JSONDecodeError
+    with pytest.raises(expected), q.reserved_run(ledger, 'read', 1):
+        run = q.current_run()
+        _send_daily()
+    assert reads == [path] and original(path) == before
+    assert not wire[0] and run.used == 0 and runs(ledger)['read']['settled'] is None
+    assert ledger.with_suffix('.json.lock').read_bytes() == b''
+
+
+def test_daily_initial_charge_and_limit(monkeypatch, ledger, wire):
+    monkeypatch.setattr(daily, 'DEFAULT_DAILY_BUDGET', 2)
+    assert not daily.STATE_FILE.exists()
+    with q.reserved_run(ledger, 'new', 2):
+        _send_daily()
+        before = daily.STATE_FILE.read_bytes()
+        with pytest.raises(daily.DailyLimitExceeded):
+            _send_daily()
+        assert daily.STATE_FILE.read_bytes() == before
+    assert len(wire[0]) == 1 and runs(ledger)['new']['settled'] == 1
+    assert json.loads(before) == {daily.today_key(): {'admrules': 1}}

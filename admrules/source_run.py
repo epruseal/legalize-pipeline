@@ -31,15 +31,20 @@ def check_budget(count: int, *, charge: bool = False) -> None:
     """Serialize the check and charge across detail workers, including retries."""
     with _budget_lock:
         path = budget.STATE_FILE
-        if path.exists():
-            # The generic loader treats a damaged ledger as empty. Do not do that here.
+        # Never reload through the permissive shared reader after validation.
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            ledger = {}
+        else:
             ledger = json.loads(path.read_bytes())
-            today = ledger.get(budget.today_key(), {})
-            if any(type(value) is not int or value < 0 for value in today.values()):
-                raise RuntimeError('Invalid administrative request ledger')
-        budget.ensure_headroom(expected_requests=count, corpus='admrules', daily_budget=budget.DEFAULT_DAILY_BUDGET)
+        day = budget.today_key()
+        today = ledger.get(day, {}) if isinstance(ledger, dict) else None
+        if not isinstance(today, dict) or any(type(value) is not int or value < 0 for value in today.values()):
+            raise RuntimeError('Invalid administrative request ledger')
+        budget.check_headroom(sum(today.values()), count, corpus='admrules', daily_budget=budget.DEFAULT_DAILY_BUDGET)
         if charge:
-            budget.record_requests(count, corpus='admrules')
+            budget.record_in_ledger(ledger, day, count, corpus='admrules', path=path)
 
 
 def check_refetch_budget(count: int) -> None:
