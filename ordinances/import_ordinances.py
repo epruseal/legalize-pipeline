@@ -3,7 +3,9 @@
 import argparse
 import datetime
 import logging
+from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import yaml
 
@@ -37,14 +39,16 @@ def build_commit_msg(metadata: dict) -> str:
     ])
 
 
-def cached_entries(limit: int | None = None, serials: list[str] | None = None) -> list[tuple[str, bytes]]:
+def iter_cached_entries(limit: int | None = None, serials: list[str] | None = None) -> Iterator[tuple[str, bytes]]:
     ids = list(serials) if serials is not None else cache.list_cached_ids()
     if limit is not None:
         ids = ids[:limit]
-    return [
-        (cache_key, cache.get_detail(cache_key, historical=serials is not None) or b"")
-        for cache_key in ids
-    ]
+    for cache_key in ids:
+        yield cache_key, cache.get_detail(cache_key, historical=serials is not None) or b""
+
+
+def cached_entries(limit: int | None = None, serials: list[str] | None = None) -> list[tuple[str, bytes]]:
+    return list(iter_cached_entries(limit, serials))
 
 
 def _revision_date(metadata: dict) -> str:
@@ -114,14 +118,28 @@ def import_from_cache(
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     repo_dir.mkdir(parents=True, exist_ok=True)
     reset_path_registry()
+    with TemporaryDirectory(prefix=".ordinance-import-", dir=repo_dir.parent) as directory:
+        details = iter_cached_entries(limit, serials)
+        candidates = _select_candidates(Path(directory), details, serials is not None, counters)
+        latest_paths = _current_paths_by_identity(repo_dir) if commit and candidates else {}
+        reset_path_registry({path: identity for identity, path in latest_paths.items()})
+        entries = _render_candidates(candidates, counters)
+        if entries:
+            _publish(repo_dir, entries, latest_paths, counters, commit=commit, skip_dedup=skip_dedup)
+    return counters
+
+
+def _select_candidates(
+    spool: Path, details: Iterator[tuple[str, bytes]], historical: bool, counters: dict[str, int],
+) -> dict[str, dict]:
     candidates: dict[str, dict] = {}
-    for cache_key, raw in cached_entries(limit, serials):
+    for cache_key, raw in details:
         if not raw:
             counters["skipped"] += 1
             continue
         try:
             detail = parse_ordinance_xml(raw)
-            if serials is not None or cache_key.startswith("history/"):
+            if historical or cache_key.startswith("history/"):
                 expected_serial = cache_key.removeprefix("history/")
                 actual_serial = str(detail["metadata"].get("자치법규일련번호", ""))
                 if actual_serial != expected_serial:
@@ -131,16 +149,15 @@ def import_from_cache(
                     )
             serial = str(detail["metadata"].get("자치법규일련번호") or cache_key)
             ordinance_id = str(detail["metadata"].get("자치법규ID") or cache_key)
+            repeal = _is_repeal_revision(detail["metadata"])
+            source = source_fields_to_markdown(detail) if repeal and detail["source_errors"] else ""
             candidate = {
                 "cache_key": cache_key,
-                "raw": raw,
                 "serial": serial,
                 "ordinance_id": ordinance_id,
                 "identity": ordinance_id,
                 "metadata": detail["metadata"],
-                "repeal": _is_repeal_revision(detail["metadata"]),
-                "repeal_source": source_fields_to_markdown(detail)
-                if _is_repeal_revision(detail["metadata"]) and detail["source_errors"] else "",
+                "repeal": repeal,
                 "priority": int(cache_key.removeprefix("history/") == serial),
             }
             previous = candidates.get(serial)
@@ -148,24 +165,35 @@ def import_from_cache(
                 raise ValueError(
                     f"duplicate 자치법규일련번호 {serial}: {previous['identity']} != {ordinance_id}"
                 )
-            if previous is None or candidate["priority"] >= previous["priority"]:
-                candidates[serial] = candidate
+            if previous and candidate["priority"] < previous["priority"]:
+                continue
         except UnsupportedOrdinanceType:
             counters["skipped"] += 1
+            continue
         except Exception:
             logger.exception("Failed parsing ordinance cache_key=%s", cache_key)
             counters["errors"] += 1
+            continue
 
-    latest_paths = _current_paths_by_identity(repo_dir) if commit and candidates else {}
-    reset_path_registry({path: identity for identity, path in latest_paths.items()})
+        # Keep spool failures outside the per-record conversion handlers.
+        body = previous["body"] if previous else spool / str(len(candidates))
+        body.write_bytes(raw)
+        candidate["body"] = body
+        if source:
+            candidate["source"] = body.with_suffix(".source")
+            candidate["source"].write_bytes(source.encode("utf-8"))
+        candidates[serial] = candidate
+    return candidates
+
+
+def _render_candidates(candidates: dict[str, dict], counters: dict[str, int]) -> list[dict]:
     entries = []
     for serial in sorted(candidates):
         candidate = candidates[serial]
+        body = candidate["body"]
+        raw = body.read_bytes()
         try:
-            rel_path, markdown = xml_to_markdown(candidate.pop("raw"), use_registry=True)
-            candidate["rel_path"] = rel_path
-            candidate["markdown"] = markdown
-            entries.append(candidate)
+            rel_path, markdown = xml_to_markdown(raw, use_registry=True)
         except UnsupportedOrdinanceType:
             counters["skipped"] += 1
         except AttachmentCacheError:
@@ -174,16 +202,29 @@ def import_from_cache(
         except Exception:
             logger.exception("Failed rendering ordinance cache_key=%s", candidate["cache_key"])
             counters["errors"] += 1
+        else:
+            # Replace the XML snapshot only after rendering succeeds.
+            if not candidate["repeal"]:
+                body.write_bytes(markdown.encode("utf-8"))
+            candidate["rel_path"] = rel_path
+            entries.append(candidate)
+    return entries
 
-    if not entries:
-        return counters
 
+def _publish(
+    repo_dir: Path, entries: list[dict], latest_paths: dict[str, str], counters: dict[str, int],
+    *, commit: bool, skip_dedup: bool,
+) -> None:
     committed_serials, published_versions = committed_metadata(repo_dir) if commit else (set(), {})
     for entry in sorted(entries, key=_sort_key):
+        if not skip_dedup and entry["serial"] in committed_serials:
+            counters["skipped"] += 1
+            continue
+        if entry["repeal"]:
+            source = entry["source"].read_bytes().decode("utf-8") if commit and "source" in entry else ""
+        else:
+            markdown = entry["body"].read_bytes().decode("utf-8")
         try:
-            if not skip_dedup and entry["serial"] in committed_serials:
-                counters["skipped"] += 1
-                continue
             meta = entry["metadata"]
             rel_path = entry["rel_path"]
             previous_path = latest_paths.get(entry["identity"])
@@ -206,11 +247,11 @@ def import_from_cache(
                     if commit_ordinance_deletion(
                         repo_dir,
                         deleted_path,
-                        build_commit_msg(meta) + ("\n\n" + entry["repeal_source"] if entry["repeal_source"] else ""),
+                        build_commit_msg(meta) + ("\n\n" + source if source else ""),
                         date,
                         entry["serial"],
                         skip_dedup=skip_dedup,
-                        preserve_message=bool(entry["repeal_source"]),
+                        preserve_message=bool(source),
                     ):
                         counters["committed"] += 1
                 continue
@@ -222,7 +263,7 @@ def import_from_cache(
             latest_paths[entry["identity"]] = rel_path
             target = repo_dir / rel_path
             target.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(target, entry["markdown"])
+            atomic_write_text(target, markdown)
             counters["written"] += 1
             if commit:
                 date = _revision_date(meta)
@@ -240,7 +281,6 @@ def import_from_cache(
         except Exception:
             logger.exception("Failed importing ordinance ID=%s", entry["ordinance_id"])
             counters["errors"] += 1
-    return counters
 
 
 def main() -> None:
