@@ -454,3 +454,88 @@ def test_cli_preserves_repeated_article_heading(tmp_path, monkeypatch):
     update.main()
     assert "제1조 제1조\n2(목적)" in next(repo.rglob("본문.md")).read_text()
     assert "12345" in update._committed_metadata(repo)[0]
+
+
+@pytest.fixture
+def listed_update(tmp_path, monkeypatch):
+    from ordinances import detail_failure_allowlist, fetch_cache
+
+    repo = _prepare_update(tmp_path, monkeypatch)
+    listed = {"자치법규ID": "99", "자치법규일련번호": "555"}
+    entries = [listed, listed.copy()]
+    failures = {
+        "555": {"expires_on": "2999-01-01", "expected_error": "broken", "reason": "test"},
+        "666": {"expires_on": "2000-01-01", "expected_error": "broken", "reason": "test"},
+    }
+    monkeypatch.setattr(detail_failure_allowlist, "load_allowlist", lambda: failures)
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: entries)
+    calls = []
+
+    def fail(identity, *, mst, refresh=False, **kwargs):
+        calls.append((identity, mst, refresh))
+        raise ValueError("broken")
+
+    monkeypatch.setattr(fetch_cache, "get_ordinance_detail", fail)
+    return repo, entries, calls
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_update_excludes_listed_missing_details_before_preparation(listed_update, monkeypatch, commit):
+    from core.attachments import PreparationOptions
+
+    repo, _, calls = listed_update
+    prepared = []
+    monkeypatch.setattr(update, "prepare_attachments", lambda corpus, ids, options: prepared.extend(ids))
+    stats = update.run(repo=repo, commit=commit, attachment_preparation=PreparationOptions())
+    assert calls == prepared == []
+    assert stats["errors"] == stats["fetch_errors"] == stats["skipped"] == 0
+    if commit:
+        assert stats["missing"] == 0
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_update_keeps_id_fallback_that_matches_listed_serial(listed_update, first):
+    repo, entries, calls = listed_update
+    entries.insert(0 if first else len(entries), {"자치법규ID": "555"})
+    stats = update.run(repo=repo, commit=True)
+    assert calls == [("555", "", False)]
+    assert stats["fetch_errors"] == stats["missing"] == 1
+
+
+@pytest.mark.parametrize("serial", ["666", "777"])
+def test_update_keeps_expired_and_unlisted_failures(listed_update, serial):
+    repo, entries, calls = listed_update
+    entries.append({"자치법규ID": "88", "자치법규일련번호": serial})
+    stats = update.run(repo=repo, commit=True)
+    assert calls == [("88", serial, False)]
+    assert stats["fetch_errors"] == stats["missing"] == 1
+
+
+@pytest.mark.parametrize("deferred,limit", [(False, None), (True, None), (True, 1)])
+def test_update_requires_refresh_for_listed_cached_or_deferred_details(listed_update, monkeypatch, deferred, limit):
+    repo, entries, calls = listed_update
+    if deferred:
+        monkeypatch.setattr(update.deferred_revisions, "load_entries", lambda: {"555": entries[0]})
+    else:
+        update.cache.put_detail("555", b"<invalid/>", historical=True)
+        stats = update.run(repo=repo)
+        assert stats["cached"] == stats["errors"] == 1
+        assert calls == []
+    stats = update.run(repo=repo, commit=True, limit=limit)
+    assert calls == [("99", "555", True)]
+    assert stats["fetch_errors"] == stats["missing"] == 1
+
+
+def test_update_publishes_normal_revision_beside_listed_gap(tmp_path, monkeypatch):
+    from ordinances import detail_failure_allowlist
+
+    repo = _prepare_update(tmp_path, monkeypatch)
+    entries = [
+        {"자치법규ID": "99", "자치법규일련번호": "555"},
+        {"자치법규ID": "2000111", "자치법규일련번호": "12345"},
+    ]
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: entries)
+    monkeypatch.setattr(detail_failure_allowlist, "is_listed", lambda serial: serial == "555")
+    stats = update.run(repo=repo, commit=True)
+    assert stats["missing"] == stats["fetch_errors"] == stats["errors"] == 0
+    assert update._committed_metadata(repo)[0] == {"12345"}
