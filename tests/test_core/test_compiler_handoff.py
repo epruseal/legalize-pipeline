@@ -118,18 +118,23 @@ def test_manifest_rejects_invalid_inner_contract(baseline, field, value):
         require_compiler_handoff(repo, 'laws', manifest=path, attachments='off')
 
 
-@pytest.mark.parametrize('kind', ['duplicate', 'omitted', 'successor_identity'])
-def test_manifest_and_successor_are_complete(baseline, kind):
+@pytest.mark.parametrize('corpus', ['laws', 'admrules'])
+def test_handoff_rejects_missing_successor_identity(tmp_path, corpus):
+    repo, path, _, document = make_baseline(tmp_path, corpus)
+    serial = '법령MST' if corpus == 'laws' else '행정규칙일련번호'
+    document.write_text(f"---\n{serial}: '11'\n---\n교정본문\n")
+    git(repo, 'commit', '-qam', 'invalid successor')
+    with pytest.raises(CompilerHandoffError, match='historical body has no publication identity'):
+        require_compiler_handoff(repo, corpus, manifest=path, attachments='off')
+
+
+@pytest.mark.parametrize('kind', ['duplicate', 'omitted'])
+def test_manifest_is_complete(baseline, kind):
     repo, path, manifest = baseline
     if kind == 'duplicate':
         manifest['date_index']['revisions'] *= 2
-    elif kind == 'omitted':
-        manifest['date_index']['revisions'] = []
     else:
-        target = repo / 'kr' / 'fixture' / '법률.md'
-        target.write_text("---\n법령MST: '11'\n---\n교정본문\n")
-        git(repo, 'add', '.')
-        git(repo, 'commit', '-qm', 'invalid successor')
+        manifest['date_index']['revisions'] = []
     path.write_text(json.dumps(manifest))
     with pytest.raises(CompilerHandoffError):
         require_compiler_handoff(repo, 'laws', manifest=path, attachments='off')
