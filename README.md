@@ -297,6 +297,17 @@ LEGALIZE-KR-WORKSPACE-ROOT/
 > 사용합니다. CI에서는 `LEGALIZE_CACHE_DIR` secret으로 주입된 영속 캐시 경로를
 > `WORKSPACE_ROOT/.cache`에 심볼릭 링크합니다.
 
+### 자치법규 상세 XML의 NUL 처리
+
+자치법규 상세 응답은 XML 파서에 넘길 사본에서만 NUL(`0x00`)을 제거합니다. 검색 목록에는 이 처리를 적용하지 않습니다. [상세 조회](ordinances/api_client.py)는 응답 검증을 통과하면 다음 바이트를 반환하고 캐시에 저장합니다.
+
+- NUL만 제거해 파싱에 성공하면 NUL이 들어 있는 응답 바이트를 그대로 저장합니다.
+- 엔티티 복구 후 재시도에 성공하면 NUL은 남기고 복구한 바이트를 저장합니다. 예를 들어 CDATA 밖의 `A & B`는 `A &amp; B`로 바뀝니다. NUL이 CDATA 시작이나 끝 구분자 사이에 끼어도 구분자의 NUL과 CDATA 내부 텍스트는 보존합니다.
+
+[core.xml](core/xml.py)은 NUL을 제거한 파싱이 성공할 때마다 `WARNING`을 기록합니다. 상세 조회에서는 `Removed <개수> NUL character(s) from ordin detail ID=<ID> MST=<MST> before parsing`으로 표시합니다. 엔티티도 복구했다면 `Repaired undefined XML entity` 경고가 먼저 나옵니다. 캐시 파일을 그대로 읽을 때는 파싱하지 않지만, 일련번호 확인이나 Markdown 변환 등으로 다시 파싱하면 해당 작업 이름으로 경고가 다시 나올 수 있습니다.
+
+파싱이 끝내 실패하면 두 경고 모두 나오지 않습니다. 복구 후 재시도도 실패하면 NUL을 제거한 첫 파서 입력의 오류 위치를 보고합니다. NUL 문제로 상세 실패 허용 목록에 있던 일련번호는 목록에서 제거했습니다. 연혁 수집에서 해당 상세 XML의 파싱이 다시 실패하면 알려진 실패가 아니라 오류로 집계합니다.
+
 ## 캐시 다운로드
 
 사전 수집된 캐시 데이터는 [`legalize-kr/legalize-pipeline` 릴리즈 페이지](https://github.com/legalize-kr/legalize-pipeline/releases)에서
