@@ -60,26 +60,34 @@ def classify_directories() -> dict:
     }
 
 
+def _yaml_text(raw: bytes) -> str | None:
+    text = raw.decode("utf-8")
+    if not text.startswith("---"):
+        return None
+    yaml_str, _body = text.replace("\r\n", "\n").removeprefix("---\n").split("\n---\n", 1)
+    return yaml_str
+
+
 def parse_frontmatter(file_path: Path, *, strict: bool = False, raw: bytes | None = None) -> dict | None:
     """Extract YAML frontmatter from a Markdown file."""
     try:
-        text = (file_path.read_bytes() if raw is None else raw).decode("utf-8")
+        yaml_str = _yaml_text(file_path.read_bytes() if raw is None else raw)
     except (OSError, UnicodeError) as e:
         if strict:
             from core.publication import PublicationReadError
             raise PublicationReadError("Cannot read metadata document") from e
         logger.warning(f"Cannot read {file_path}: {e}")
         return None
-
-    if not text.startswith("---"):
-        return None
-
-    try:
-        yaml_str, _body = text.replace("\r\n", "\n").removeprefix("---\n").split("\n---\n", 1)
     except ValueError as exc:
         if strict:
             from core.publication import PublicationReadError
             raise PublicationReadError("Invalid metadata frontmatter") from exc
+        return None
+    return _load_yaml(file_path, yaml_str, strict=strict)
+
+
+def _load_yaml(file_path: Path, yaml_str: str | None, *, strict: bool) -> dict | None:
+    if yaml_str is None:
         return None
     try:
         value = yaml.safe_load(yaml_str)
@@ -107,13 +115,19 @@ def generate(*, strict: bool = False, documents: dict | None = None) -> dict:
     without removing the previously qualified file) instead of one CI step
     later.
     """
+    paths = documents if documents is not None else KR_DIR.rglob("*.md")
+
+    def read(path):
+        return parse_frontmatter(path, strict=strict, raw=documents[path] if documents is not None else None)
+
+    return _generate(paths, read)
+
+
+def _generate(paths, read) -> dict:
     metadata = {}
     seen_paths: dict[str, str] = {}
-
-    paths = documents if documents is not None else KR_DIR.rglob("*.md")
     for md_file in sorted(paths):
-        fm = parse_frontmatter(md_file, strict=strict,
-                               raw=documents[md_file] if documents is not None else None)
+        fm = read(md_file)
         if fm is None:
             continue
 
@@ -319,10 +333,11 @@ def _document_identity(raw: bytes):
     return str(document_fields(raw).get("법령ID") or "")
 
 
-def _verify_source(repo: Path, *, keep_documents: bool, identities: bool):
+def _verify_source(repo: Path, *, keep_documents: bool, identities: bool, headers_only: bool = False):
     """Check that kr/ documents equal HEAD and return what the caller asks for.
 
-    The result is (documents, occupied). documents maps each path to its bytes.
+    The result is (documents, occupied). The documents map holds bytes by default.
+    With headers_only, it holds YAML text or a deferred error instead.
     occupied maps each relative path to its 법령ID or an empty string. It returns None
     when the repository has no commit.
     """
@@ -357,7 +372,7 @@ def _verify_source(repo: Path, *, keep_documents: bool, identities: bool):
             elif _blob_id(raw, oid) != oid:
                 raise PathCollision("Metadata document bytes differ from HEAD")
             if keep_documents:
-                documents[path] = raw
+                documents[path] = _verified_header(raw) if headers_only else raw
             if identities:
                 identity = cache["identities"].get(oid)
                 if identity is None:
@@ -379,6 +394,29 @@ def _verify_source(repo: Path, *, keep_documents: bool, identities: bool):
     return documents, occupied
 
 
+def _verified_header(raw: bytes):
+    # Defer errors until sorted generation. An exception can retain the entire document.
+    from core.publication import PublicationReadError
+    try:
+        return _yaml_text(raw)
+    except UnicodeError:
+        return PublicationReadError("Cannot read metadata document")
+    except ValueError:
+        return PublicationReadError("Invalid metadata frontmatter")
+
+
+def _generate_verified(headers: dict) -> dict:
+    from core.publication import PublicationReadError
+
+    def read(path):
+        header = headers[path]
+        if isinstance(header, PublicationReadError):
+            raise header
+        return _load_yaml(path, header, strict=True)
+
+    return _generate(headers, read)
+
+
 def _require_metadata_source(repo: Path) -> dict | None:
     result = _verify_source(repo, keep_documents=True, identities=False)
     return result[0] if result is not None else None
@@ -395,12 +433,13 @@ def verified_occupied_paths(repo: Path) -> dict[str, str] | None:
 
 def save(metadata: dict | None = None) -> int:
     """Generate and save metadata.json, stats.json, and anomalies.json. Returns count of entries."""
-    documents = _require_metadata_source(LAW_REPO)
+    source = _verify_source(LAW_REPO, keep_documents=metadata is None, identities=False, headers_only=True)
     from .failures import _load
 
     ledgers = _load(strict=True)
     if metadata is None:
-        metadata = generate(strict=True, documents=documents)
+        metadata = generate(strict=True) if source is None else _generate_verified(source[0])
+    del source
     stats = build_stats(metadata, ledgers=ledgers)
     dirs = classify_directories()
     anomalies = {

@@ -274,6 +274,92 @@ def _committed_repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def _commit_kr(repo):
+    _git(repo, "add", "kr")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "update")
+
+
+def test_save_keeps_only_verified_headers(tmp_path, monkeypatch):
+    repo = _committed_repo(tmp_path)
+    path = repo / "kr/법0/법률.md"
+    path.write_bytes(b'---\r\n' + '법령MST: "1"'.encode() + b'\r\n---\r\n' + b'x' * 8192)
+    (repo / "kr/plain.md").write_bytes(b'plain')
+    _commit_kr(repo)
+    expected = json.dumps(gen_meta.generate(strict=True), ensure_ascii=False, indent=2).encode()
+    original = Path.read_bytes
+    reads = []
+
+    def counted(file):
+        if file.suffix == ".md":
+            reads.append(file)
+        return original(file)
+
+    generate = gen_meta._generate_verified
+
+    def inspect(headers):
+        assert headers[path] == '법령MST: "1"'
+        assert headers[repo / "kr/plain.md"] is None
+        return generate(headers)
+
+    monkeypatch.setattr(Path, "read_bytes", counted)
+    monkeypatch.setattr(gen_meta, "_generate_verified", inspect)
+    for _ in range(2):
+        reads.clear()
+        assert gen_meta.save() == 3
+        assert sorted(reads) == sorted((repo / "kr").rglob("*.md"))
+        assert gen_meta.METADATA_FILE.read_bytes() == expected
+
+
+@pytest.mark.parametrize(("raw", "message"), [
+    (b"---\na: b\n---\n\xff", "Cannot read metadata document"),
+    (b"---\na: b\n", "Invalid metadata frontmatter"),
+    (b"---\n- item\n---\n", "Invalid metadata YAML"),
+])
+def test_save_defers_header_errors(tmp_path, raw, message):
+    from core.publication import PublicationReadError
+    from laws.import_laws import PathCollision
+
+    repo = _committed_repo(tmp_path)
+    path = repo / "kr/법2/법률.md"
+    path.write_bytes(raw)
+    _commit_kr(repo)
+    with pytest.raises(PublicationReadError, match=message):
+        gen_meta.save()
+    _write_law(repo / "kr/법1/법률.md", "1", "duplicate")
+    _commit_kr(repo)
+    with pytest.raises(RuntimeError, match="Duplicate 법령MST=1"):
+        gen_meta.save()
+    _git(repo, "rm", "--cached", "kr/법2/법률.md")
+    with pytest.raises(PathCollision, match="index differs"):
+        gen_meta.save()
+    with pytest.raises(PathCollision, match="index differs"):
+        gen_meta.save({})
+    assert not any(p.exists() for p in (gen_meta.METADATA_FILE, gen_meta.STATS_FILE, gen_meta.ANOMALIES_FILE))
+    _git(repo, "add", "kr")
+    assert gen_meta.save({}) == 0
+    assert gen_meta.METADATA_FILE.read_bytes() == b"{}"
+
+
+def test_save_checks_ledger_before_parsing(tmp_path, monkeypatch):
+    from core.publication import PublicationReadError
+    from laws import failures
+
+    repo = _committed_repo(tmp_path)
+    (repo / "kr/bad.md").write_bytes(b"\xff")
+    _commit_kr(repo)
+    load = failures._load
+
+    def invalidate_after_first_load(**kwargs):
+        result = load(**kwargs)
+        failures.FAILED_FILE.write_text("{")
+        return result
+
+    monkeypatch.setattr(failures, "_load", invalidate_after_first_load)
+    with pytest.raises(PublicationReadError, match="Cannot read failure ledger"):
+        gen_meta.save()
+    assert not gen_meta.METADATA_FILE.exists()
+
+
 def test_metadata_source_reads_head_bytes_in_one_git_process(tmp_path: Path, monkeypatch):
     import subprocess
     repo = _committed_repo(tmp_path)
