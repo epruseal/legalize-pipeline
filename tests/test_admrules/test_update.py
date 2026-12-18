@@ -6,7 +6,11 @@ import pytest
 
 def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
     from core.attachments import AttachmentCacheError, PreparationOptions
-    import pytest
+    from tests.test_admrules.test_snapshot import init_repo
+    from tests.test_core.test_compiler_integration import git
+
+    init_repo(tmp_path)
+    git(tmp_path, 'commit', '--allow-empty', '-qm', 'Initial snapshot')
 
     class Counter:
         def snapshot(self):

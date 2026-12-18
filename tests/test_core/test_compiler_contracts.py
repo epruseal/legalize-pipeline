@@ -445,6 +445,44 @@ def test_legacy_missing_id_keeps_verified_serial_fallback(tmp_path, monkeypatch,
     assert next(repo.rglob('본문.md')).read_bytes() == body
 
 
+@pytest.mark.parametrize('form', ['legacy', 'unmarked'])
+def test_legacy_message_publication_counts_as_original(tmp_path, monkeypatch, form):
+    """A pre-1c6ae30 message has no identity line. The body identity completes it (#50)."""
+    from admrules import api_client, cache, snapshot, update
+    from admrules.import_admrules import import_from_cache
+    from tests.test_admrules.test_snapshot import init_repo
+    raw = rule_xml()
+    repo = tmp_path / 'repo'
+    init_repo(repo)
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    cache.put_detail('123', raw)
+    assert import_from_cache(repo, serials=['123'], commit=True)['committed'] == 1
+    message = ('고시: 시험 지침 (제정)\n\n'
+               '행정규칙: https://www.law.go.kr/DRF/lawService.do?target=admrul&ID=123\n'
+               '발령일자: 2024-05-04\n발령번호: 제1호\n소관부처명: 행정안전부\n행정규칙일련번호: 123\n')
+    git(repo, 'commit', '-q', '--amend', '-m', message if form == 'legacy' else 'Maintenance import')
+    current = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': {'ABC': '123'},
+               'required_body_ids': ['ABC'], 'refreshed_details': 0}
+    (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).write_text(json.dumps(current))
+    entries = [{'행정규칙ID': 'ABC', '행정규칙일련번호': '123', '현행연혁구분': '현행'}]
+    monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: entries)
+    class Counter:
+        def snapshot(self):
+            return 1, 0, 0
+    monkeypatch.setattr(update, 'fetch_details', lambda *a, **kw: Counter())
+    monkeypatch.setattr(api_client, 'get_admrule_detail', lambda serial, **kw: cache.get_validated_detail(serial))
+    head = git(repo, 'rev-parse', 'HEAD')
+    body = next(repo.rglob('본문.md')).read_bytes()
+    if form == 'legacy':
+        result = update.run(repo=repo, commit=True)
+        assert result['committed'] == result['errors'] == result['snapshot_committed'] == 0
+    else:
+        with pytest.raises(snapshot.RebuildRequired):
+            update.run(repo=repo, commit=True)
+    assert git(repo, 'rev-parse', 'HEAD') == head
+    assert next(repo.rglob('본문.md')).read_bytes() == body
+
+
 @pytest.mark.parametrize('tag', ['행정규칙일련번호', 'admrulSeq', 'ID'])
 @pytest.mark.parametrize('prefix', ['', ' ', 'same'])
 def test_validated_serial_matches_actual_publication(tmp_path, monkeypatch, tag, prefix):

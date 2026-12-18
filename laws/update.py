@@ -12,12 +12,7 @@ Usage (from legalize-pipeline root):
 
 import argparse
 import logging
-import subprocess
 from datetime import datetime, timedelta
-
-import yaml
-
-from core.frontmatter import load_front_matter
 
 from core.attachments import AttachmentCacheError, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
@@ -29,41 +24,27 @@ from .converter import (
     entry_sort_key,
     format_date,
     get_group_and_filename,
-    get_law_path,
+    select_law_path,
     law_to_markdown,
     reset_path_registry,
 )
 from .failures import clear_failed
 from .git_engine import commit_law
 from core.git_engine import commit_exists
-from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, require_monotonic_revision
+from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, migrate_law_path, pending_law_metadata, require_monotonic_revision
 from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
-from core.publication import PublicationReadError
+from core.publication import PublicationReadError, document_fields
 
 logger = logging.getLogger(__name__)
 
 
-def _markdown_frontmatter(md_file) -> dict | None:
+def _markdown_law_id(md_file) -> str:
     try:
-        text = md_file.read_text(encoding="utf-8")
+        raw = md_file.read_bytes()
+        raw.decode("utf-8")
     except (OSError, UnicodeError) as exc:
         raise PublicationReadError("Cannot read law path owner") from exc
-    if not text.startswith("---"):
-        return None
-    try:
-        yaml_str, _body = text.removeprefix("---\n").split("\n---\n", 1)
-    except ValueError:
-        return None
-    try:
-        fm = load_front_matter(yaml_str)
-    except yaml.YAMLError:
-        return None
-    return fm if isinstance(fm, dict) else None
-
-
-def _markdown_law_id(md_file) -> str | None:
-    fm = _markdown_frontmatter(md_file)
-    return str(fm.get("법령ID", "")) if fm is not None else None
+    return str(document_fields(raw).get("법령ID") or "")
 
 
 def _find_existing_path_for_law_id(law_name: str, law_type: str, law_id: str) -> str | None:
@@ -84,7 +65,7 @@ def _find_existing_path_for_law_id(law_name: str, law_type: str, law_id: str) ->
     common law-type rename case, then fall back to all ``kr/**/*.md`` files
     for law title renames that move the group directory.
     """
-    if not law_id:
+    if not law_id or not str(law_id).strip():
         return None
 
     group, _ = get_group_and_filename(law_name, law_type)
@@ -105,19 +86,18 @@ def _find_existing_path_for_law_id(law_name: str, law_type: str, law_id: str) ->
     return None
 
 
-def _current_law_path(law_name: str, law_type: str, law_id: str) -> str:
+def _current_law_path(law_name: str, law_type: str, law_id: str, preview=None) -> str:
     """Return the natural current-name path, avoiding different-ID collisions."""
 
-    group, filename = get_group_and_filename(law_name, law_type)
-    path = f"kr/{group}/{filename}.md"
-    abs_path = KR_DIR.parent / path
-    if abs_path.exists():
-        existing_id = _markdown_law_id(abs_path)
-        if existing_id and existing_id != str(law_id):
-            return f"kr/{group}/{filename}({law_type}).md"
-        if existing_id is None and law_id:
-            return f"kr/{group}/{filename}({law_type}).md"
-    return path
+    def owner(path: str) -> str | None:
+        if preview and path in preview:
+            return preview[path]
+        target = KR_DIR.parent / path
+        if not target.exists():
+            return None
+        return _markdown_law_id(target)
+
+    return select_law_path(law_name, law_type, str(law_id or ""), owner)
 
 
 def _resolve_write_path_for_law(
@@ -140,7 +120,7 @@ def _resolve_write_path_for_law(
     """
 
     existing_path = _find_existing_path_for_law_id(law_name, law_type, law_id) if law_id else None
-    current_path = selected_path or (_current_law_path(law_name, law_type, law_id) if law_id else get_law_path(law_name, law_type, law_id))
+    current_path = selected_path or _current_law_path(law_name, law_type, law_id)
     if metadata is not None and not dry_run:
         for protected in dict.fromkeys([current_path, *([existing_path] if existing_path else [])]):
             require_monotonic_revision(protected, metadata, mst)
@@ -149,28 +129,10 @@ def _resolve_write_path_for_law(
     if not existing_path or existing_path == current_path:
         return current_path, []
 
-    old_abs = KR_DIR.parent / existing_path
-    new_abs = KR_DIR.parent / current_path
     logger.info("Moving law_id=%s path: %s -> %s", law_id, existing_path, current_path)
     if not dry_run:
-        new_abs.parent.mkdir(parents=True, exist_ok=True)
-        if new_abs.exists():
-            subprocess.run(
-                ["git", "rm", "--force", existing_path],
-                cwd=KR_DIR.parent,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-        else:
-            subprocess.run(
-                ["git", "mv", "-f", existing_path, current_path],
-                cwd=KR_DIR.parent,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-    elif old_abs.exists():
+        migrate_law_path(KR_DIR.parent, existing_path, current_path)
+    elif (KR_DIR.parent / existing_path).exists():
         logger.info("[DRY-RUN] would move %s -> %s", existing_path, current_path)
     return current_path, [existing_path]
 
@@ -357,6 +319,7 @@ def update(
 
     committed = 0
     errors = 0
+    preview_owners = {}
     selected_candidates = False
     for i, law in enumerate(new_laws, 1):
         mst = law["법령일련번호"]
@@ -377,8 +340,7 @@ def update(
             meta["제개정구분"] = law.get("제개정구분명", meta.get("제개정구분", ""))
             if not meta.get("공포번호"):
                 meta["공포번호"] = law.get("공포번호", "")
-            file_path = (_current_law_path(fetched_name, law_type, law_id) if law_id
-                         else get_law_path(fetched_name, law_type, law_id))
+            file_path = _current_law_path(fetched_name, law_type, law_id, preview_owners)
             selected_type = not law_type_filter or law_type_filter == law_type
             from .import_laws import prepare_revision
             complete, content = prepare_revision(mst, meta, file_path, selected_type, lambda: law_to_markdown(detail))
@@ -413,6 +375,7 @@ def update(
             prom_date = format_date(meta.get("공포일자", ""))
 
             if dry_run:
+                preview_owners[file_path] = law_id
                 logger.info(f"  [{i}/{len(new_laws)}] [DRY-RUN] MST={mst} {prom_date} {fetched_name} -> {file_path}")
                 continue
 
@@ -441,7 +404,7 @@ def update(
         except OlderRevision:
             from core.publication import published
             if not dry_run and not published(KR_DIR.parent, "laws", str(meta.get("법령ID") or ""), mst):
-                defer_revision(KR_DIR.parent, "laws", mst, {**meta, "path": file_path})
+                defer_revision(KR_DIR.parent, "laws", mst, pending_law_metadata(mst, meta, file_path))
             continue
         except (PublicationReadError, PathCollision, PublicationWriteError, RebuildRequired, AttachmentCacheError, RecoveryStateError):
             # A damaged attachment cache stops the build. Do not record or quarantine it.

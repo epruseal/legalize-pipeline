@@ -261,7 +261,10 @@ def _record(commit, fields, records, result_counts, parent_counts, parent_trees,
                 revision = str(values[revision_key])
                 markers = [_markers(commit.message, key) for key in (identity_key, revision_key)]
                 expected_identity = str(values.get(identity_key) or "").encode()
-                if markers == [[expected_identity], [revision.encode()]]:
+                # Legacy messages (before upstream 1c6ae30) have no identity line.
+                # The body front matter then supplies the identity.
+                legacy = bool(expected_identity) and markers == [[], [revision.encode()]]
+                if legacy or markers == [[expected_identity], [revision.encode()]]:
                     originals.setdefault((identity, revision), set()).add((path, new))
     repeal = _repeal(commit)
     if repeal is None:

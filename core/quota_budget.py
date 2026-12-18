@@ -55,6 +55,10 @@ def used_today(path: Path | None = None) -> int:
     return sum(int(value) for value in load(path).get(today_key(), {}).values())
 
 
+class DailyLimitExceeded(RuntimeError):
+    """Reject the attempt before any daily write."""
+
+
 def ensure_headroom(
     *,
     expected_requests: int,
@@ -69,7 +73,7 @@ def ensure_headroom(
     projected = used + int(expected_requests)
     limit = int(daily_budget * (1 - min_headroom_ratio))
     if projected > limit:
-        raise RuntimeError(
+        raise DailyLimitExceeded(
             f"{corpus} fetch would exceed quota guardrail: "
             f"used={used} expected={expected_requests} budget={daily_budget}"
         )

@@ -473,3 +473,29 @@ def test_load_path_drift_allowlist_accepts_expected_paths_dict(tmp_path: Path):
     )
 
     assert load_path_drift_allowlist(allowlist) == {"kr/현재법/법률.md"}
+
+
+def test_three_ids_audit_missing_or_empty_suffix(tmp_path):
+    cache, repo = tmp_path / 'cache', tmp_path / 'repo'
+    suffix = 'kr/새법/법률(법률)_003.md'
+    for mst, path in enumerate(['kr/새법/법률.md', 'kr/새법/법률(법률).md', suffix], 1):
+        _write_detail(cache, str(mst), name='새법', law_id=f'{mst:03}')
+        if mst < 3:
+            _write_repo_markdown(repo, path, title='새법', law_id=f'{mst:03}', mst=str(mst))
+    for empty in (False, True):
+        if empty:
+            _write_repo_markdown(repo, suffix, title='새법', law_id='003', mst='3', body_lines=[])
+        report = audit(cache, repo)
+        assert report.final_paths == 3
+        assert [(x.law_id, x.expected_path) for x in report.missing_content] == [('003', suffix)]
+        assert failure_reasons(report, fail_on_missing_content=True) == ['missing_content=1']
+
+
+def test_audit_preserves_suffix_after_qualified_owner_moves(tmp_path):
+    cache, repo = tmp_path / 'cache', tmp_path / 'repo'
+    for mst, title, stem in [('1', '새법', '법률'), ('2', '다른법', '법률'), ('3', '새법', '법률(법률)_003')]:
+        _write_detail(cache, mst, name=title, law_id='00' + mst)
+        _write_repo_markdown(repo, f'kr/{title}/{stem}.md', title=title, law_id='00' + mst, mst=mst)
+    report = audit(cache, repo)
+    assert report.final_paths == 3
+    assert not failure_reasons(report, fail_on_missing_content=True, fail_on_path_drift=True, allowed_path_drift=set())

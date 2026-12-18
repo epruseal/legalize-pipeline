@@ -1,7 +1,7 @@
 """Fixed list of published admrule serials that the source and the cache both lack.
 
 The published detail check of the daily update exempts these serials only while
-their detail XML is absent from the cache. The check and recover_published_details
+their detail XML is absent from the cache and their publication is unambiguous. The check and recover_published_details
 (fetch_cache --published-repo) do not call the source for them. The Git publication
 history keeps their revisions. A cached detail still gets the original publication
 comparison. This is an explicit list, not a general rule. Any other absent

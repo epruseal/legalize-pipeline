@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,12 +41,12 @@ def classify_directories() -> dict:
             if f.is_file() and f.name.startswith(".") and f.name.endswith(".stale")
         ]
 
-        basenames = {f.name for f in non_hidden}
-        child_filenames = {"시행령.md", "시행규칙.md"}
-        has_child = bool(basenames & child_filenames)
-        has_parent = bool(basenames - child_filenames) and any(
-            n.endswith(".md") for n in (basenames - child_filenames)
-        )
+        documents = {f.name for f in non_hidden if f.suffix == ".md"}
+        children = {name for name in documents if re.fullmatch(
+            r"(?:시행령|시행규칙)(?:\([^/]*\)(?:_[A-Za-z0-9_-]+)?)?\.md", name
+        )}
+        has_child = bool(children)
+        has_parent = bool(documents - children)
 
         if has_child and not has_parent:
             child_only_dirs.append(str(law_dir.relative_to(LAW_REPO)))
@@ -322,7 +323,7 @@ def _verify_source(repo: Path, *, keep_documents: bool, identities: bool):
     """Check that kr/ documents equal HEAD and return what the caller asks for.
 
     The result is (documents, occupied). documents maps each path to its bytes.
-    occupied maps each relative path to its non-empty 법령ID. It returns None
+    occupied maps each relative path to its 법령ID or an empty string. It returns None
     when the repository has no commit.
     """
     from .import_laws import strict_ledgers, PathCollision
@@ -363,7 +364,7 @@ def _verify_source(repo: Path, *, keep_documents: bool, identities: bool):
                     identity = cache["identities"][oid] = _document_identity(raw)
                 if identity is _UNREADABLE:
                     unreadable = True
-                elif identity:
+                else:
                     occupied[relative] = identity
         # Finish the Git process so that its exit status is checked.
         for _ in blobs:

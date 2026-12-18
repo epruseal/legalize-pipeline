@@ -1,6 +1,7 @@
 """Current API selection, separate from publication-ordered revision history."""
 
 import hashlib
+from contextvars import copy_context
 import json
 import logging
 import os
@@ -199,7 +200,13 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
                 "rules": rules, "excluded": excluded, "supplemental": supplemental, "conflicts": conflicts,
                 "required_body_ids": sorted(required), "refreshed_details": refreshed}
     cache.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(cache.CACHE_DIR / SNAPSHOT_NAME, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
+    from .source_run import active
+    run = active.get()
+    destination = cache.CACHE_DIR / SNAPSHOT_NAME
+    if run and run.targets:
+        destination = run.directory / SNAPSHOT_NAME
+        run.snapshot = destination
+    atomic_write_text(destination, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
     return snapshot
 
 
@@ -273,12 +280,16 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
             raise RuntimeError(f"Current admrule body regression: {identity}/{serial}")
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(refresh, changed))
+        futures = [pool.submit(copy_context().run, refresh, item) for item in changed]
+        for future in futures:
+            future.result()
     return len(changed)
 
 
 def load_current_snapshot() -> dict | None:
-    path = cache.CACHE_DIR / SNAPSHOT_NAME
+    from .source_run import active
+    run = active.get()
+    path = run.snapshot if run and run.snapshot is not None else cache.CACHE_DIR / SNAPSHOT_NAME
     if not path.exists():
         return None
     snapshot = json.loads(path.read_text(encoding="utf-8"))
@@ -384,6 +395,13 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
         content = xml_to_markdown(raw).encode("utf-8")
         destinations[identity] = path
         originals = state.originals.get((identity, serial), set())
+        from .source_run import resolved_path
+        source_path = resolved_path((identity, serial), originals, content)
+        if source_path is not None:
+            if source_path != path:
+                raise RebuildRequired("Administrative rule source path changed")
+            verified[path] = hashlib.sha256(content).digest()
+            continue
         blobs = {blob for _, blob in originals}
         if len(blobs) != 1:
             raise RebuildRequired("Administrative rule rebuild required: original publication is ambiguous or absent")

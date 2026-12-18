@@ -1,0 +1,248 @@
+"""Bind ambiguous administrative publications to this update's detail responses."""
+
+import json
+import logging
+import os
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+from threading import Lock
+from uuid import uuid4
+
+from core import attachments as files
+from core import quota_budget as budget
+from core.atomic_io import atomic_write_bytes
+from core.attachments import effective_rendering
+from core.publication import document_fields, revision_evidence
+from core.xml import parse_xml
+
+from . import cache
+from .config import VALID_ADMRULE_TYPES
+from .converter import get_admrule_path, has_current_content, is_repeal_revision, xml_to_markdown
+from .snapshot import RebuildRequired
+
+active: ContextVar['SourceRun | None'] = ContextVar('admrule_update', default=None)
+_budget_lock = Lock()
+
+
+def check_budget(count: int, *, charge: bool = False) -> None:
+    """Serialize the check and charge across detail workers, including retries."""
+    with _budget_lock:
+        path = budget.STATE_FILE
+        if path.exists():
+            # The generic loader treats a damaged ledger as empty. Do not do that here.
+            ledger = json.loads(path.read_bytes())
+            today = ledger.get(budget.today_key(), {})
+            if any(type(value) is not int or value < 0 for value in today.values()):
+                raise RuntimeError('Invalid administrative request ledger')
+        budget.ensure_headroom(expected_requests=count, corpus='admrules', daily_budget=budget.DEFAULT_DAILY_BUDGET)
+        if charge:
+            budget.record_requests(count, corpus='admrules')
+
+
+def check_refetch_budget(count: int) -> None:
+    """Check both limits without charging the batch or reserving retries."""
+    try:
+        from core.quota_run import current_run
+    except ModuleNotFoundError as exc:
+        if exc.name != 'core.quota_run':
+            raise
+        run = None
+    else:
+        run = current_run()
+
+    if run is not None:
+        if run.owner != os.getpid():
+            raise RuntimeError(f'Foreign request reservation: count={count}')
+        with run.lock:
+            if (run.failed or type(run.used) is not int or type(run.amount) is not int
+                    or not 0 <= run.used <= run.amount):
+                raise RuntimeError(f'Invalid request reservation: count={count}')
+            remaining = run.amount - run.used
+            if remaining < count:
+                raise RuntimeError(f'Insufficient request reservation: count={count} remaining={remaining}')
+    try:
+        check_budget(count)
+    except RuntimeError as exc:
+        raise RuntimeError(f'Published detail budget check failed: count={count}: {exc}') from exc
+
+
+def charge_attempt() -> None:
+    check_budget(1, charge=True)
+
+
+def digest(data: bytes) -> str:
+    return sha256(data).hexdigest()
+
+
+def replay(directory: Path, serial: str, expected: str) -> tuple[bytes, bytes]:
+    """Check one archived observation against its independently retained receipt digest."""
+    if not serial.isascii() or not serial.isdecimal():
+        raise RebuildRequired('Invalid source serial')
+    receipt = (directory / f'{serial}.json').read_bytes()
+    record = json.loads(receipt)
+    xml = (directory / f'{serial}.xml').read_bytes()
+    markdown = (directory / f'{serial}.md').read_bytes()
+    if (digest(receipt) != expected or record['run'] != directory.name or record['serial'] != serial
+            or digest(xml) != record['xml'] or digest(markdown) != record['markdown']):
+        raise RebuildRequired(f'Invalid source evidence: {serial}')
+    return xml, markdown
+
+
+def verify_attachments(raw: bytes, content: bytes) -> list:
+    from .converter import _attachment_nodes, _plain_text, _source_attachment_nodes
+
+    items = document_fields(content, cached=False).get('첨부파일') or []
+    if not effective_rendering():
+        return []
+    root, _ = parse_xml(raw, context='source attachments')
+    original = _attachment_nodes(root, include_unlinked=True)
+    if not _plain_text(root):
+        original += _source_attachment_nodes(root, include_unlinked=True)
+    if len(items) != len(original):
+        raise RebuildRequired('Missing attachment evidence')
+    hashes = []
+    for source, item in zip(original, items):
+        key = files.attachment_key(source)
+        if not key or key != item.get('원문키') or not item.get('원문sha256'):
+            raise RebuildRequired('Invalid attachment link or metadata')
+        path = files.key_dir(files.rendering_root(), key) / 'file.bin'
+        if not files._file_matches(path, item['원문sha256'], item['원문크기']):
+            raise RebuildRequired(f'Changed attachment bytes: {key}')
+        hashes.append(item['원문sha256'])
+    return hashes
+
+
+class SourceRun:
+    def __init__(self, state):
+        self.directory = cache.CACHE_DIR / 'source-evidence' / uuid4().hex
+        self.originals = {key: frozenset(values) for key, values in state.originals.items() if len(values) > 1}
+        self.targets = {serial: identity for identity, serial in self.originals}
+        self.snapshot = None
+        self.observed = {}
+        self.decisions = {}
+        if self.targets:
+            evidence = revision_evidence(state)
+            for identity, serial in self.originals:
+                if (not serial.isascii() or not serial.isdecimal()
+                        or evidence.get(serial) != {('admrules', identity)}):
+                    raise RebuildRequired(f'Ambiguous source identity or kind: {identity}/{serial}')
+
+    def capture(self, serial: str, raw: bytes) -> None:
+        from .import_admrules import metadata_from_raw
+
+        identity = self.targets[serial]
+        root, _ = parse_xml(raw, context='admrule source observation')
+        metadata = metadata_from_raw(raw)
+        ids = {(node.text or '').strip() for node in root.iter('행정규칙ID')}
+        if (ids != {identity} or metadata['행정규칙ID'] != identity or not metadata['행정규칙명'].strip()
+                or metadata['행정규칙일련번호'] != serial or metadata['행정규칙종류'] not in VALID_ADMRULE_TYPES
+                or is_repeal_revision(metadata) or not has_current_content(raw)):
+            raise RebuildRequired(f'Invalid source detail: {identity}/{serial}')
+        if serial in self.observed:
+            if self.read(serial) != raw:
+                raise RebuildRequired(f'Conflicting source responses: {identity}/{serial}')
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(self.directory / f'{serial}.xml', raw)
+        self.observed[serial] = (digest(raw), datetime.now(timezone.utc).isoformat())
+
+    def read(self, serial: str) -> bytes:
+        raw = (self.directory / f'{serial}.xml').read_bytes()
+        if digest(raw) != self.observed[serial][0]:
+            raise RebuildRequired(f'Changed source XML: {serial}')
+        return raw
+
+    def collect(self) -> None:
+        from .api_client import get_admrule_detail
+
+        missing = sorted(self.targets.keys() - self.observed.keys())
+        if missing:
+            check_budget(len(missing))
+        for serial in missing:
+            get_admrule_detail(serial, refresh=True)
+            if serial not in self.observed:
+                raise RebuildRequired(f'No live response for {serial}')
+
+    def decide(self, repo=None, selection=None) -> None:
+        from .import_admrules import _current_documents, metadata_from_raw
+        from core.publication import publication_state
+
+        registry = {}
+        if self.targets and repo is not None:
+            registry.update((path, identity) for identity, path, _ in _current_documents(repo))
+            originals = publication_state(repo).originals
+            for identity, serial in selection.items():
+                entries = originals.get((identity, serial), set())
+                if len(entries) == 1:
+                    registry[next(iter(entries))[0].decode()] = identity
+        for serial, identity in sorted(self.targets.items()):
+            raw = self.read(serial)
+            selected = selection is not None and selection.get(identity) == serial
+            path = get_admrule_path(metadata_from_raw(raw), registry=registry if selected else {})
+            content = xml_to_markdown(raw).encode()
+            hashes = verify_attachments(raw, content)
+            xml_hash, observed_at = self.observed[serial]
+            record = dict(run=self.directory.name, observed_at=observed_at, identity=identity, serial=serial,
+                          xml=xml_hash, path=path, markdown=digest(content), rendering=effective_rendering(),
+                          attachments=hashes)
+            receipt = json.dumps(record, sort_keys=True).encode()
+            atomic_write_bytes(self.directory / f'{serial}.md', content)
+            atomic_write_bytes(self.directory / f'{serial}.json', receipt)
+            self.decisions[identity, serial] = (path, digest(receipt))
+            logging.getLogger(__name__).info('Source receipt run=%s id=%s serial=%s sha256=%s',
+                                             self.directory.name, identity, serial, digest(receipt))
+
+    def finalize(self) -> None:
+        for key, (_, expected) in self.decisions.items():
+            serial = key[1]
+            raw, content = replay(self.directory, serial, expected)
+            verify_attachments(raw, content)
+            if xml_to_markdown(raw).encode() != content:
+                raise RebuildRequired(f'Changed source rendering: {serial}')
+
+    @contextmanager
+    def staged_details(self):
+        """Restore active files on a write error or a rejected publication."""
+        backups = {}
+        try:
+            for serial in self.targets:
+                target = cache.CACHE_DIR / f'{serial}.xml'
+                backup = self.directory / f'{serial}.previous'
+                if target.exists():
+                    atomic_write_bytes(backup, target.read_bytes())
+                backups[target] = backup
+                cache.put_detail(serial, self.read(serial))
+            if self.snapshot is not None:
+                from .snapshot import SNAPSHOT_NAME
+                target = cache.CACHE_DIR / SNAPSHOT_NAME
+                backup = self.directory / 'snapshot.previous'
+                if target.exists():
+                    atomic_write_bytes(backup, target.read_bytes())
+                backups[target] = backup
+                atomic_write_bytes(target, self.snapshot.read_bytes())
+            yield
+        except BaseException:
+            for target, backup in reversed(backups.items()):
+                if backup.exists():
+                    backup.replace(target)
+                else:
+                    target.unlink(missing_ok=True)
+            raise
+        else:
+            for backup in backups.values():
+                backup.unlink(missing_ok=True)
+
+
+def resolved_path(key, entries, content: bytes | None = None) -> str | None:
+    run = active.get()
+    if run is None or key not in run.decisions:
+        return None
+    if run.originals[key] != entries:
+        raise RebuildRequired(f'Changed publication evidence: {key}')
+    path, expected = run.decisions[key]
+    if content is not None and replay(run.directory, key[1], expected)[1] != content:
+        raise RebuildRequired(f'Changed verified source bytes: {key}')
+    return path

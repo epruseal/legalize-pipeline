@@ -9,6 +9,26 @@ import pytest
 from core.atomic_io import atomic_write_bytes, atomic_write_text
 
 
+def test_close_failure_does_not_close_reused_fd(tmp_path, monkeypatch):
+    target = tmp_path / 'output'
+    close = os.close
+    reused = []
+
+    def fail_once(fd):
+        close(fd)
+        if not reused:
+            reused.append(os.open(os.devnull, os.O_RDONLY))
+            assert reused[0] == fd
+            raise OSError('delayed close error')
+
+    monkeypatch.setattr(os, 'close', fail_once)
+    with pytest.raises(OSError, match='delayed close error'):
+        atomic_write_bytes(target, b'new')
+    os.fstat(reused[0])
+    close(reused[0])
+    assert not target.exists() and not list(tmp_path.glob('*.tmp'))
+
+
 @pytest.mark.parametrize("mode", ["short", "zero", "exception"])
 def test_partial_write_preserves_atomic_contract(tmp_path, monkeypatch, mode):
     target = tmp_path / "output"

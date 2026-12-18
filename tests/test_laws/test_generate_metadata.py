@@ -388,7 +388,8 @@ def test_verified_owners_match_work_tree_scan(tmp_path: Path, monkeypatch):
     _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "seed")
     monkeypatch.setattr(import_laws, "KR_DIR", repo / "kr")
     expected = import_laws._occupied_paths()
-    assert set(expected.values()) == {"001", "003"}
+    assert set(expected.values()) == {"001", "", "003"}
+    assert expected["kr/법1/법률.md"] == ""
     assert list(gen_meta.verified_occupied_paths(repo).items()) == list(expected.items())
     assert list(import_laws._clean_occupied_paths().items()) == list(expected.items())
 
@@ -424,3 +425,15 @@ def test_verified_owners_follow_a_changed_identity_at_the_same_path(tmp_path: Pa
     _git(repo, "add", "kr")
     _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "next")
     assert gen_meta.verified_occupied_paths(repo) == import_laws._occupied_paths() == {"kr/법/법률.md": "002"}
+
+
+@pytest.mark.parametrize('name', ['시행령(대통령령).md', '시행규칙(총리령)_003.md'])
+def test_qualified_child_does_not_count_as_parent(tmp_path, monkeypatch, name):
+    monkeypatch.setattr(gen_meta, 'LAW_REPO', tmp_path)
+    monkeypatch.setattr(gen_meta, 'KR_DIR', tmp_path / 'kr')
+    folder = tmp_path / 'kr' / '새법'
+    folder.mkdir(parents=True)
+    (folder / name).touch()
+    assert gen_meta.classify_directories()['child_only_dirs'] == ['kr/새법']
+    (folder / '법률(법률)_004.md').touch()
+    assert not gen_meta.classify_directories()['child_only_dirs']
