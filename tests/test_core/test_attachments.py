@@ -764,7 +764,7 @@ def test_normalize_converted(raw, expected):
 
 FAKE_KORDOC = textwrap.dedent("""\
     #!{python}
-    import os, sys, time
+    import json, os, sys, time
     args = sys.argv[1:]
     if args == ["--version"]:
         sys.stdout.write(os.environ.get("FAKE_KORDOC_VERSION", "4.25.56\\n"))
@@ -778,8 +778,8 @@ FAKE_KORDOC = textwrap.dedent("""\
         for line in iter(channel.readline, b""):
             message = json.loads(line)
             opts = message["opts"]
-            # The options commander builds for `kordoc --no-ocr -o <output>`.
-            expected = {{"jobs": "1", "format": "markdown", "headerFooter": True, "tables": True,
+            # The options commander builds for `kordoc --no-ocr --format json --image-refs -o <output>`.
+            expected = {{"jobs": "1", "format": "json", "imageRefs": True, "headerFooter": True, "tables": True,
                         "images": True, "ocr": False}}
             assert {{k: v for k, v in opts.items() if k != "output"}} == expected, opts
             try:
@@ -791,7 +791,7 @@ FAKE_KORDOC = textwrap.dedent("""\
             mode, _, rest = data.partition(b"\\n")
             mode = mode.decode().split(":", 1)[1]
             if mode in ("ok", "worker_partial"):
-                open(opts["output"], "wb").write(rest)
+                open(opts["output"], "wb").write(json.dumps(dict(success=True, markdown=rest.decode())).encode())
             elif mode == "worker_no_output":
                 channel.write(json.dumps({{"ok": True, "output": []}}).encode() + b"\\n")
                 continue
@@ -805,15 +805,15 @@ FAKE_KORDOC = textwrap.dedent("""\
             ok = mode == "ok"
             channel.write(json.dumps({{"ok": ok, "output": []}}).encode() + b"\\n")
         sys.exit(0)
-    assert args[0] == "--no-ocr" and args[1] == "-o", args
-    output, source = args[2], args[3]
+    assert args[:5] == ["--no-ocr", "--format", "json", "--image-refs", "-o"], args
+    output, source = args[5], args[6]
     with open(os.environ["FAKE_KORDOC_LOG"], "a") as log:
         log.write(" ".join(args) + "\\n")
     data = open(source, "rb").read()
     mode, _, rest = data.partition(b"\\n")
     mode = mode.decode().split(":", 1)[1]
     if mode in ("ok", "worker_partial", "worker_sleep", "worker_exit", "worker_garbage", "worker_no_output"):
-        open(output, "wb").write(rest)
+        open(output, "wb").write(json.dumps(dict(success=True, markdown=rest.decode())).encode())
     elif mode == "unsupported_stdout":
         print('{{"code": "UNSUPPORTED_FORMAT"}}'); sys.exit(1)
     elif mode == "unsupported_stderr":
@@ -884,9 +884,9 @@ def test_convert_success_normalizes_and_records(attachment_store, kordoc, monkey
     assert record["source_sha256"] == meta["sha256"] and record["converter"] == "kordoc 4.25.56"
     assert record["sha256"] == hashlib.sha256((directory / "converted.md").read_bytes()).hexdigest()
     call = kordoc.log.read_text().split()
-    assert call[:2] == ["--no-ocr", "-o"]
-    assert Path(call[2]).parent.parent == directory and not Path(call[2]).parent.exists()
-    assert call[3] == str(directory / "file.bin")
+    assert call[:5] == ["--no-ocr", "--format", "json", "--image-refs", "-o"]
+    assert Path(call[5]).parent.parent == directory and not Path(call[5]).parent.exists()
+    assert call[6] == str(directory / "file.bin")
     assert sorted(p.name for p in directory.iterdir()) == [".lock", "convert.json", "converted.md", "file.bin", "meta.json"]
 
 
@@ -1066,7 +1066,8 @@ def test_preparation_uses_one_worker_and_closes_it(attachment_store, kordoc, mon
     assert len(workers) == 1 and workers[0]._process is None
 
 
-def test_real_kordoc_image_links_are_repeatable(attachment_store, monkeypatch):
+@pytest.mark.parametrize("fmt", ["docx", "hwpx"])
+def test_real_kordoc_image_links_are_repeatable(attachment_store, monkeypatch, fmt):
     from base64 import b64decode
     from io import BytesIO
     from zipfile import ZipFile
@@ -1074,24 +1075,36 @@ def test_real_kordoc_image_links_are_repeatable(attachment_store, monkeypatch):
     kordoc = os.environ.get("KORDOC_BIN") or str(Path.home() / ".local/lib/kordoc/node_modules/.bin/kordoc")
     if not Path(kordoc).exists():
         pytest.skip("kordoc is not installed")
-    body = "별표 본문 images/.converted.md.tmp-abc/image_001.png"
+    body = "별표 본문 images/.converted.md.tmp-abc/image_001.png ![image](image_999.png) ![image](image_001.png)"
     image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aB7sAAAAASUVORK5CYII=")
     source = BytesIO()
     with ZipFile(source, "w") as doc:
-        doc.writestr("[Content_Types].xml", '''<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-            <Override PartName="/word/document.xml"
-            ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>''')
-        doc.writestr("word/document.xml", f'''<w:document
-            xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
-            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-            <w:body><w:p><w:r><w:t>{body}</w:t></w:r></w:p>
-            <w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>''')
-        doc.writestr("word/_rels/document.xml.rels", '''<Relationships
-            xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
-            Target="media/image1.png"/></Relationships>''')
-        doc.writestr("word/media/image1.png", image)
+        if fmt == "hwpx":
+            body = "다른 링크 ![image](image_999.png) 코드 예시: `![image](image_001.png)`"
+            doc.writestr('mimetype', 'application/hwp+zip')
+            doc.writestr('Contents/content.hpf', '''<opf:package xmlns:opf="http://www.idpf.org/2007/opf/">
+              <opf:metadata><opf:meta name="generator" content="kordoc"/>
+              <opf:meta name="kordoc-layout" content="default"/></opf:metadata></opf:package>''')
+            doc.writestr('Contents/section0.xml', '''<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+              xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core">
+              <hp:p><hp:run charPrIDRef="0"><hp:t>다른 링크 ![image](image_999.png) 코드 예시: </hp:t></hp:run><hp:run charPrIDRef="4"><hp:t>![image](image_001.png)</hp:t></hp:run></hp:p>
+              <hp:p><hp:run><hp:pic><hc:img binaryItemIDRef="pic1"/></hp:pic></hp:run></hp:p></hs:sec>''')
+            doc.writestr('BinData/pic1.png', image)
+        else:
+            doc.writestr("[Content_Types].xml", '''<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                <Override PartName="/word/document.xml"
+                ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>''')
+            doc.writestr("word/document.xml", f'''<w:document
+                xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                <w:body><w:p><w:r><w:t>{body}</w:t></w:r></w:p>
+                <w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>''')
+            doc.writestr("word/_rels/document.xml.rels", '''<Relationships
+                xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+                Target="media/image1.png"/></Relationships>''')
+            doc.writestr("word/media/image1.png", image)
     results = []
     version = att.kordoc_version(kordoc)
     with att.KordocWorker(kordoc) as worker:
@@ -1104,10 +1117,24 @@ def test_real_kordoc_image_links_are_repeatable(attachment_store, monkeypatch):
             directory = attachment_store.dir(key)
             markdown = (directory / "converted.md").read_bytes()
             bundle, = (directory / "images").iterdir()
-            assert markdown.decode().split() == f"{body} ![image](images/{bundle.name}/image_001.png)".split()
+            assert markdown.decode().splitlines()[0] == body
+            assert markdown.decode().endswith(f"![image](images/{bundle.name}/image_001.png)\n")
             assert (bundle / "image_001.png").read_bytes() == image
             results.append((markdown, (directory / "convert.json").read_bytes()))
     assert results[0] == results[1]
+
+
+def test_ambiguous_image_reference_keeps_original_text(tmp_path):
+    (tmp_path / "image_001.png").write_bytes(b"image")
+    text = "`![image](image_001.png)`\n\n![image](image_001.png)"
+    assert att._link_images(text, [{"type": "image", "text": "image_001.png"}], tmp_path, "digest") == text
+
+
+@pytest.mark.parametrize("raw", ["plain Markdown", '{"success":true,"markdown":"images/.kordoc.tmp-test/image_001.png"}'])
+def test_reject_non_json_and_temporary_links(tmp_path, raw):
+    output = tmp_path / ".kordoc.tmp-test.json"
+    output.write_text(raw)
+    assert att._read_kordoc_output(output, tmp_path) == ("failed", "converter_error")
 
 
 def test_image_generations_survive_interruption(attachment_store, monkeypatch):
@@ -1127,8 +1154,9 @@ def test_image_generations_survive_interruption(attachment_store, monkeypatch):
             for i, data in enumerate(pictures):
                 image = folder / f"image_{i}.png"
                 image.write_bytes(data)
-                links.append(f'<img alt="그림" src="{image.relative_to(path.parent)}">')
-            path.write_text(literal + "\n".join(links))
+                links.append(f'<img src="{image.name}" alt="그림">')
+            blocks = [{"type": "image", "text": f"image_{i}.png"} for i in range(len(pictures))]
+            path.write_text(json.dumps(dict(success=True, markdown=literal + "\n".join(links), blocks=blocks)))
             return True
 
     def convert():
@@ -1138,7 +1166,7 @@ def test_image_generations_survive_interruption(attachment_store, monkeypatch):
     old, = (directory / "images").iterdir()
     markdown = directory / "converted.md"
     before = markdown.read_text()
-    assert before == literal + ''.join(f'<img alt="그림" src="images/{old.name}/image_{i}.png">\n' for i in range(2))
+    assert before == literal + ''.join(f'<img src="images/{old.name}/image_{i}.png" alt="그림">\n' for i in range(2))
     (directory / "convert.json").unlink()  # Force another conversion of the same source.
     pictures[:] = [b"new"]
     with monkeypatch.context() as m:
@@ -1152,7 +1180,7 @@ def test_image_generations_survive_interruption(attachment_store, monkeypatch):
     assert [p.read_bytes() for p in sorted(old.iterdir())] == [b"one", b"two"]
     assert convert() == "converted"
     new, = set((directory / "images").iterdir()) - {old}
-    assert markdown.read_text() == literal + f'<img alt="그림" src="images/{new.name}/image_0.png">\n'
+    assert markdown.read_text() == literal + f'<img src="images/{new.name}/image_0.png" alt="그림">\n'
     assert [p.read_bytes() for p in new.iterdir()] == [b"new"]
     assert not list(directory.glob(".*.tmp-*"))
 

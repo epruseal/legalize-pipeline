@@ -692,9 +692,9 @@ def kordoc_version(kordoc: str) -> str | None:
     return version or None
 
 
-# The options commander builds for `kordoc --no-ocr -o <output> <file>` in kordoc 4.25.x.
+# The options commander builds for `kordoc --no-ocr --format json --image-refs -o <output> <file>` in kordoc 4.25.x.
 # convertFiles reads only the options set here. Keep them in step with the per-file arguments.
-_WORKER_OPTIONS = {"jobs": "1", "format": "markdown", "headerFooter": True, "tables": True,
+_WORKER_OPTIONS = {"jobs": "1", "format": "json", "imageRefs": True, "headerFooter": True, "tables": True,
                    "images": True, "ocr": False}
 WORKER_RESTART_FILES = 200
 WORKER_PROBE_TIMEOUT = 60.0
@@ -704,7 +704,7 @@ class KordocWorker:
     """One resident `kordoc __convert-worker` process that converts many files.
 
     kordoc --jobs uses this hidden command. Each IPC message runs the same convertFiles
-    function as `kordoc --no-ocr -o <output> <file>`, so one node start serves many files.
+    function as `kordoc --no-ocr --format json --image-refs -o <output> <file>`, so one node start serves many files.
     The worker reports only success. Any other result returns False, and the caller then
     runs the per-file command, which decides the failure reason.
     """
@@ -822,14 +822,15 @@ def _run_kordoc(kordoc: str, source: Path, directory: Path, timeout: float,
     """
     if worker is not None:
         with tempfile.TemporaryDirectory(dir=directory, prefix=".kordoc.tmp-") as stage:
-            output = Path(stage) / (Path(stage).name + ".md")
+            output = Path(stage) / (Path(stage).name + ".json")
             if worker.convert(source, str(output), timeout) and output.exists():
                 return _read_kordoc_output(output, directory)
     # A failed worker can leave partial images. Never reuse its staging directory.
     with tempfile.TemporaryDirectory(dir=directory, prefix=".kordoc.tmp-") as stage:
-        output = Path(stage) / (Path(stage).name + ".md")
+        output = Path(stage) / (Path(stage).name + ".json")
         try:
-            completed = subprocess.run([kordoc, "--no-ocr", "-o", str(output), str(source)],
+            completed = subprocess.run([kordoc, "--no-ocr", "--format", "json", "--image-refs",
+                                        "-o", str(output), str(source)],
                                        capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return "failed", "timeout"
@@ -848,31 +849,58 @@ def _image_digest(folder: Path) -> str:
     return hashlib.sha256(json.dumps(files, separators=(",", ":")).encode()).hexdigest()
 
 
+# The JSON Markdown has no output stem. Only image blocks identify generated links.
+_IMAGE_LINK = re.compile(r'(?:!\[image\]\(|<img\s+src=")(image_[\w.-]+)(?=[)"])')
+
+
+def _image_references(value) -> Iterator[tuple[str, bool]]:
+    """Visit image blocks and literal references in document order, including table cells."""
+    if isinstance(value, list):
+        for item in value:
+            yield from _image_references(item)
+    elif isinstance(value, dict):
+        if value.get("type") == "image":
+            yield value.get("text", ""), True
+        elif value.get("table") or value.get("cells") or value.get("blocks"):
+            yield from _image_references(value.get("table") or value.get("cells") or value.get("blocks"))
+        elif isinstance(value.get("text"), str):
+            for match in _IMAGE_LINK.finditer(value["text"]):
+                yield match[1], False
+
+
+def _link_images(text: str, blocks: list, images: Path, digest: str) -> str:
+    # A paragraph can contain the same literal as the image block. Do not guess
+    # which occurrence to change if the block sequence and the Markdown disagree.
+    refs = list(_image_references(blocks))
+    if [name for name, _ in refs] != _IMAGE_LINK.findall(text):
+        return text
+    ordered = iter(refs)
+
+    def replace(match: re.Match[str]) -> str:
+        name, generated = next(ordered)
+        if not generated or not (images / name).is_file():
+            return match[0]
+        return match[0][:-len(name)] + f"images/{digest}/{name}"
+
+    return _IMAGE_LINK.sub(replace, text)
+
+
 def _read_kordoc_output(output: Path, directory: Path) -> tuple[str, str]:
     try:
-        raw = output.read_bytes()
-    except FileNotFoundError:
+        result = json.loads(output.read_text(encoding="utf-8"))
+    except (FileNotFoundError, UnicodeDecodeError, ValueError, RecursionError):
         return "failed", "converter_error"
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
+    if not isinstance(result, dict) or result.get("success") is not True:
+        return "failed", "converter_error"
+    text = result.get("markdown")
+    if not isinstance(text, str) or output.stem in text:
         return "failed", "converter_error"
     images = output.parent / "images" / output.stem
     target = None
     if images.is_dir():
         digest = _image_digest(images)
         target = directory / "images" / digest
-        # Match only the two link forms that kordoc emits for this invocation.
-        prefix = re.escape(f"images/{output.stem}/")
-        link = re.compile(r'(!\[image\]\(|<img\b[^>]*?\ssrc=")' + prefix + r'(image_[\w.-]+)(?=[)"])')
-
-        def stable_link(match: re.Match[str]) -> str:
-            name = match[2]
-            if not (images / name).is_file():
-                return match[0]
-            return f"{match[1]}images/{digest}/{name}"
-
-        text = link.sub(stable_link, text)
+        text = _link_images(text, result.get("blocks", []), images, digest)
     markdown = normalize_converted(text)
     if markdown == "":
         return "failed", "empty_output"
