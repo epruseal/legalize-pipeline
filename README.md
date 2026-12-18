@@ -378,6 +378,8 @@ Markdown 변환 규칙:
 
 인수는 완성 bare 출력의 바깥 및 안쪽 schema, corpus, 날짜 기준, 원천 날짜 필드와 build HEAD를 검사합니다. build HEAD는 고정 기준점이며 현재 HEAD와 같거나 조상이어야 합니다. 후속 update는 같은 manifest를 재사용하며 manifest를 수정하지 않습니다. 완전한 Git 이력이 필요합니다. shallow, graft, replace, partial 및 promisor 저장소와 빈 역사 identity는 지원하지 않습니다. 행정규칙은 필터 없는 `--commit` 호출만 지원하며 full build snapshot 정책과 applied boolean을 확인합니다. applied 값은 true와 false 모두 정상입니다. 각 revision의 `repeal` boolean은 build HEAD의 검증된 본문 또는 폐지 사건 종류와 일치해야 합니다. 선행 본문이 없는 정상 폐지 사건도 전량 대조에 포함합니다. 원 ID가 없는 폐지나 명시 종류가 폐지와 모순되는 사건은 명시 인수와 후보 게시 전에 거부합니다. 종류 표식 없는 정상 compiler 폐지는 허용하며 manifest 전량 대조는 고정 build HEAD에만 적용합니다.
 
+build HEAD와 현재 HEAD가 같으면 게시 근거 캐시를 재사용합니다. 다르면 해당 저장소의 캐시만 비우고 build 전체 대조를 끝낸 뒤 현재 이력 전체를 검사합니다. 두 근거를 동시에 보관하지 않기 위해 후속 인수를 반복할 때마다 현재 이력을 다시 읽습니다. 두 검사 모두 실패할 입력에서는 build 오류가 먼저 나타날 수 있습니다.
+
 시행일 전용 경로나 확정 기록이 있는 저장소는 legacy 호출에서도 거부합니다. 일반 `시행일자` 필드는 거부 근거가 아닙니다. manifest 없는 종전 명령은 legacy로 유지하지만 검증된 compiler 인수 성공으로 세지 않습니다. 표식과 manifest를 제거한 출처 불명 clone의 날짜 모드는 판별하지 못합니다. 이 한계는 시행일 저장소 지원이나 guard 우회 권한이 아닙니다.
 
 법령 직접 함수의 반환은 처리 결과까지입니다. 쓰기 CLI는 metadata 후처리까지 마쳐야 성공하며 dry-run CLI는 metadata를 쓰지 않습니다. 행정규칙 증분에서 같은 ID와 일련번호에 여러 원 게시 경로나 본문이 있으면 당회 상세 응답으로 검증합니다. 이 판본은 상세 부재 면제를 적용하지 않습니다. [충돌 처리와 증거](admrules/README.md#같은-판본의-원-게시-충돌)를 참고하세요. 아래 원 게시 대조와 면제는 충돌이 없는 판본에 적용합니다.

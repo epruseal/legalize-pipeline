@@ -1,9 +1,11 @@
 """Check compiler baseline guards before callers receive data."""
 import json
 import subprocess
+import weakref
 
 import pytest
 
+from core import compiler_handoff, publication
 from core.compiler_handoff import CompilerHandoffError, require_compiler_handoff
 
 
@@ -11,26 +13,80 @@ def git(repo, *args):
     return subprocess.check_output(['git', '-C', str(repo), *args])
 
 
-@pytest.fixture
-def baseline(tmp_path):
+def make_baseline(tmp_path, corpus):
     repo = tmp_path / 'repo'
     repo.mkdir()
     git(repo, 'init', '-q')
     git(repo, 'config', 'user.name', 'Fixture')
     git(repo, 'config', 'user.email', 'fixture@example.invalid')
-    path = repo / 'kr' / 'fixture' / '법률.md'
+    law = corpus == 'laws'
+    path = repo / 'kr' / 'fixture' / '법률.md' if law else repo / 'fixture' / '본문.md'
     path.parent.mkdir(parents=True)
-    path.write_text("---\n법령ID: '1'\n법령MST: '10'\n---\n본문\n")
+    identity, serial = ('법령ID', '법령MST') if law else ('행정규칙ID', '행정규칙일련번호')
+    path.write_text(f"---\n{identity}: '1'\n{serial}: '10'\n---\n본문\n")
     git(repo, 'add', '.')
     git(repo, 'commit', '-qm', 'fixture')
     head = git(repo, 'rev-parse', 'HEAD').decode().strip()
     manifest = {'schema_version': 1, 'head_commit_sha': head, 'output_kind': 'bare',
                 'commit_date_basis': 'promulgation', 'source_date_field': '공포일자',
-                'date_index': {'schema_version': 1, 'head_commit_sha': head, 'dataset': 'laws',
+                'date_index': {'schema_version': 1, 'head_commit_sha': head, 'dataset': corpus,
                                'basis': 'promulgation', 'revisions': [{'identity': '1', 'revision': '10'}]}}
+    if not law:
+        manifest.update(source_date_field='발령일자', current_snapshot_policy='required_for_full_build',
+                        current_snapshot_applied=False)
+        manifest['date_index']['revisions'][0]['repeal'] = False
     target = tmp_path / 'manifest.json'
     target.write_text(json.dumps(manifest))
-    return repo, target, manifest
+    return repo, target, manifest, path
+
+
+@pytest.fixture
+def baseline(tmp_path):
+    return make_baseline(tmp_path, 'laws')[:3]
+
+
+@pytest.mark.parametrize('corpus', ['laws', 'admrules'])
+def test_handoff_keeps_one_history_per_checkout(tmp_path, monkeypatch, corpus):
+    repo, path, manifest, document = make_baseline(tmp_path, corpus)
+    index = manifest['date_index']
+    other = repo.parent / 'other'
+    git(repo, 'clone', '-q', '.', str(other))
+    unrelated = publication.publication_state(other)
+    read = publication._publications
+    reads = []
+    refs = []
+
+    def observe(key, tip):
+        assert all(ref() is None for ref in refs), 'Previous history is still live'
+        state = read(key, tip)
+        reads.append(tip)
+        refs.append(weakref.ref(state))
+        return state
+
+    monkeypatch.setattr(publication, '_publications', observe)
+    monkeypatch.setattr(compiler_handoff, '_publications', observe)
+
+    def check():
+        require_compiler_handoff(repo, corpus, manifest=path, attachments='off')
+
+    build = manifest['head_commit_sha']
+    check()
+    check()
+    assert reads == [build]
+    document.write_text(document.read_text().replace("'10'", "'11'"))
+    git(repo, 'commit', '-qam', 'successor')
+    tip = git(repo, 'rev-parse', 'HEAD').decode().strip()
+    for _ in range(2):
+        reads.clear()
+        check()
+        assert reads == [build, tip]
+        assert (corpus, '1', '11') in publication.publication_state(repo).records
+        assert publication.publication_state(other) is unrelated
+
+    index['revisions'].append(dict(index['revisions'][0], revision='11'))
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(CompilerHandoffError, match='no verified publication identity'):
+        check()
 
 
 def test_same_manifest_allows_successor(baseline):
@@ -62,18 +118,23 @@ def test_manifest_rejects_invalid_inner_contract(baseline, field, value):
         require_compiler_handoff(repo, 'laws', manifest=path, attachments='off')
 
 
-@pytest.mark.parametrize('kind', ['duplicate', 'omitted', 'successor_identity'])
-def test_manifest_and_successor_are_complete(baseline, kind):
+@pytest.mark.parametrize('corpus', ['laws', 'admrules'])
+def test_handoff_rejects_missing_successor_identity(tmp_path, corpus):
+    repo, path, _, document = make_baseline(tmp_path, corpus)
+    serial = '법령MST' if corpus == 'laws' else '행정규칙일련번호'
+    document.write_text(f"---\n{serial}: '11'\n---\n교정본문\n")
+    git(repo, 'commit', '-qam', 'invalid successor')
+    with pytest.raises(CompilerHandoffError, match='historical body has no publication identity'):
+        require_compiler_handoff(repo, corpus, manifest=path, attachments='off')
+
+
+@pytest.mark.parametrize('kind', ['duplicate', 'omitted'])
+def test_manifest_is_complete(baseline, kind):
     repo, path, manifest = baseline
     if kind == 'duplicate':
         manifest['date_index']['revisions'] *= 2
-    elif kind == 'omitted':
-        manifest['date_index']['revisions'] = []
     else:
-        target = repo / 'kr' / 'fixture' / '법률.md'
-        target.write_text("---\n법령MST: '11'\n---\n교정본문\n")
-        git(repo, 'add', '.')
-        git(repo, 'commit', '-qm', 'invalid successor')
+        manifest['date_index']['revisions'] = []
     path.write_text(json.dumps(manifest))
     with pytest.raises(CompilerHandoffError):
         require_compiler_handoff(repo, 'laws', manifest=path, attachments='off')
