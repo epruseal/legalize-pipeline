@@ -74,6 +74,10 @@ def _status_offset(data: bytes) -> int | None:
         parser.Parse(data, True)
     except (expat.ExpatError, ValueError, LookupError):
         return None
+    finally:
+        # The handlers refer to the parser and to ``data``. Break that cycle, so that each file
+        # is freed at once and the memory stays one file also for many observed sources.
+        parser.StartDoctypeDeclHandler = parser.StartElementHandler = parser.EndElementHandler = None
     return offset
 
 

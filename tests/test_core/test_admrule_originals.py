@@ -188,6 +188,23 @@ def test_candidate_refuses_other_forms(case):
     assert original_candidate(received, sha(original)) is None
 
 
+STATUS_PAIRS = {
+    # Each pair differs in one status byte or one value, so only a classifier guard refuses it.
+    'duplicate-second-changed': ('<현행여부>Y</현행여부><현행여부>Y</현행여부>', '<현행여부>Y</현행여부><현행여부>N</현행여부>'),
+    'y-to-x': ('<현행여부>Y</현행여부>', '<현행여부>X</현행여부>'),
+    'y-to-space': ('<현행여부>Y</현행여부>', '<현행여부> </현행여부>'),
+    'two-char-value': ('<현행여부>YN</현행여부>', '<현행여부>NN</현행여부>'),
+}
+
+
+@pytest.mark.parametrize('case', sorted(STATUS_PAIRS))
+def test_candidate_refuses_a_one_byte_change_outside_one_status_value(case):
+    template = '<AdmRulService><행정규칙기본정보>{}</행정규칙기본정보><조문내용>본문</조문내용></AdmRulService>'
+    original, received = (template.format(value).encode() for value in STATUS_PAIRS[case])
+    assert len(original) == len(received)
+    assert original_candidate(received, sha(original)) is None
+
+
 def test_candidate_refuses_a_file_over_the_limit():
     original = BASE['1001'] + b' ' * admrule_originals.LIMIT
     assert original_candidate(flip(original), sha(original)) is None
@@ -332,7 +349,15 @@ def test_store_failure_before_the_reference_transaction_keeps_the_repository(roo
         raise OSError('injected')
 
     if failure == 'link':
-        monkeypatch.setattr(admrule_originals.os, 'link', fail)
+        link, store = admrule_originals.os.link, root / 'originals'
+
+        def store_link(source, target, *args, **kwargs):
+            # Fail only for the store, so that the pack copy of a later publication still works.
+            if Path(target).parent == store:
+                fail()
+            return link(source, target, *args, **kwargs)
+
+        monkeypatch.setattr(admrule_originals.os, 'link', store_link)
     else:
         monkeypatch.setattr(admrule_originals, '_fsync_folder', fail)
     with pytest.raises(EnforcementUpdateError):
@@ -510,6 +535,70 @@ def test_adoption_refuses_when_the_last_source_cannot_be_restored(root):
     assert repository_state(repo) == before
     assert not git(repo, 'for-each-ref', enforcement_update.STATE_REF)
     assert files(root / 'originals') is None
+
+
+def put_state(repo, value):
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, indent=1).encode()
+    blob = subprocess.run(['git', '-C', str(repo), 'hash-object', '-w', '--stdin'], input=data,
+                          capture_output=True, check=True).stdout.decode().strip()
+    git(repo, 'update-ref', enforcement_update.STATE_REF, blob)
+
+
+def test_status_x_of_the_same_length_is_refused(root):
+    repo, _, cache = adopted(root)
+    (cache / '1003.xml').write_bytes(BASE['1003'].replace(status('Y'), status('X')))
+    refused(root, repo, cache, 'A published source changed: 1003.xml')
+
+
+def test_observed_digest_in_the_state_does_not_skip_the_classifier(root):
+    repo, _, cache = adopted(root)
+    changed = BASE['1001'].replace('본문1'.encode(), '본문9'.encode())
+    (cache / '1001.xml').write_bytes(changed)
+    value = state(repo)
+    value['observed'] = {'1001.xml': sha(changed)}
+    put_state(repo, value)
+    refused(root, repo, cache, 'A published source changed: 1001.xml')
+
+
+def big_sources(count, size):
+    body = '가' * (size // 3)
+    return {f'{3000 + i}': srule(f'B{i}', f'{3000 + i}', f'큰 지침 {i}', '20200101', '20200201', body + str(i),
+                                 'Y' if i % 2 else 'N') for i in range(count)}
+
+
+def restore_peak(root, count, size):
+    import tracemalloc
+
+    sources = big_sources(count, size)
+    repo, manifest, cache = baseline(root, sources)
+    for name in list(sources)[::2]:
+        (cache / f'{name}.xml').write_bytes(flip(sources[name]))
+    run = options(root, CORPUS, repo, cache, manifest)
+    tracemalloc.start()
+    try:
+        stats = update(run)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert stats['stored_originals'] == count and stats['restored_originals'] == (count + 1) // 2
+    return peak
+
+
+def test_restore_memory_does_not_grow_with_the_source_count(root):
+    size = 1024 * 1024
+    small, large = restore_peak(root / 'small', 2, size), restore_peak(root / 'large', 6, size)
+    # Four more sources of 1 MiB: a step that keeps every original in memory adds 4 MiB or more.
+    assert large - small < 2 * size, (small, large)
+
+
+def test_assembly_refusal_through_the_command_has_no_traceback(root, capsys):
+    repo, _, cache = adopted(root)
+    (root / 'input').mkdir()
+    argv = ['--corpus', CORPUS, '--repo', str(repo), '--cache', str(cache), '--originals',
+            str(root / 'originals'), '--assemble-input', str(root / 'input')]
+    with pytest.raises(SystemExit) as stop:
+        enforcement_update.main(argv)
+    assert 'refused: The assembled input folder must not exist' in str(stop.value.code)
 
 
 def legacy(repo):

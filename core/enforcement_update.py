@@ -11,6 +11,10 @@ Usage (from legalize-pipeline root):
         --cache "$LEGALIZE_CACHE_DIR" --compiler BIN --compiler-sha256 HEX \
         --compiler-attachments off --work-dir DIR [--compiler-manifest MANIFEST]
 
+For ``--corpus admrules``, also give ``--originals STORE`` (the first published XML store). Add
+``--restore-originals`` to fill the store, and ``--assemble-input NEW_DIR`` without the compiler
+options to write a full rebuild input.
+
 For a baseline built with ``--attachments-dir``, replace ``--compiler-attachments off`` with
 ``--compiler-attachments on --attachments-dir ATTACHMENTS``.
 """
@@ -1491,7 +1495,7 @@ def _check_originals_option(options) -> None:
         raise EnforcementUpdateError("The original store is not a folder")
 
 
-def _published_inputs(options, run_dir: Path, base: Index, state: dict, cache_sources: dict, digests,
+def _published_inputs(options, run_dir: Path, base: Index, cache_sources: dict, digests,
                       store: OriginalStore | None, restoring: bool) -> tuple[dict, dict, dict]:
     """Map each published source to the bytes of the baseline build.
 
@@ -1503,7 +1507,6 @@ def _published_inputs(options, run_dir: Path, base: Index, state: dict, cache_so
     Only one file is in memory at a time. Laws have no store and accept no change.
     """
     inputs, observed, prepared = {}, {}, {}
-    known = state.get("observed", {}) if not restoring else {}
     for source in sorted(base.sources):
         path = cache_sources[source]
         copy_id = base.sources[source][2]
@@ -1512,15 +1515,15 @@ def _published_inputs(options, run_dir: Path, base: Index, state: dict, cache_so
         if digest != copy_id:
             if store is None:
                 raise EnforcementUpdateError(f"A published source changed: {source}")
-            if known.get(source) != digest:
-                # Classify the bytes that were hashed; a write during the run refuses the update.
-                try:
-                    data = path.read_bytes()
-                except OSError:
-                    data = b""
-                original = original_candidate(data, copy_id) if _sha256(data) == digest else None
-                if original is None:
-                    raise EnforcementUpdateError(f"A published source changed: {source}")
+            # Classify on every run: the state reference does not vouch for the bytes. Only the
+            # observed sources are read, and a write during the run refuses the update.
+            try:
+                data = path.read_bytes()
+            except OSError:
+                data = b""
+            original = original_candidate(data, copy_id) if _sha256(data) == digest else None
+            if original is None:
+                raise EnforcementUpdateError(f"A published source changed: {source}")
             observed[source] = digest
         if store is None:
             continue
@@ -1558,7 +1561,7 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
                 raise OriginalStoreError("The original store path differs from the adopted state; "
                                          "run with --restore-originals")
             store.require({key[2] for key in base.sources.values()})
-        published, observed, prepared = _published_inputs(options, run_dir, base, state, cache_sources, digests,
+        published, observed, prepared = _published_inputs(options, run_dir, base, cache_sources, digests,
                                                           store, restoring)
     except OriginalStoreError as exc:
         raise EnforcementUpdateError(str(exc)) from exc
@@ -1713,7 +1716,10 @@ def assemble_input(options, output: Path) -> dict:
     if missing:
         raise EnforcementUpdateError(f"A published source is missing from the cache: {sorted(missing)[0]}")
     store = OriginalStore(options.originals, Path(os.devnull))
-    staging = Path(tempfile.mkdtemp(prefix="tmp_assemble_", dir=output.parent))
+    try:
+        staging = Path(tempfile.mkdtemp(prefix="tmp_assemble_", dir=output.parent))
+    except OSError as exc:
+        raise EnforcementUpdateError(f"Cannot create the assembled input folder: {exc}") from exc
     observed = 0
     try:
         for source, path in sorted(cache_sources.items()):
@@ -1737,6 +1743,9 @@ def assemble_input(options, output: Path) -> dict:
             destination.parent.mkdir(exist_ok=True)
             destination.write_bytes(data)
         os.rename(staging, output)
+    except OSError as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise EnforcementUpdateError(f"Cannot write the assembled input folder: {exc}") from exc
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
