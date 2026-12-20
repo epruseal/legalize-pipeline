@@ -291,8 +291,11 @@ def test_reference_transaction_refuses_concurrent_main_change(root, monkeypatch)
         return head
 
     monkeypatch.setattr(enforcement_update, 'replay', race)
-    with pytest.raises(EnforcementUpdateError, match='transaction failed'):
+    packs = sorted((repo / 'objects' / 'pack').iterdir())
+    # The previous SHA does not match, so the prepare stage fails and the new pack files go (#60).
+    with pytest.raises(EnforcementUpdateError, match='(?s)transaction failed.*pack files of this run are removed'):
         update(options(root, 'laws', repo, cache, manifest))
+    assert sorted((repo / 'objects' / 'pack').iterdir()) == packs
     assert git(repo, 'rev-parse', 'refs/heads/main').strip() == moved
     assert 'refs/legalize/' not in git(repo, 'for-each-ref')
     assert not list((root / 'work').glob('run-*'))
@@ -313,8 +316,10 @@ def test_reference_transaction_refuses_concurrent_state_change(root, monkeypatch
         return result
 
     monkeypatch.setattr(enforcement_update, 'replay', race)
-    with pytest.raises(EnforcementUpdateError, match='transaction failed'):
+    packs = sorted((repo / 'objects' / 'pack').iterdir())
+    with pytest.raises(EnforcementUpdateError, match='(?s)transaction failed.*pack files of this run are removed'):
         update(options(root, 'laws', repo, cache))
+    assert sorted((repo / 'objects' / 'pack').iterdir()) == packs
     assert git(repo, 'rev-parse', 'refs/heads/main').strip() == head
     assert git(repo, 'rev-parse', enforcement_update.STATE_REF).strip() == other
     assert enforcement_update.PREVIOUS_PREFIX not in git(repo, 'for-each-ref')
@@ -576,7 +581,8 @@ def test_copy_packs_does_not_replace_existing_files(tmp_path):
         (source / name).write_bytes(b'new ' + name.encode())
     (destination / 'pack-a.pack').write_bytes(b'existing')
     inode = (destination / 'pack-a.pack').stat().st_ino
-    enforcement_update._copy_packs(source, destination)
+    linked = enforcement_update._copy_packs(source, destination)
+    assert sorted(path.name for path in linked) == ['pack-a.idx', 'pack-b.idx', 'pack-b.pack']
     assert (destination / 'pack-a.pack').read_bytes() == b'existing'
     assert (destination / 'pack-a.pack').stat().st_ino == inode
     assert sorted(path.name for path in destination.iterdir()) == ['pack-a.idx', 'pack-a.pack', 'pack-b.idx', 'pack-b.pack']

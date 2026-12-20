@@ -6,9 +6,11 @@ still equal a real compiler build of the originals. Every other change stays ref
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -374,10 +376,7 @@ def pack_files(repo):
     return {str(p.relative_to(repo)) for p in Path(repo).rglob('*') if p.is_file()}
 
 
-@pytest.mark.parametrize('corpus', ['laws', CORPUS])
-def test_reference_lock_failure_keeps_every_reference(root, corpus):
-    # A failed reference transaction keeps every reference. Pack files that the run copied stay in
-    # objects/pack, unreachable, as before #25 (the shared _publish since a03c812); git gc removes them.
+def corpus_case(root, corpus):
     from .test_enforcement_update import LAWS, LAW_CASES, adopted as plain_adopted
 
     if corpus == 'laws':
@@ -387,20 +386,186 @@ def test_reference_lock_failure_keeps_every_reference(root, corpus):
         repo, _, cache = adopted(root)
         new, sources = NEW, BASE
     add(cache, corpus, new)
+    return repo, cache, {**sources, **new}
+
+
+def retry_and_compare(root, corpus, repo, cache, sources):
+    assert update(options(root, corpus, repo, cache))['new_sources'] == 1
+    expected, _, _ = full_build(root / 'full', corpus, sources)
+    assert_same(repo, expected)
+
+
+def state_lock(repo):
     lock = repo / 'refs' / 'legalize' / 'enforcement-state.lock'
     assert lock.parent.is_dir()
     lock.write_bytes(b'')
+    return lock
+
+
+def spy_copies(monkeypatch, before=None):
+    copies, copy = [], enforcement_update._copy_packs
+
+    def spy(*args):
+        if before is not None:
+            before(*args)
+        copies.append(copy(*args))
+        return copies[-1]
+
+    monkeypatch.setattr(enforcement_update, '_copy_packs', spy)
+    return copies
+
+
+FILTER = """
+import os, subprocess, sys
+real, mode = sys.argv[1:3]
+process = subprocess.Popen([real, 'update-ref', '--stdin'], stdout=subprocess.PIPE)
+for line in iter(process.stdout.readline, b''):
+    if mode == 'lose-prepare' and line == b'prepare: ok\\n':
+        os.close(1)
+        break
+    if mode == 'lose-commit' and line == b'commit: ok\\n':
+        continue
+    os.write(1, line)
+process.wait()
+sys.exit(1)
+"""
+
+
+def lose_reports(root, monkeypatch, mode):
+    """Put a git wrapper first on PATH that loses reports of the real reference transaction (#60).
+
+    ``lose-commit``: Git commits, the "commit: ok" report is lost, and the wrapper fails.
+    ``lose-prepare``: the "prepare: ok" report is lost and the output closes, so the run never
+    sends the commit. Every other git command runs unchanged.
+    """
+    folder = root / 'wrapper'
+    folder.mkdir()
+    (folder / 'filter.py').write_text(FILTER)
+    real = shutil.which('git')
+    script = folder / 'git'
+    script.write_text(f'#!/bin/sh\nif [ "$1" = update-ref ] && [ "$2" = --stdin ]; then\n'
+                      f'  exec "{sys.executable}" -I "{folder / "filter.py"}" "{real}" {mode}\nfi\n'
+                      f'exec "{real}" "$@"\n')
+    script.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{folder}:{os.environ["PATH"]}')
+
+
+@pytest.mark.parametrize('corpus', ['laws', CORPUS])
+def test_reference_lock_failure_keeps_every_reference(root, corpus, monkeypatch):
+    # The lock fails the prepare stage, so the run never sends the commit, no reference changes, and
+    # the run removes the pack files that it linked (#60). The retry links them again and publishes.
+    repo, cache, sources = corpus_case(root, corpus)
+    lock = state_lock(repo)
     references, files_before = refs(repo), pack_files(repo)
-    with pytest.raises(EnforcementUpdateError, match='reference transaction failed'):
+    copies = spy_copies(monkeypatch)
+    with pytest.raises(EnforcementUpdateError, match='(?s)reference transaction failed.*pack files of this run are removed'):
         update(options(root, corpus, repo, cache))
     assert refs(repo) == references
-    added = pack_files(repo) - files_before
-    assert files_before <= pack_files(repo)
-    assert added and all(name.startswith('objects/pack/') and name.endswith(('.pack', '.idx', '.rev')) for name in added)
+    assert pack_files(repo) == files_before
+    assert {path.suffix for path in copies[0]} >= {'.pack', '.idx'}
+    assert not any(path.exists() for path in copies[0])
     lock.unlink()
-    assert update(options(root, corpus, repo, cache))['new_sources'] == 1
-    expected, _, _ = full_build(root / 'full', corpus, {**sources, **new})
+    retry_and_compare(root, corpus, repo, cache, sources)
+
+
+@pytest.mark.parametrize('corpus', ['laws', CORPUS])
+def test_lost_commit_report_keeps_the_pack_files(root, corpus, monkeypatch):
+    # After the commit is sent, a failure is ambiguous. Here the commit changed every reference, so
+    # removing the new pack files would break the published history.
+    repo, cache, sources = corpus_case(root, corpus)
+    references, files_before = refs(repo), pack_files(repo)
+    copies = spy_copies(monkeypatch)
+    lose_reports(root, monkeypatch, 'lose-commit')
+    with pytest.raises(EnforcementUpdateError, match='(?s)commit was sent.*pack files stay'):
+        update(options(root, corpus, repo, cache))
+    assert refs(repo) != references
+    added = {name for name in pack_files(repo) - files_before if name.startswith('objects/pack/')}
+    assert copies[0] and added == {str(path.relative_to(repo)) for path in copies[0]}
+    git(repo, 'fsck', '--connectivity-only', '--no-dangling')
+    expected, _, _ = full_build(root / 'full', corpus, sources)
     assert_same(repo, expected)
+
+
+@pytest.mark.parametrize('corpus', ['laws', CORPUS])
+def test_lost_prepare_report_sends_no_commit(root, corpus, monkeypatch):
+    # Without the "prepare: ok" report the run never sends the commit. Git aborts at the end of its
+    # input, so the removal is safe even though Git did prepare.
+    repo, cache, sources = corpus_case(root, corpus)
+    references, files_before = refs(repo), pack_files(repo)
+    copies = spy_copies(monkeypatch)
+    lose_reports(root, monkeypatch, 'lose-prepare')
+    with pytest.raises(EnforcementUpdateError, match='(?s)reference transaction failed.*pack files of this run are removed'):
+        update(options(root, corpus, repo, cache))
+    assert copies[0]
+    assert refs(repo) == references
+    assert pack_files(repo) == files_before
+    monkeypatch.undo()
+    retry_and_compare(root, corpus, repo, cache, sources)
+
+
+@pytest.mark.parametrize('corpus', ['laws', CORPUS])
+def test_definite_failure_keeps_pack_files_that_were_already_there(root, corpus, monkeypatch):
+    repo, cache, sources = corpus_case(root, corpus)
+    references = refs(repo)
+    planted = {}
+
+    def plant(pack_dir, destination):
+        # Put a file of the same name and content first, as an earlier run or another writer would.
+        for path in pack_dir.iterdir():
+            if path.suffix in {'.pack', '.idx', '.rev'}:
+                shutil.copyfile(path, destination / path.name)
+                planted[destination / path.name] = ((destination / path.name).stat().st_ino, path.read_bytes())
+
+    copies = spy_copies(monkeypatch, plant)
+    lock = state_lock(repo)
+    with pytest.raises(EnforcementUpdateError, match='reference transaction failed') as error:
+        update(options(root, corpus, repo, cache))
+    assert 'removed' not in str(error.value) and 'stay' not in str(error.value)
+    assert copies == [[]] and {path.suffix for path in planted} >= {'.pack', '.idx'}
+    assert {path: (path.stat().st_ino, path.read_bytes()) for path in planted} == planted
+    assert refs(repo) == references
+    lock.unlink()
+    monkeypatch.undo()
+    retry_and_compare(root, corpus, repo, cache, sources)
+
+
+def test_index_that_cannot_be_removed_keeps_its_pack(tmp_path, monkeypatch):
+    names = [tmp_path / f'pack-{stem}{suffix}' for stem in 'ab' for suffix in ('.pack', '.rev', '.idx')]
+    for path in names:
+        path.write_bytes(b'x')
+    unlink = Path.unlink
+
+    def fail_a_index(path, *args, **kwargs):
+        if path.name == 'pack-a.idx':
+            raise OSError('injected')
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', fail_a_index)
+    note = enforcement_update._remove_packs(names)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['pack-a.idx', 'pack-a.pack', 'pack-a.rev']
+    assert 'pack-a.idx' in note and 'pack-a.pack' in note and 'pack-a.rev' in note
+
+
+@pytest.mark.parametrize('corpus', ['laws', CORPUS])
+def test_copy_failure_removes_the_linked_pack_files(root, corpus, monkeypatch):
+    repo, cache, sources = corpus_case(root, corpus)
+    before = repository_state(repo)
+    link, failed = enforcement_update.os.link, []
+
+    def fail_index(source, target, *args, **kwargs):
+        # The pack and its reverse index are linked first; the index link fails.
+        if Path(target).parent == repo / 'objects' / 'pack' and Path(target).suffix == '.idx':
+            failed.append(Path(target))
+            raise OSError('injected')
+        return link(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(enforcement_update.os, 'link', fail_index)
+    with pytest.raises(EnforcementUpdateError, match='(?s)hard links.*pack files of this run are removed'):
+        update(options(root, corpus, repo, cache))
+    assert failed and not failed[0].with_suffix('.pack').exists()
+    assert repository_state(repo) == before
+    monkeypatch.undo()
+    retry_and_compare(root, corpus, repo, cache, sources)
 
 
 def test_restore_retry_synchronizes_the_folder_again(root, monkeypatch):
