@@ -183,10 +183,20 @@ class _BodyMismatch(RebuildRequired):
                          f"count={count} serials={shown}")
 
 
-def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *, selected: bool = False) -> None:
+def _by_serial(originals: dict) -> dict:
+    """Keep every identity and its blob set from the base publication snapshot."""
+    index = {}
+    for (identity, serial), blobs in originals.items():
+        index.setdefault(serial, []).append((identity, blobs))
+    return index
+
+
+def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *, selected: bool = False,
+                    by_serial: dict | None = None) -> None:
     """Reject revised publication bytes except one nonselected Y/N observation."""
     serial = entry["serial"]
-    matches = [(identity, blobs) for (identity, revision), blobs in originals.items() if revision == serial]
+    matches = (by_serial.get(serial, ()) if by_serial is not None else
+               [(identity, blobs) for (identity, revision), blobs in originals.items() if revision == serial])
     records = evidence.get(serial, set())
     if records and {identity for _, identity in records} != {entry["identity"]}:
         raise RebuildRequired("Administrative rule rebuild required: published serial identity changed")
@@ -238,6 +248,7 @@ def import_from_cache(
     skip_dedup: bool = False,
     recovery_repo: Path | None = None,
     original_publications: dict | None = None,
+    _index_snapshot: bool = False,
     selected_serials: set[str] | None = None,
     publication_evidence: dict | None = None,
 ) -> dict[str, int]:
@@ -293,6 +304,8 @@ def import_from_cache(
                 counters["errors"] += 1
 
         entries = sorted(entries, key=_sort_key)
+        by_serial = (_by_serial(original_publications)
+                     if _index_snapshot and original_publications is not None and entries else None)
         mismatch_count = 0
         shown = []
         latest_paths: dict[str, str] = _current_paths_by_identity(repo_dir)
@@ -306,7 +319,7 @@ def import_from_cache(
                 if original_publications is not None:
                     try:
                         verify_original(repo_dir, entry, original_publications, publication_evidence or {},
-                                        selected=entry["serial"] in (selected_serials or set()))
+                                        by_serial=by_serial, selected=entry["serial"] in (selected_serials or set()))
                     except _BodyMismatch:
                         mismatch_count += 1
                         if len(shown) < 50:

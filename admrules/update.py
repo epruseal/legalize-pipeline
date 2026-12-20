@@ -99,7 +99,8 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
         try:
             hand_over_state(repo, candidate)
             stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo,
-                                      original_publications=originals, publication_evidence=evidence,
+                                      original_publications=originals, _index_snapshot=True,
+                                      publication_evidence=evidence,
                                       selected_serials=set(selection["rules"].values()))
             if not stats["errors"]:
                 from .snapshot import reconcile_published_selection
