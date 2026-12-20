@@ -27,8 +27,10 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 
+from .admrule_originals import OriginalStore, OriginalStoreError, original_candidate
 from .atomic_io import atomic_write_bytes
 from .attachments import key_dir as attachment_key_dir
 from .compiler_handoff import CompilerHandoffError
@@ -37,6 +39,8 @@ MAIN = "refs/heads/main"
 STATE_REF = "refs/legalize/enforcement-state"
 PREVIOUS_PREFIX = "refs/legalize/enforcement-previous/"
 STATE_SCHEMA = 1
+# Administrative rule states also hold the observed status changes and need the original store.
+STATE_SCHEMAS = {"laws": STATE_SCHEMA, "admrules": 2}
 ZERO = "0" * 40
 BINARIES = {"laws": "legalize-kr-compiler", "admrules": "admrule-kr-compiler"}
 SNAPSHOT = re.compile(r"Record date snapshot (\d{4}-\d{2}-\d{2})\n\nEffective-Date: \1\Z")
@@ -47,6 +51,10 @@ TRAILER = re.compile(r"\nEffective-Date: \d{4}-\d{2}-\d{2}\Z")
 
 class EnforcementUpdateError(CompilerHandoffError):
     """The input is outside the supported incremental contract."""
+
+
+class EnforcementMemoError(Exception):
+    """The update is published, but a memo in the work folder was not saved."""
 
 
 def _sha256(data: bytes) -> str:
@@ -94,7 +102,8 @@ class Git:
         return self.run(*args).decode().strip()
 
     def ref(self, name: str) -> str | None:
-        out = self.run("rev-parse", "--verify", "--quiet", name, check=False).decode().strip()
+        """Read the exact reference ``name``; a tag such as ``refs/tags/refs/heads/main`` never matches."""
+        out = self.run("show-ref", "--verify", "--hash", name, check=False).decode().strip()
         return out or None
 
     def objects(self, names: list[str]) -> list[tuple[str, bytes]]:
@@ -202,6 +211,9 @@ class Index:
         body = revision.get("body") or {}
         if body.get("kind") == "git":
             self.bodies[(body["path"], body["blob_sha"])] = body["commit_sha"]
+        paths = [occurrence["source_path"] for occurrence in revision["occurrences"]]
+        if len(set(paths)) != len(paths):
+            raise EnforcementUpdateError("Compiler date index repeats one source in a revision copy")
         for occurrence in revision["occurrences"]:
             source = occurrence["source_path"]
             if source in self.sources and self.sources[source] != key:
@@ -216,6 +228,14 @@ class Index:
             self.ties[okey] = (occurrence.get("raw_promulgation_date"), revision.get("name"))
             if occurrence.get("status") == "undated" or _event(occurrence) is None:
                 self.undated.add(okey)
+
+
+def _unique_fields(pairs: list) -> dict:
+    """Refuse a JSON object that repeats a field; ``json.loads`` keeps the last value silently."""
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("Compiler date index repeats a field")
+    return value
 
 
 def _index_prefix(corpus: str) -> str:
@@ -233,7 +253,10 @@ def read_index(git: Git, commit: str, corpus: str) -> Index:
     for start in range(0, len(entries), 512):
         chunk = entries[start:start + 512]
         for (path, _), (_, raw) in zip(chunk, git.objects([blob for _, blob in chunk])):
-            value = json.loads(raw)
+            try:
+                value = json.loads(raw, object_pairs_hook=_unique_fields)
+            except ValueError as exc:
+                raise EnforcementUpdateError("Compiler date index is not valid JSON with unique fields") from exc
             if value.get("basis") != "enforcement" or value.get("dataset") != corpus:
                 raise EnforcementUpdateError("Compiler date index has another basis or dataset")
             index.files[value["identity"]] = path
@@ -1295,7 +1318,7 @@ def adopt(options, git: Git, head: str) -> dict:
         if _canonical(_without_commits(item)) != _canonical(_without_commits(current.revisions[key])):
             raise EnforcementUpdateError("Compiler manifest revision differs from the repository date index")
     return {
-        "schema_version": STATE_SCHEMA, "corpus": options.corpus, "basis": "enforcement",
+        "schema_version": STATE_SCHEMAS[options.corpus], "corpus": options.corpus, "basis": "enforcement",
         "origin": {"manifest_sha256": _sha256(raw), "head": head},
         "compiler_sha256": options.compiler_sha256, "attachments": options.compiler_attachments,
         "llm_ledger": None if ledger is None else {"path": ledger.get("ledger"), "sha256": digest},
@@ -1386,7 +1409,9 @@ class Options:
     attachments_dir: Path | None = None
     llm_ledger: Path | None = None
     dry_run: bool = False
-    sources: dict = field(default_factory=dict)
+    originals: Path | None = None  # admrules: store of the first published XML (``OriginalStore``)
+    restore_originals: bool = False
+    sources: dict = field(default_factory=dict)  # compiler input: source path -> file
 
 
 def update(options: Options) -> dict:
@@ -1404,6 +1429,7 @@ def update(options: Options) -> dict:
         raise EnforcementUpdateError("Compiler binary differs from the declared SHA-256")
     options.cache = Path(os.path.realpath(options.cache))
     check_input_domain(options.corpus, options.cache)
+    _check_originals_option(options)
     target = Git(options.repo)
     _require_bare(target)
     head = target.ref(MAIN)
@@ -1414,10 +1440,18 @@ def update(options: Options) -> dict:
         if options.compiler_manifest is None:
             raise EnforcementUpdateError("The first effective-date update requires --compiler-manifest")
         state = adopt(options, target, head)
+        restoring = options.corpus == "admrules"
     else:
-        if (not _is_int(state.get("schema_version"), STATE_SCHEMA) or state.get("corpus") != options.corpus
-                or state.get("head") != head):
+        schema = state.get("schema_version")
+        # An administrative rule state from before the original store moves to schema 2 only through
+        # the restore step.
+        legacy = options.corpus == "admrules" and _is_int(schema, STATE_SCHEMA)
+        if ((not _is_int(schema, STATE_SCHEMAS[options.corpus]) and not legacy)
+                or state.get("corpus") != options.corpus or state.get("head") != head):
             raise EnforcementUpdateError("Effective-date state differs from the repository main branch")
+        if legacy and not options.restore_originals:
+            raise EnforcementUpdateError("The effective-date state has no original store; run with --restore-originals")
+        restoring = options.restore_originals
         if state.get("compiler_sha256") != options.compiler_sha256:
             raise EnforcementUpdateError("Compiler binary differs from the adopted baseline")
         if state.get("attachments") != options.compiler_attachments:
@@ -1434,28 +1468,111 @@ def update(options: Options) -> dict:
     options.work_dir.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=options.work_dir))
     try:
-        return _update_in(options, run_dir, target, head, state_sha, state, base)
+        return _update_in(options, run_dir, target, head, state_sha, state, base, restoring)
     finally:
         shutil.rmtree(run_dir)
 
 
+def _check_originals_option(options) -> None:
+    """Require a real original store folder for admrules, outside the cache, and none for laws."""
+    if options.corpus != "admrules":
+        if options.originals is not None or options.restore_originals:
+            raise EnforcementUpdateError("--originals and --restore-originals apply to admrules only")
+        return
+    if options.originals is None:
+        raise EnforcementUpdateError("Administrative rule updates require --originals")
+    options.originals = Path(os.path.realpath(options.originals))
+    cache = options.cache
+    if options.originals == cache or cache in options.originals.parents or options.originals in cache.parents:
+        raise EnforcementUpdateError("The original store must be outside the cache")
+    if options.originals.exists() and not options.originals.is_dir():
+        raise EnforcementUpdateError("The original store is not a folder")
+
+
+def _published_inputs(options, run_dir: Path, base: Index, state: dict, cache_sources: dict, digests,
+                      store: OriginalStore | None, restoring: bool) -> tuple[dict, dict, dict]:
+    """Map each published source to the bytes of the baseline build.
+
+    Return the compiler inputs of the published sources, the observed status changes
+    (``source -> received SHA-256``) and the original bytes to add to the store. A published
+    source whose cache bytes differ from its ``copy_id`` is accepted only when
+    ``original_candidate`` gives the original bytes. Laws have no store and accept no change.
+    """
+    inputs, observed, prepared = {}, {}, {}
+    known = state.get("observed", {}) if not restoring else {}
+    for source in sorted(base.sources):
+        path = cache_sources[source]
+        copy_id = base.sources[source][2]
+        digest = digests.digest(source, path)
+        original = None
+        if digest != copy_id:
+            if store is None:
+                raise EnforcementUpdateError(f"A published source changed: {source}")
+            if known.get(source) != digest:
+                # Classify the bytes that were hashed; a write during the run refuses the update.
+                try:
+                    data = path.read_bytes()
+                except OSError:
+                    data = b""
+                original = original_candidate(data, copy_id) if _sha256(data) == digest else None
+                if original is None:
+                    raise EnforcementUpdateError(f"A published source changed: {source}")
+            observed[source] = digest
+        if store is None:
+            continue
+        if restoring and copy_id not in prepared and not store.has(copy_id):
+            if original is None:
+                try:
+                    original = path.read_bytes()
+                except OSError:
+                    original = b""
+                if _sha256(original) != copy_id:
+                    raise EnforcementUpdateError(f"A published source changed: {source}")
+            prepared[copy_id] = original
+        if copy_id in prepared:
+            staged = run_dir / "originals" / f"{copy_id}.xml"
+            if not staged.exists():
+                staged.parent.mkdir(exist_ok=True)
+                staged.write_bytes(prepared[copy_id])
+            inputs[source] = staged
+        else:
+            inputs[source] = store.path(copy_id)
+    return inputs, observed, prepared
+
+
 def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | None, state: dict,
-               base: Index) -> dict:
-    """Run the update with every temporary file inside the owned ``run_dir``."""
+               base: Index, restoring: bool = False) -> dict:
+    """Run the update with every temporary file inside the owned ``run_dir``.
+
+    ``options.sources`` is the compiler input: the cache entries, with the original store file in
+    place of each published administrative rule source. ``restoring`` fills the store from the
+    cache and the status-only candidates, keeps ``main`` and leaves new sources to the next run.
+    """
     digests = SourceDigests(options.work_dir / f"source-digests-{options.corpus}.json")
-    options.sources = list_sources(options.corpus, options.cache)
-    missing = set(base.sources) - set(options.sources)
+    store = None
+    if options.corpus == "admrules":
+        store = OriginalStore(options.originals, options.work_dir / f"original-digests-{options.corpus}.json")
+    cache_sources = list_sources(options.corpus, options.cache)
+    missing = set(base.sources) - set(cache_sources)
     if missing:
         raise EnforcementUpdateError(f"A published source is missing from the cache: {sorted(missing)[0]}")
+    try:
+        if store is not None and not restoring:
+            store.require({key[2] for key in base.sources.values()})
+        published, observed, prepared = _published_inputs(options, run_dir, base, state, cache_sources, digests,
+                                                          store, restoring)
+    except OriginalStoreError as exc:
+        raise EnforcementUpdateError(str(exc)) from exc
+    options.sources = {**cache_sources, **published}
     new_sources = {}
     ignored = dict(state.get("ignored", {}))
-    for source, path in sorted(options.sources.items()):
-        digest = digests.digest(source, path)
-        if source in base.sources:
-            if base.sources[source][2] != digest:
-                raise EnforcementUpdateError(f"A published source changed: {source}")
-        elif ignored.get(source) != digest:
+    for source, path in sorted(cache_sources.items()):
+        if source not in base.sources and ignored.get(source) != digests.digest(source, path):
             new_sources[source] = path
+    deferred = 0
+    if restoring:
+        # The restore step changes the state reference only. The next run adds the new sources.
+        deferred, new_sources = len(new_sources), {}
     history, history_files = state.get("history", {}), state.get("history_files", {})
     changed = set()
     if options.corpus == "laws":
@@ -1491,6 +1608,12 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
     new_state = {**state, "history": history, "history_files": history_files, "ignored": ignored}
     stats = {"new_sources": len(used), "ignored_sources": len(new_sources) - len(used),
              "hashed_sources": digests.hashed, "head": head}
+    if store is not None:
+        new_state.update(schema_version=STATE_SCHEMAS[options.corpus], observed=observed)
+        stats.update(observed_sources=len(observed), hashed_originals=store.hashed)
+        if restoring:
+            stats.update(restored_originals=sum(base.sources[source][2] in prepared for source in observed),
+                         prepared_originals=len(prepared), deferred_sources=deferred)
     if attached is not None:
         stats["checked_attachment_identities"] = len(signatures)
         attached.verified.update(signatures)
@@ -1507,9 +1630,35 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
     if options.dry_run:
         stats["dry_run"] = True
         return stats
+    if store is not None:
+        # Every original is in the store, with an fsync, before the reference transaction.
+        items = dict(prepared)
+        for source in sorted(used):
+            copy_id = plan.build.index.sources[source][2]
+            try:
+                items[copy_id] = cache_sources[source].read_bytes()
+            except OSError as exc:
+                raise EnforcementUpdateError(f"Cannot read the new source {source}") from exc
+        try:
+            options.originals.mkdir(parents=True, exist_ok=True)
+            stats["stored_originals"] = store.install(items)
+        except (OriginalStoreError, OSError) as exc:
+            raise EnforcementUpdateError(f"Cannot store the original sources: {exc}") from exc
     if new_head != head or new_state != state or state_sha is None:
         _publish(target, candidate, head, new_head, state_sha, new_state)
+    try:
+        _save_memos(digests, store, attached, plan, rebuilt_keys, new_head)
+    except OSError as exc:
+        raise EnforcementMemoError(f"The update is published at {new_head}, but a memo was not saved: {exc}") from exc
+    stats["head"] = new_head
+    return stats
+
+
+def _save_memos(digests, store, attached, plan, rebuilt_keys: dict, new_head: str) -> None:
+    """Save the non-authoritative memos of the work folder after the publication."""
     digests.save()
+    if store is not None:
+        store.save()
     if attached is not None:
         if plan is not None:
             # The next run checks the rebuilt identities again: the cache could change between the
@@ -1521,8 +1670,58 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
                     attached.keys[identity] = rebuilt_keys[identity]
         attached.head = new_head
         attached.save()
-    stats["head"] = new_head
-    return stats
+
+
+def assemble_input(options, output: Path) -> dict:
+    """Write the compiler input of a full administrative rule rebuild that keeps the originals.
+
+    Each published source gets the bytes of the original store. Every other cache source keeps its
+    cache bytes. A published source that is missing or changed beyond its status value is refused:
+    the README procedure then adopts a new build of the current cache. The output holds copies, not
+    links, so it is a supported compiler input and the store cannot change through it.
+    """
+    if options.corpus != "admrules":
+        raise EnforcementUpdateError("--assemble-input applies to admrules only")
+    options.cache = Path(os.path.realpath(options.cache))
+    check_input_domain(options.corpus, options.cache)
+    _check_originals_option(options)
+    target = Git(options.repo)
+    _require_bare(target)
+    head = target.ref(MAIN)
+    if head is None:
+        raise EnforcementUpdateError("Effective-date repository has no main branch")
+    _, state = _read_state(target)
+    if state is None or state.get("head") != head or not _is_int(state.get("schema_version"), STATE_SCHEMAS["admrules"]):
+        raise EnforcementUpdateError("The effective-date state has no original store; run with --restore-originals")
+    base = read_index(target, head, options.corpus)
+    cache_sources = list_sources(options.corpus, options.cache)
+    missing = set(base.sources) - set(cache_sources)
+    if missing:
+        raise EnforcementUpdateError(f"A published source is missing from the cache: {sorted(missing)[0]}")
+    store = OriginalStore(options.originals, Path(os.devnull))
+    output.mkdir()
+    observed = 0
+    for source, path in sorted(cache_sources.items()):
+        data = path.read_bytes()
+        if source in base.sources:
+            copy_id = base.sources[source][2]
+            if _sha256(data) != copy_id:
+                if original_candidate(data, copy_id) is None:
+                    raise EnforcementUpdateError(f"A published source changed: {source}")
+                observed += 1
+            try:
+                if not store.has(copy_id):
+                    raise OriginalStoreError(f"The original store has no file {copy_id}; run with --restore-originals")
+            except OriginalStoreError as exc:
+                raise EnforcementUpdateError(str(exc)) from exc
+            data = store.path(copy_id).read_bytes()
+            if _sha256(data) != copy_id:
+                raise EnforcementUpdateError(f"The original store file {copy_id} is damaged")
+        destination = output / source
+        destination.parent.mkdir(exist_ok=True)
+        destination.write_bytes(data)
+    return {"sources": len(cache_sources), "published_sources": len(base.sources), "observed_sources": observed,
+            "head": head}
 
 
 def main(argv=None) -> None:
@@ -1531,25 +1730,40 @@ def main(argv=None) -> None:
     parser.add_argument("--repo", type=Path, required=True, help="Bare effective-date repository")
     parser.add_argument("--cache", type=Path, required=True,
                         help="Compiler cache input: the shared .cache for laws, .cache/admrule for admrules")
-    parser.add_argument("--compiler", type=Path, required=True)
-    parser.add_argument("--compiler-sha256", required=True)
+    parser.add_argument("--compiler", type=Path)
+    parser.add_argument("--compiler-sha256")
     parser.add_argument("--compiler-manifest", type=Path, help="Compiler manifest for the first adoption")
-    parser.add_argument("--compiler-attachments", choices=("on", "off"), required=True)
+    parser.add_argument("--compiler-attachments", choices=("on", "off"))
     parser.add_argument("--attachments-dir", type=Path,
                         help="Attachment cache root of the baseline build; required with --compiler-attachments on")
     parser.add_argument("--llm-ledger", type=Path, help="LLM judgment folder used by the compiler build")
-    parser.add_argument("--work-dir", type=Path, required=True)
+    parser.add_argument("--work-dir", type=Path)
+    parser.add_argument("--originals", type=Path,
+                        help="admrules: store of the first published XML, outside the cache")
+    parser.add_argument("--restore-originals", action="store_true",
+                        help="admrules: fill the original store and write the state only")
+    parser.add_argument("--assemble-input", type=Path, metavar="DIR",
+                        help="admrules: write the full rebuild input with the original store to a new folder")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.assemble_input is None:
+        absent = [name for name in ("compiler", "compiler_sha256", "compiler_attachments", "work_dir")
+                  if getattr(args, name) is None]
+        if absent:
+            parser.error("the update requires --" + ", --".join(name.replace("_", "-") for name in absent))
     options = Options(corpus=args.corpus, repo=args.repo, cache=args.cache, compiler=args.compiler,
                       compiler_sha256=args.compiler_sha256, work_dir=args.work_dir,
                       compiler_manifest=args.compiler_manifest, compiler_attachments=args.compiler_attachments,
-                      attachments_dir=args.attachments_dir, llm_ledger=args.llm_ledger, dry_run=args.dry_run)
+                      attachments_dir=args.attachments_dir, llm_ledger=args.llm_ledger, dry_run=args.dry_run,
+                      originals=args.originals, restore_originals=args.restore_originals)
     try:
-        stats = update(options)
+        stats = assemble_input(options, args.assemble_input) if args.assemble_input else update(options)
     except EnforcementUpdateError as exc:
         raise SystemExit(f"Effective-date update refused: {exc}") from exc
+    except EnforcementMemoError as exc:
+        print(f"Effective-date update published with a warning: {exc}", file=sys.stderr)
+        raise SystemExit(3) from exc
     print(json.dumps(stats, ensure_ascii=False, sort_keys=True))
 
 

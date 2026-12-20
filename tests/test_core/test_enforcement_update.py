@@ -91,7 +91,8 @@ def full_build(root, corpus, sources, history=None, ledger=None):
 def options(root, corpus, repo, cache, manifest=None):
     binary, digest = compiler(corpus)
     return Options(corpus=corpus, repo=repo, cache=cache, compiler=binary, compiler_sha256=digest,
-                   work_dir=root / 'work', compiler_manifest=manifest)
+                   work_dir=root / 'work', compiler_manifest=manifest,
+                   originals=root / 'originals' if corpus == 'admrules' else None)
 
 
 def baseline(root, corpus, sources, history=None):
@@ -123,6 +124,13 @@ def add(cache, corpus, sources):
 
 def run_day(root, corpus, repo, cache, sources, manifest=None):
     add(cache, corpus, sources)
+    if manifest is not None and corpus == 'admrules':
+        # The administrative rule adoption fills the original store and leaves new sources to the next run.
+        head = git(repo, 'rev-parse', 'refs/heads/main')
+        stats = update(options(root, corpus, repo, cache, manifest))
+        assert stats['new_sources'] == 0 and stats['deferred_sources'] == len(sources)
+        assert git(repo, 'rev-parse', 'refs/heads/main') == head
+        manifest = None
     return update(options(root, corpus, repo, cache, manifest))
 
 
@@ -399,6 +407,9 @@ def test_admrules_llm_ledger_baseline_equals_full_build_and_refuses_ledger_chang
     add(cache, 'admrules', RULE_CASES['insert_before_future_commit'])
     run = options(root, 'admrules', repo, cache, manifest)
     run.llm_ledger = ledger
+    # The administrative rule adoption fills the original store; the next run adds the new source.
+    assert update(run)['deferred_sources'] == 1
+    run.compiler_manifest = None
     assert update(run)['new_sources'] == 1
     expected, _, _ = full_build(root / 'full', 'admrules', {**RULES, **RULE_CASES['insert_before_future_commit']}, ledger=ledger)
     assert history_log(repo) == history_log(expected)

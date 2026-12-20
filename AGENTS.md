@@ -33,6 +33,7 @@ core/                  # 파이프라인 공통 인프라
   frontmatter.py       # 작업 트리 반복 스캔용 YAML front matter 파싱 캐시 (결과는 사본으로 반환)
   compiler_handoff.py  # compiler 공포일 및 발령일 기준본 인수 검사
   enforcement_update.py # compiler 시행일 기준본 일일 증분 (python -m core.enforcement_update)
+  admrule_originals.py # 행정규칙 시행일 게시 원본 보관소와 현행여부 단독 변경 판별
 laws/                  # 법령 파이프라인 (python -m laws.update)
   __init__.py          # 패키지 마커
   config.py            # 법령 전용 설정 (KR_DIR, CHILD_SUFFIXES 등)
@@ -143,6 +144,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 | 판례 캐시 수집 | `python -m precedents.fetch_cache` | API → .cache/precedent/ (병렬) |
 | 판례 변환 | `python -m precedents.import_precedents` | 캐시 → Markdown 변환 |
 | 시행일 증분 | `python -m core.enforcement_update --corpus laws\|admrules` | compiler 시행일 기준본을 부분 빌드와 접미 재생으로 갱신 (README 참조) |
+| 행정규칙 원본 복원 | `python -m core.enforcement_update --corpus admrules --originals DIR --restore-originals` | 게시 원본 보관소를 채우고 상태 ref만 갱신 (README "행정규칙 게시 원본 보관소") |
 
 ## Configuration
 

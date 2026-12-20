@@ -104,6 +104,8 @@ If the state does not change, the update does not refetch.
 Give it `--attachments` when the published repository was built with attachments.
 See the top-level [README](../README.md#5-별표와-별지-첨부-원문-선택) for the cache layout and kordoc installation.
 For the daily update of an attachment-rendering effective-date baseline (`core.enforcement_update --compiler-attachments on`), see the section "첨부 ON 기준본" of the top-level README.
+The effective-date update keeps the first published detail XML in an original store (`--originals`).
+A refetch that changes only `현행여부` in `행정규칙기본정보` does not stop the update. See the section "행정규칙 게시 원본 보관소" of the top-level README.
 
 ## Known upstream gaps
 
