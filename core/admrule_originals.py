@@ -136,6 +136,9 @@ class OriginalStore:
             raise OriginalStoreError(f"Cannot read the original store file {copy_id}") from exc
         if not stat.S_ISREG(info.st_mode):
             raise OriginalStoreError(f"The original store file {copy_id} is not a regular file")
+        if info.st_nlink != 1:
+            # A second name (for example a cache file) could change the stored bytes in place.
+            raise OriginalStoreError(f"The original store file {copy_id} has another hard link")
         fields = [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino]
         known = self.fresh.get(copy_id) or self.memo.get(copy_id)
         if known != fields:
@@ -160,18 +163,23 @@ class OriginalStore:
                                          "run with --restore-originals")
 
     def install(self, items: dict) -> int:
-        """Add ``copy_id -> bytes`` items. Return the count of new files.
+        """Add ``copy_id -> source file`` items. Return the count of new files.
 
-        Each file goes to a temporary file in the store, gets an fsync, then gets a hard link to its
-        final name. A hard link never replaces a file. An existing file must be a regular file with
-        the right content. The folder gets an fsync after the last item.
+        Every existing name is checked first, so a damaged name refuses the call before any new
+        file. Then each source file is read alone (memory stays one file), its SHA-256 is checked,
+        and it goes to a temporary file in the store with an fsync and gets a hard link to its final
+        name. A hard link never replaces a file. The folder always gets an fsync at the end, also when
+        every file exists: an earlier failed run can have linked a file without the folder fsync.
         """
+        missing = [copy_id for copy_id in sorted(items) if not self._checked(copy_id)]
         added = 0
-        for copy_id, data in sorted(items.items()):
+        for copy_id in missing:
+            try:
+                data = Path(items[copy_id]).read_bytes()
+            except OSError as exc:
+                raise OriginalStoreError(f"Cannot read the original bytes for {copy_id}") from exc
             if _sha256(data) != copy_id:
                 raise OriginalStoreError(f"The original bytes for {copy_id} have another SHA-256")
-            if self._checked(copy_id):
-                continue
             handle, name = tempfile.mkstemp(prefix="tmp_original_", dir=self.root)
             try:
                 with os.fdopen(handle, "wb") as output:
@@ -191,9 +199,10 @@ class OriginalStore:
             # A file that another writer linked first must be right too.
             if not self._checked(copy_id):
                 raise OriginalStoreError(f"The original store file {copy_id} disappeared")
-        if items:
-            # A file that an earlier failed run linked has no folder fsync yet.
+        try:
             _fsync_folder(self.root)
+        except OSError as exc:
+            raise OriginalStoreError("Cannot synchronize the original store folder") from exc
         return added
 
     def save(self) -> None:

@@ -727,7 +727,9 @@ def compile_subset(options, sources: dict, root: Path) -> Build:
     if result.returncode:
         raise EnforcementUpdateError("Compiler subset build failed")
     git = Git(output)
-    head = git.text("rev-parse", MAIN)
+    head = git.ref(MAIN)
+    if head is None:
+        raise EnforcementUpdateError("Compiler subset build has no main branch")
     index = read_index(git, head, options.corpus)
     order, _ = _rank_orders(index)
     _, commits = _replay_commits(git, head, lambda message: not TRAILER.search(message))
@@ -1494,9 +1496,11 @@ def _published_inputs(options, run_dir: Path, base: Index, state: dict, cache_so
     """Map each published source to the bytes of the baseline build.
 
     Return the compiler inputs of the published sources, the observed status changes
-    (``source -> received SHA-256``) and the original bytes to add to the store. A published
-    source whose cache bytes differ from its ``copy_id`` is accepted only when
-    ``original_candidate`` gives the original bytes. Laws have no store and accept no change.
+    (``source -> received SHA-256``) and the files to add to the store (``copy_id -> file``). A
+    published source whose cache bytes differ from its ``copy_id`` is accepted only when
+    ``original_candidate`` gives the original bytes. A restored original goes to a file in
+    ``run_dir``; an unchanged cache file is used as it is, and the store install hashes it again.
+    Only one file is in memory at a time. Laws have no store and accept no change.
     """
     inputs, observed, prepared = {}, {}, {}
     known = state.get("observed", {}) if not restoring else {}
@@ -1522,21 +1526,13 @@ def _published_inputs(options, run_dir: Path, base: Index, state: dict, cache_so
             continue
         if restoring and copy_id not in prepared and not store.has(copy_id):
             if original is None:
-                try:
-                    original = path.read_bytes()
-                except OSError:
-                    original = b""
-                if _sha256(original) != copy_id:
-                    raise EnforcementUpdateError(f"A published source changed: {source}")
-            prepared[copy_id] = original
-        if copy_id in prepared:
-            staged = run_dir / "originals" / f"{copy_id}.xml"
-            if not staged.exists():
+                prepared[copy_id] = path
+            else:
+                staged = run_dir / "originals" / f"{copy_id}.xml"
                 staged.parent.mkdir(exist_ok=True)
-                staged.write_bytes(prepared[copy_id])
-            inputs[source] = staged
-        else:
-            inputs[source] = store.path(copy_id)
+                staged.write_bytes(original)
+                prepared[copy_id] = staged
+        inputs[source] = prepared.get(copy_id) or store.path(copy_id)
     return inputs, observed, prepared
 
 
@@ -1558,6 +1554,9 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
         raise EnforcementUpdateError(f"A published source is missing from the cache: {sorted(missing)[0]}")
     try:
         if store is not None and not restoring:
+            if state.get("originals") != str(options.originals):
+                raise OriginalStoreError("The original store path differs from the adopted state; "
+                                         "run with --restore-originals")
             store.require({key[2] for key in base.sources.values()})
         published, observed, prepared = _published_inputs(options, run_dir, base, state, cache_sources, digests,
                                                           store, restoring)
@@ -1609,11 +1608,14 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
     stats = {"new_sources": len(used), "ignored_sources": len(new_sources) - len(used),
              "hashed_sources": digests.hashed, "head": head}
     if store is not None:
-        new_state.update(schema_version=STATE_SCHEMAS[options.corpus], observed=observed)
+        new_state.update(schema_version=STATE_SCHEMAS[options.corpus], observed=observed,
+                         originals=str(options.originals))
         stats.update(observed_sources=len(observed), hashed_originals=store.hashed)
         if restoring:
-            stats.update(restored_originals=sum(base.sources[source][2] in prepared for source in observed),
-                         prepared_originals=len(prepared), deferred_sources=deferred)
+            published = {key[2] for key in base.sources.values()}
+            stats.update(restored_originals=len({base.sources[source][2] for source in observed} & set(prepared)),
+                         prepared_originals=len(prepared), reused_originals=len(published - set(prepared)),
+                         deferred_sources=deferred)
     if attached is not None:
         stats["checked_attachment_identities"] = len(signatures)
         attached.verified.update(signatures)
@@ -1634,11 +1636,7 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
         # Every original is in the store, with an fsync, before the reference transaction.
         items = dict(prepared)
         for source in sorted(used):
-            copy_id = plan.build.index.sources[source][2]
-            try:
-                items[copy_id] = cache_sources[source].read_bytes()
-            except OSError as exc:
-                raise EnforcementUpdateError(f"Cannot read the new source {source}") from exc
+            items[plan.build.index.sources[source][2]] = cache_sources[source]
         try:
             options.originals.mkdir(parents=True, exist_ok=True)
             stats["stored_originals"] = store.install(items)
@@ -1672,54 +1670,76 @@ def _save_memos(digests, store, attached, plan, rebuilt_keys: dict, new_head: st
         attached.save()
 
 
+def _overlaps(first: Path, second: Path) -> bool:
+    return first == second or first in second.parents or second in first.parents
+
+
 def assemble_input(options, output: Path) -> dict:
     """Write the compiler input of a full administrative rule rebuild that keeps the originals.
 
     Each published source gets the bytes of the original store. Every other cache source keeps its
     cache bytes. A published source that is missing or changed beyond its status value is refused:
     the README procedure then adopts a new build of the current cache. The output holds copies, not
-    links, so it is a supported compiler input and the store cannot change through it.
+    links, so it is a supported compiler input and the store cannot change through it. The copies go
+    to a temporary folder next to ``output``, which gets its name only after the last copy, so a
+    refusal leaves no output.
     """
     if options.corpus != "admrules":
         raise EnforcementUpdateError("--assemble-input applies to admrules only")
+    if options.dry_run:
+        raise EnforcementUpdateError("--assemble-input writes a new folder and refuses --dry-run")
     options.cache = Path(os.path.realpath(options.cache))
     check_input_domain(options.corpus, options.cache)
     _check_originals_option(options)
+    output = Path(os.path.realpath(output))
+    if os.path.lexists(output):
+        raise EnforcementUpdateError("The assembled input folder must not exist")
+    if any(_overlaps(output, other) for other in
+           (options.cache, options.originals, Path(os.path.realpath(options.repo)))):
+        raise EnforcementUpdateError("The assembled input folder overlaps the cache, the store or the repository")
     target = Git(options.repo)
     _require_bare(target)
     head = target.ref(MAIN)
     if head is None:
         raise EnforcementUpdateError("Effective-date repository has no main branch")
     _, state = _read_state(target)
-    if state is None or state.get("head") != head or not _is_int(state.get("schema_version"), STATE_SCHEMAS["admrules"]):
-        raise EnforcementUpdateError("The effective-date state has no original store; run with --restore-originals")
+    if (state is None or state.get("head") != head or not _is_int(state.get("schema_version"), STATE_SCHEMAS["admrules"])
+            or state.get("originals") != str(options.originals)):
+        raise EnforcementUpdateError("The effective-date state has no original store at this path; "
+                                     "run with --restore-originals")
     base = read_index(target, head, options.corpus)
     cache_sources = list_sources(options.corpus, options.cache)
     missing = set(base.sources) - set(cache_sources)
     if missing:
         raise EnforcementUpdateError(f"A published source is missing from the cache: {sorted(missing)[0]}")
     store = OriginalStore(options.originals, Path(os.devnull))
-    output.mkdir()
+    staging = Path(tempfile.mkdtemp(prefix="tmp_assemble_", dir=output.parent))
     observed = 0
-    for source, path in sorted(cache_sources.items()):
-        data = path.read_bytes()
-        if source in base.sources:
-            copy_id = base.sources[source][2]
-            if _sha256(data) != copy_id:
-                if original_candidate(data, copy_id) is None:
-                    raise EnforcementUpdateError(f"A published source changed: {source}")
-                observed += 1
-            try:
-                if not store.has(copy_id):
-                    raise OriginalStoreError(f"The original store has no file {copy_id}; run with --restore-originals")
-            except OriginalStoreError as exc:
-                raise EnforcementUpdateError(str(exc)) from exc
-            data = store.path(copy_id).read_bytes()
-            if _sha256(data) != copy_id:
-                raise EnforcementUpdateError(f"The original store file {copy_id} is damaged")
-        destination = output / source
-        destination.parent.mkdir(exist_ok=True)
-        destination.write_bytes(data)
+    try:
+        for source, path in sorted(cache_sources.items()):
+            data = path.read_bytes()
+            if source in base.sources:
+                copy_id = base.sources[source][2]
+                if _sha256(data) != copy_id:
+                    if original_candidate(data, copy_id) is None:
+                        raise EnforcementUpdateError(f"A published source changed: {source}")
+                    observed += 1
+                try:
+                    if not store.has(copy_id):
+                        raise OriginalStoreError(f"The original store has no file {copy_id}; "
+                                                 "run with --restore-originals")
+                except OriginalStoreError as exc:
+                    raise EnforcementUpdateError(str(exc)) from exc
+                data = store.path(copy_id).read_bytes()
+                if _sha256(data) != copy_id:
+                    raise EnforcementUpdateError(f"The original store file {copy_id} is damaged")
+            destination = staging / source
+            destination.parent.mkdir(exist_ok=True)
+            destination.write_bytes(data)
+        os.rename(staging, output)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     return {"sources": len(cache_sources), "published_sources": len(base.sources), "observed_sources": observed,
             "head": head}
 

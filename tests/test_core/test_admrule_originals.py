@@ -322,8 +322,8 @@ def test_damaged_file_at_the_name_of_a_new_original_is_refused(root):
     assert update(options(root, CORPUS, repo, cache))['new_sources'] == 1
 
 
-@pytest.mark.parametrize('failure', ['link', 'fsync', 'references'])
-def test_failure_before_the_reference_transaction_keeps_the_repository(root, monkeypatch, failure):
+@pytest.mark.parametrize('failure', ['link', 'fsync'])
+def test_store_failure_before_the_reference_transaction_keeps_the_repository(root, monkeypatch, failure):
     repo, _, cache = adopted(root)
     add(cache, CORPUS, NEW)
     before = repository_state(repo)
@@ -333,12 +333,8 @@ def test_failure_before_the_reference_transaction_keeps_the_repository(root, mon
 
     if failure == 'link':
         monkeypatch.setattr(admrule_originals.os, 'link', fail)
-    elif failure == 'fsync':
-        monkeypatch.setattr(admrule_originals, '_fsync_folder', fail)
     else:
-        def transaction(*args, **kwargs):
-            raise EnforcementUpdateError('Effective-date reference transaction failed: injected')
-        monkeypatch.setattr(enforcement_update, '_publish', transaction)
+        monkeypatch.setattr(admrule_originals, '_fsync_folder', fail)
     with pytest.raises(EnforcementUpdateError):
         update(options(root, CORPUS, repo, cache))
     assert repository_state(repo) == before
@@ -347,6 +343,115 @@ def test_failure_before_the_reference_transaction_keeps_the_repository(root, mon
     assert stats['new_sources'] == 1
     expected, _, _ = full_build(root / 'full', CORPUS, {**BASE, **NEW})
     assert_same(repo, expected)
+
+
+def pack_files(repo):
+    return {str(p.relative_to(repo)) for p in Path(repo).rglob('*') if p.is_file()}
+
+
+@pytest.mark.parametrize('corpus', ['laws', CORPUS])
+def test_reference_lock_failure_keeps_every_reference(root, corpus):
+    # A failed reference transaction keeps every reference. Pack files that the run copied stay in
+    # objects/pack, unreachable, as before #25 (the shared _publish since a03c812); git gc removes them.
+    from .test_enforcement_update import LAWS, LAW_CASES, adopted as plain_adopted
+
+    if corpus == 'laws':
+        repo, cache = plain_adopted(root, 'laws', LAWS)
+        new, sources = LAW_CASES['insert_before_future_commit'], LAWS
+    else:
+        repo, _, cache = adopted(root)
+        new, sources = NEW, BASE
+    add(cache, corpus, new)
+    lock = repo / 'refs' / 'legalize' / 'enforcement-state.lock'
+    assert lock.parent.is_dir()
+    lock.write_bytes(b'')
+    references, files_before = refs(repo), pack_files(repo)
+    with pytest.raises(EnforcementUpdateError, match='reference transaction failed'):
+        update(options(root, corpus, repo, cache))
+    assert refs(repo) == references
+    added = pack_files(repo) - files_before
+    assert files_before <= pack_files(repo)
+    assert added and all(name.startswith('objects/pack/') and name.endswith(('.pack', '.idx', '.rev')) for name in added)
+    lock.unlink()
+    assert update(options(root, corpus, repo, cache))['new_sources'] == 1
+    expected, _, _ = full_build(root / 'full', corpus, {**sources, **new})
+    assert_same(repo, expected)
+
+
+def test_restore_retry_synchronizes_the_folder_again(root, monkeypatch):
+    repo, manifest, cache = baseline(root, BASE)
+    calls = []
+
+    def fail(folder):
+        calls.append(folder)
+        raise OSError('injected')
+
+    monkeypatch.setattr(admrule_originals, '_fsync_folder', fail)
+    for _ in range(2):
+        # The second run finds every file linked by the first run, and must still synchronize.
+        with pytest.raises(EnforcementUpdateError, match='synchronize'):
+            update(options(root, CORPUS, repo, cache, manifest))
+        assert not git(repo, 'for-each-ref', enforcement_update.STATE_REF)
+    assert len(calls) == 2
+    assert len(files(root / 'originals')) == 3
+    monkeypatch.undo()
+    stats = update(options(root, CORPUS, repo, cache, manifest))
+    assert (stats['stored_originals'], stats['reused_originals']) == (0, 3)
+    assert state(repo)['originals'] == str((root / 'originals').resolve())
+
+
+def test_damaged_second_name_refuses_before_the_first_file(root):
+    repo, _, cache = adopted(root)
+    second = {'1005': srule('R1', '1005', '가 지침', '20261202', '20261216', '가 지침 본문5', 'Y')}
+    add(cache, CORPUS, {**NEW, **second})
+    names = sorted(sha(raw) for raw in (NEW['1004'], second['1005']))
+    (root / 'originals' / f'{names[1]}.xml').write_bytes(b'damaged')
+    refused(root, repo, cache, 'is damaged')
+    assert not (root / 'originals' / f'{names[0]}.xml').exists()
+
+
+def test_hard_linked_store_file_is_refused(root):
+    repo, _, cache = adopted(root)
+    path = root / 'originals' / f"{sha(BASE['2001'])}.xml"
+    (root / 'second-name.xml').hardlink_to(path)
+    refused(root, repo, cache, 'another hard link')
+
+
+def test_moved_store_needs_the_restore_step(root):
+    repo, _, cache = adopted(root)
+    shutil.copytree(root / 'originals', root / 'moved')
+    run = options(root, CORPUS, repo, cache)
+    run.originals = root / 'moved'
+    before = repository_state(repo)
+    with pytest.raises(EnforcementUpdateError, match='path differs'):
+        update(run)
+    assert repository_state(repo) == before
+    with pytest.raises(EnforcementUpdateError, match='at this path'):
+        assemble_input(run, root / 'input')
+    run = options(root, CORPUS, repo, cache)
+    run.originals, run.restore_originals = root / 'moved', True
+    assert update(run)['reused_originals'] == 3
+    run = options(root, CORPUS, repo, cache)
+    run.originals = root / 'moved'
+    add(cache, CORPUS, NEW)
+    assert update(run)['new_sources'] == 1
+
+
+def test_assembly_writes_nothing_on_refusal_or_dry_run(root):
+    repo, _, cache = adopted(root)
+    dry = options(root, CORPUS, repo, cache)
+    dry.dry_run = True
+    with pytest.raises(EnforcementUpdateError, match='dry-run'):
+        assemble_input(dry, root / 'input')
+    for folder in (cache / 'retired', root / 'originals' / 'input', repo / 'input', root):
+        with pytest.raises(EnforcementUpdateError, match='must not exist|overlaps'):
+            assemble_input(options(root, CORPUS, repo, cache), folder)
+    assert not (cache / 'retired').exists()
+    # The sorted first source is copied before the second one is refused.
+    (cache / '2001.xml').write_bytes(BASE['2001'].replace('본문1'.encode(), '본문9'.encode()))
+    with pytest.raises(EnforcementUpdateError, match='A published source changed: 2001.xml'):
+        assemble_input(options(root, CORPUS, repo, cache), root / 'input')
+    assert not (root / 'input').exists() and not list(root.glob('tmp_assemble_*'))
 
 
 def test_memo_failure_after_publication_is_not_a_refusal(root, monkeypatch, capsys):
