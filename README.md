@@ -415,7 +415,7 @@ python -m core.enforcement_update --corpus laws \
   --compiler-attachments off --work-dir /path/to/work \
   --compiler-manifest /path/to/legalize-kr-enforcement-manifest.json   # 첫 인수에만 필요
 
-# 행정규칙은 --cache "$LEGALIZE_CACHE_DIR/admrule"을 씁니다.
+# 행정규칙은 --cache "$LEGALIZE_CACHE_DIR/admrule"과 --originals <게시 원본 보관소>를 씁니다(아래 "행정규칙 게시 원본 보관소").
 # compiler 빌드에 --llm-ledger를 썼으면 같은 폴더를 --llm-ledger로 줍니다.
 # compiler 빌드에 --attachments-dir를 썼으면 --compiler-attachments on --attachments-dir <같은 첨부 캐시>를 줍니다.
 ```
@@ -433,19 +433,24 @@ python -m core.enforcement_update --corpus laws \
 5. 새 판본 자리와 순번이 바뀌는 기존 판본 가운데 가장 이른 시행일부터 이력을 `git fast-import`로 다시 만듭니다. 새 원천이 있는 식별자와, 그 경로를 쓰거나 지우는 기존 식별자(경로 공유의 닫힘)는 부분 빌드의 커밋과 date-index 파일을 씁니다. compiler는 한 한정 경로(예: `대통령령(대통령령).md`)를 여러 식별자에 줄 수 있으므로, 한 경로의 커밋은 모두 한 compiler 실행에서 가져옵니다. 다른 식별자는 기존 커밋을 옮기고 date-index의 순번과 `commit_sha`만 다시 계산합니다. 기존 커밋이 부분 빌드 경로를 바꾸면 거부합니다.
 6. 실행마다 작업 폴더 안에 새 `run-*` 임시 폴더를 만들고, 부분 빌드와 임시 bare를 그 안에만 둡니다. 실행이 끝나면 성공과 거부 모두 그 폴더만 지웁니다. 작업 폴더의 다른 파일은 지우지 않습니다. 강제 종료된 실행의 `run-*` 폴더는 남으므로 운영자가 확인하고 지웁니다. pack은 대상 `objects/pack`에 `mkstemp`로 만든 `tmp_` 임시 파일에 복사하고 fsync한 뒤 hard link로 최종 이름을 붙입니다. 이미 있는 파일은 덮어쓰지 않고, 폴더도 fsync한 뒤 ref를 바꿉니다. 대상 파일시스템은 hard link를 지원해야 하며, 지원하지 않으면 거부합니다. 강제 종료로 남은 `tmp_` 파일은 `git prune`이 지웁니다. 임시 bare에서 후보를 만들고, 객체 pack을 옮긴 뒤 `update-ref --stdin` 트랜잭션 하나로 `refs/heads/main`(이전 SHA 대조), 보존 ref `refs/legalize/enforcement-previous/<이전 SHA>`, 상태 ref `refs/legalize/enforcement-state`를 함께 바꿉니다.
 
-받아들임 기준은 같은 입력으로 만든 compiler 전체 빌드와 HEAD SHA, 날짜 묶음별 tree, date-index가 모두 같은 것입니다. 재현: `python -m pytest tests/test_core/test_enforcement_update.py --basetemp=<새 전용 경로>`. 실행 전에 위 compiler 기준본 인수 절의 세 환경 변수를 지정합니다.
+받아들임 기준은 같은 입력으로 만든 compiler 전체 빌드와 HEAD SHA, 날짜 묶음별 tree, date-index가 모두 같은 것입니다. 행정규칙의 같은 입력은 게시 원천을 보관 원본으로 바꾼 입력입니다(아래 `--assemble-input`). 재현: `python -m pytest tests/test_core/test_enforcement_update.py tests/test_core/test_admrule_originals.py --basetemp=<새 전용 경로>`. 실행 전에 위 compiler 기준본 인수 절의 세 환경 변수를 지정합니다.
+
+date-index는 정확한 `refs/heads/main`에서만 읽습니다(`git show-ref --verify`). 같은 이름의 태그(`refs/tags/refs/heads/main`)는 `main`이 아닙니다. 한 JSON 객체에 같은 필드가 두 번 있거나, 한 판본 사본에 같은 원천 경로가 두 번 나오면 거부합니다. compiler 정상 출력은 이런 입력을 만들지 않습니다.
 
 다음 입력은 저장소를 바꾸기 전에 거부합니다. compiler 전체 재빌드 뒤 다시 인수합니다.
 
-재인수 절차:
+재인수 절차: 기존 bare 저장소와 행정규칙 보관소는 지우지 않고 보존합니다. 원격 push 방식은 이 명령의 범위 밖입니다. 거부 사유에 따라 입력을 고릅니다.
 
-1. 거부 문구와 종료 코드를 기록합니다. 저장소와 상태 ref는 그대로입니다.
-2. 같은 compiler binary(같은 sha256)로 현재 캐시에서 전체 시행일 빌드를 새 경로에 만듭니다(`--commit-date-basis enforcement --manifest <새 manifest>`).
-3. 기존 bare 저장소를 보존하고 새 빌드로 바꿉니다. 원격 push 방식은 이 명령의 범위 밖입니다.
-4. `--compiler-manifest <새 manifest>`로 첫 실행을 해서 상태 ref를 다시 만듭니다. 이후 일일 실행은 manifest 없이 합니다.
+1. 거부 문구와 종료 코드를 기록합니다. 저장소, 상태 ref, 보관소와 캐시는 그대로입니다.
+2. 입력을 고릅니다.
+   - 현재 캐시 재채택: 게시된 원천이 현행여부 단독 변경을 넘어 바뀌었거나(`A published source changed`), 없어졌거나(`A published source is missing from the cache`, `retired/` 이동 포함), 법령인 경우입니다. 현재 캐시가 입력입니다. 행정규칙은 새 보관소 경로를 씁니다.
+   - 원본 보존 재빌드(행정규칙): 게시된 원천은 그대로이거나 현행여부만 바뀌었고, 새 원천이 정책 거부된 경우입니다. `--assemble-input <새 폴더>`가 만든 폴더가 입력입니다. 같은 보관소를 씁니다.
+3. 같은 compiler binary(같은 sha256)로 그 입력에서 전체 시행일 빌드를 새 경로에 만듭니다(`--commit-date-basis enforcement --manifest <새 manifest>`).
+4. 기존 bare 저장소를 보존하고 새 빌드로 바꿉니다.
+5. `--compiler-manifest <새 manifest>`로 첫 실행을 해서 상태 ref를 다시 만듭니다. 행정규칙의 첫 실행은 아래 복원 단계이며 `main`을 바꾸지 않습니다. 새 원천은 다음 실행이 처리합니다. 이후 일일 실행은 manifest 없이 합니다.
 
 - 지원 입력 영역 밖의 캐시(아래 "지원 입력 영역")
-- 게시된 원천의 바이트 변경, 종류 변경, 삭제
+- 게시된 원천의 바이트 변경, 종류 변경, 삭제. 행정규칙의 현행여부 단독 변경은 예외입니다(아래 "행정규칙 게시 원본 보관소").
 - 철회되어 `retired/`로 옮긴 행정규칙을 같은 바이트로 다시 수집한 입력. 전체 빌드가 기존 판본의 출처를 바꾸고(`retired/N.xml`에서 `N.xml`과 `retired/N.xml`로) 기존 커밋 SHA도 바꾸므로 정당한 거부입니다. 정상 수집(`refresh=True` 재수집)에서 생길 수 있습니다.
 - 법령 `history/*.json`의 게시 MST 표지 변경 가운데 compiler 결과를 바꾸는 변경. 해당 신원을 compiler로 다시 빌드해 판본 요약이 같으면 받아들입니다. 첫 인수 실행은 기준본 빌드 때의 history를 모르므로, 현재 history가 가리키는 게시 MST를 모두 다시 빌드해 대조한 뒤에 상태 ref를 만듭니다.
 - 새 원천 때문에 기존 판본의 경로, 본문, 날짜, 상태, 근거가 바뀌는 입력(계통 이름 변경, 경로 선점 변화, 다음 판본에 따른 해석 변화)
@@ -457,6 +462,24 @@ python -m core.enforcement_update --corpus laws \
 - compiler가 실패하는 모든 입력
 - 첨부 ON 기준본에서 게시 판본의 본문을 바꾸는 첨부 변경, 첨부 없이 빌드한 기준본의 ON 인수, 새 판본의 `미수집`과 `미변환` 첨부(아래 "첨부 ON 기준본")
 - 상태 ref와 다른 첨부 모드, 다른 binary sha256, 바뀐 LLM 원장, 상태 ref와 다른 `main`, bare가 아닌 저장소
+
+### 행정규칙 게시 원본 보관소 (#25)
+
+행정규칙 수집기는 현행여부 N인 상세를 다시 받고, 스냅숏과 원천 실행도 상세를 다시 받습니다. 다시 받은 바이트는 캐시 원본을 덮어씁니다. 게시된 원천의 바이트가 바뀌면 전체 빌드의 copy_id, 본문, date-index, HEAD가 모두 바뀝니다. 그래서 증분은 기준본 빌드가 읽은 바이트(게시 원본)를 따로 보관해 입력으로 씁니다(사용자 결정, #25).
+
+- 보관소: `--originals <폴더>`. 캐시 바깥의 실제 폴더이며 `realpath`로 고정합니다. 파일 이름은 `<copy_id>.xml`이고, 같은 바이트의 여러 원천 경로는 한 파일을 씁니다. 쓰기 주체는 이 명령 하나입니다. 파일은 바꾸지 않습니다. 새 파일은 같은 폴더의 `tmp_original_` 임시 파일에 쓰고 sha256을 확인하고 fsync한 뒤 hard link로 이름을 붙입니다. 폴더도 fsync한 뒤 ref를 바꿉니다. 설치 전에 이번 실행이 쓸 기존 이름을 모두 먼저 확인하므로, 손상된 이름이 하나라도 있으면 새 파일을 하나도 쓰지 않고 거부합니다. 같은 이름의 기존 파일은 hard link가 하나뿐인 일반 파일이고 sha256이 맞을 때만 재사용합니다. 원본은 한 번에 한 파일만 읽습니다. 설치할 새 파일이 없어도 폴더 fsync는 매번 합니다. 앞선 실행이 링크만 만들고 폴더 fsync 전에 실패했을 수 있기 때문입니다. 강제 종료로 남은 `tmp_original_` 파일은 운영자가 지웁니다.
+- 검증: 실행마다 게시 원천 전부의 보관 파일을 확인합니다. 작업 폴더의 memo(`original-digests-admrules.json`)와 stat(크기, 수정 시각, ctime, inode)이 같은 파일은 다시 해시하지 않습니다. 결과의 `hashed_originals`가 해시한 수입니다. memo가 없으면 보관소 전량을 다시 해시하며, 시간만 더 듭니다. 파일 부재, 링크나 특수 파일, 다른 hard link가 있는 파일, sha256 불일치는 거부합니다.
+- 입력: 게시 원천은 보관 원본을, 새 원천은 캐시 항목을 compiler에 줍니다. 부분 빌드, 같은 이름 사본, 첨부 검증이 모두 이 입력을 씁니다. 캐시 digest memo는 계속 캐시 파일을 기록합니다.
+- 현행여부 단독 변경: 게시 원천의 캐시 바이트가 copy_id와 다르면 `AdmRulService/행정규칙기본정보/현행여부` 하나를 봅니다. 이 경로에 속성 없는 요소가 정확히 하나 있고 값이 `Y` 또는 `N` 한 글자여야 합니다. 그 한 바이트를 반대 값으로 바꾼 바이트의 sha256이 copy_id와 같을 때만 받아들입니다(두 방향 모두). 다른 위치나 이름공간의 같은 이름 요소, 기본정보 중복, DOCTYPE, 파싱 실패, 16MiB 초과와 그 밖의 모든 차이는 `A published source changed`로 거부합니다. 시행일 해석과 compiler 판단은 바꾸지 않습니다.
+- 관측: 받아들인 재수신은 캐시에 그대로 둡니다. 공포일 경로와 스냅숏은 계속 최신 바이트를 씁니다. 상태 ref의 `observed`에 원천 경로별로 받은 바이트의 sha256을 남기고, 결과의 `observed_sources`에 수를 냅니다. 이 기록은 판정을 생략하는 근거가 아니며, 관측 원천은 실행마다 다시 분류합니다. 관측만 바뀐 날은 `main`을 바꾸지 않고 상태 ref만 바꿉니다. 캐시가 원본으로 돌아오면 그 기록을 지웁니다.
+- 상태 ref: 행정규칙은 schema 2이며 보관소의 `realpath`를 `originals`에 기록합니다. 일일 실행과 `--assemble-input`은 다른 경로의 보관소를 거부합니다. 보관소를 옮기면 새 경로로 `--restore-originals`를 한 번 실행해 기록을 바꿉니다. 법령은 schema 1 그대로이며 `--originals`를 받지 않습니다.
+- 복원 단계: manifest 첫 인수, schema 1 상태(보관소 이전 기준본), 보관소 손실은 같은 단계로 처리합니다. schema 1 상태와 보관소 손실은 `--restore-originals`를 명시해야 합니다. 게시 원천마다 보관 파일이 있으면 그것을, 캐시가 copy_id와 같으면 캐시 바이트를, 현행여부 단독 변경이면 복원한 바이트를 실행별 임시 폴더에 준비합니다. 캐시와 같은 원천은 캐시 파일을 그대로 쓰고, 복원한 바이트만 실행 폴더에 씁니다. 그래서 임시 디스크 사용량은 현행여부 단독 변경 원천의 크기 합이고, 실행이 끝나면 지웁니다. 메모리는 원천 수와 무관하게 한 파일 크기 수준입니다(시험으로 고정). 하나라도 준비하지 못하면 아무것도 바꾸지 않고 거부합니다. 첨부 ON 첫 인수의 게시 검증은 준비한 원본을 읽습니다. 모든 검증 뒤 보관 파일을 설치하고 상태 ref만 바꿉니다(`main` 대조). 새 원천은 다음 실행이 처리합니다. 결과는 `restored_originals`, `prepared_originals`, `reused_originals`(이미 보관된 수), `stored_originals`, `deferred_sources`입니다. `--dry-run`은 같은 검증까지만 하고 아무것도 쓰지 않습니다.
+- 운영 기준본의 첫 전환: `--restore-originals --dry-run`으로 복원 수를 확인합니다. 거부되면 문구가 첫 거부 원천을 밝힙니다. 거부가 없으면 `--restore-originals`로 실행합니다. 거부가 있으면 위 재인수 절차의 현재 캐시 재채택으로 새 기준본을 만듭니다. 보관소를 잃은 일일 실행은 본문 변경이 함께 있어도 먼저 복원 안내를 내고, 복원 단계가 그 원천을 밝힙니다. 출력은 개수와 원천 경로뿐이며 XML 원문은 내지 않습니다.
+- 원본 보존 재빌드 입력: `python -m core.enforcement_update --corpus admrules --repo <bare> --cache <캐시> --originals <보관소> --assemble-input <새 폴더>`는 게시 원천에 보관 원본을, 그 밖의 원천에 캐시 바이트를 복사한 폴더를 만듭니다. 링크를 쓰지 않으므로 지원 입력 영역 안이고, 보관소가 이 폴더를 통해 바뀌지 않습니다. 게시 원천이 없거나 현행여부 단독 변경을 넘어 바뀌었으면 거부합니다. 출력 폴더는 없어야 하고 캐시, 보관소, 저장소와 겹치면 안 됩니다. 같은 부모 폴더의 `tmp_assemble_` 임시 폴더에 쓰고 성공할 때만 이름을 바꾸므로, 거부하면 출력이 남지 않습니다. `--dry-run`은 거부합니다.
+- 게시 뒤 memo 저장이 실패하면 게시는 끝난 것입니다. CLI는 거부와 구분해 종료 코드 3과 `published with a warning`을 냅니다. 이전 memo가 남을 수 있으나, 다음 실행은 stat이 memo와 다른 파일을 다시 해시하므로 판정은 바뀌지 않습니다.
+- ref 갱신 실패: `_publish`는 새 pack을 `objects/pack`에 복사한 뒤 ref transaction을 실행합니다(a03c812부터 법령과 행정규칙이 공용). ref 잠금 등으로 transaction이 실패하면 모든 ref와 게시 결과는 그대로이고, 도달할 수 없는 pack이 `objects/pack`에 남을 수 있습니다. 다음 `git gc`가 이를 정리하며, 원인을 없앤 뒤 다시 실행하면 정상 갱신됩니다. 법령과 행정규칙 모두 시험으로 확인합니다.
+
+재현: `python -m pytest tests/test_core/test_admrule_originals.py --basetemp=<새 전용 경로>`. 실행 전에 위 compiler 기준본 인수 절의 세 환경 변수를 지정합니다. 현행여부 두 방향, 같은 이름 사본, 첨부 ON 검증, 실제 상세 XML 고정 자료(메모리 대조군), 거부 형태, 보관소 손상과 설치 실패, 실제 ref 잠금 실패(법령 포함), 복원 재시도의 폴더 fsync, 보관소 경로 변경, 조립 출력 거부, 복원 단계, 두 재인수 절차, date-index 강화를 실제 binary의 전체 빌드와 대조합니다.
 
 ### 첨부 ON 기준본 (#22)
 
