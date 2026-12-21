@@ -1337,14 +1337,7 @@ def test_fast_import_that_this_run_kills_shows_no_status(tmp_path, monkeypatch):
 def test_interrupt_during_the_exit_wait_kills_and_reaps_the_process(tmp_path, monkeypatch):
     # The fake closes its answer and stays, so ``abort`` waits for its exit; Ctrl-C ends that wait.
     fast = fake_fast_import(tmp_path, monkeypatch, RESPONSE_FD + 'eval "exec $fd>&-"\nexec sleep 30\n', '/bin/bash')
-    original = fast.process.wait
-
-    def interrupted_wait(timeout=None):
-        if timeout:
-            raise KeyboardInterrupt
-        return original(timeout)
-
-    monkeypatch.setattr(fast.process, 'wait', interrupted_wait)
+    interrupt_exit_wait(fast, monkeypatch)
     with pytest.raises(KeyboardInterrupt):
         fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
     assert fast.process.returncode == -signal.SIGKILL  # killed and reaped, so no zombie stays
@@ -1360,17 +1353,9 @@ def test_fast_import_that_ended_before_the_write_leaves_no_input_to_flush(tmp_pa
     assert fast.process.wait() == 1
     if interrupt:
         # Ctrl-C ends the exit wait of ``abort`` (#68).
-        original = fast.process.wait
-
-        def interrupted_wait(timeout=None):
-            if timeout:
-                raise KeyboardInterrupt
-            return original(timeout)
-
         with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
-            patch.setattr(fast.process, 'wait', interrupted_wait)
+            interrupt_exit_wait(fast, patch)
             fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
-        del original, interrupted_wait  # so that the collection below can free the process
         assert fast.process.returncode == 1
     else:
         with pytest.raises(EnforcementUpdateError,
@@ -1403,12 +1388,15 @@ def test_fast_import_close_closes_the_input_when_the_last_write_fails(tmp_path, 
 def interrupt_exit_wait(fast, patch, again=False):
     """Make the exit wait of ``abort`` raise ``KeyboardInterrupt``, as Ctrl-C does (#68).
 
-    With ``again``, the wait after the kill is interrupted too, as a second Ctrl-C does.
+    Only the first wait is interrupted, so the reap after the kill works. With ``again``, the reap wait is
+    interrupted too, as a second Ctrl-C does.
     """
     original = fast.process.wait
+    calls = []
 
     def interrupted_wait(timeout=None):
-        if timeout or again:
+        calls.append(timeout)
+        if len(calls) == 1 or again:
             raise KeyboardInterrupt
         return original(timeout)
 
@@ -1432,7 +1420,7 @@ def test_fast_import_close_leaves_no_open_pipe(tmp_path, monkeypatch, case):
         with monkeypatch.context() as patch:
             if case != 'no_commit':
                 assert fast.process.wait() == 1
-                # A second interrupt ends ``abort`` before it closes the input, so ``close`` closes it.
+                # A second interrupt ends the reap wait of ``abort``, and ``close`` still closes every pipe.
                 interrupt_exit_wait(fast, patch, again=case == 'second_interrupt')
                 with pytest.raises(KeyboardInterrupt):
                     fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
@@ -1734,6 +1722,97 @@ def test_other_error_inside_close_reaps_the_process(tmp_path, monkeypatch):
                 fast.close()
         assert raised.value is failure
         assert process.returncode == -signal.SIGKILL and pipes_closed(fast)
+    finally:
+        stop(process)
+
+
+# The fake closes its answer and stays with its standard error open, so ``abort`` waits for its exit.
+CLOSED_ANSWER = RESPONSE_FD + 'eval "exec $fd>&-"\nexec sleep 30\n'
+
+
+def limited_wait(process, interrupt=None):
+    """Return a wait that fails on a call without a limit. With ``interrupt``, the first call raises it."""
+    real_wait = process.wait
+    calls = []
+
+    def wait(timeout=None):
+        assert timeout is not None, 'a wait without a limit'
+        calls.append(timeout)
+        if interrupt is not None and len(calls) == 1:
+            raise interrupt
+        return real_wait(timeout)
+
+    return wait
+
+
+def test_reap_after_an_interrupt_in_abort_has_a_time_limit(tmp_path, monkeypatch):
+    # Ctrl-C ends the exit wait of ``abort``. A process that the kill does not end at once, for example one
+    # that is stuck in the kernel, must not hold the interrupt for longer than the limit (#109). The same
+    # interrupt goes on (#68).
+    fast = fake_fast_import(tmp_path, monkeypatch, CLOSED_ANSWER, '/bin/bash')
+    process = fast.process
+    interrupt = KeyboardInterrupt()
+    monkeypatch.setattr(enforcement_update, 'EXIT_GRACE', 0.2)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(process, 'kill', lambda: None)  # the process does not end
+            patch.setattr(process, 'wait', limited_wait(process, interrupt))
+            start = time.monotonic()
+            with pytest.raises(KeyboardInterrupt) as error:
+                fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+            elapsed = time.monotonic() - start
+        assert error.value is interrupt
+        assert elapsed < 10  # the fake runs for 30 seconds
+        assert process.returncode is None and process.stdin.closed
+        fast.close()
+        assert pipes_closed(fast)
+    finally:
+        stop(process)
+
+
+@pytest.mark.parametrize('answer', ['closed', 'wrong'])
+def test_reap_after_a_kill_in_abort_has_a_time_limit(tmp_path, monkeypatch, answer):
+    # The process stays after the grace time, or after a wrong answer. A kill that does not end it at once
+    # must not block ``abort``, and its standard error, which the process still holds, is not read (#109).
+    script = CLOSED_ANSWER if answer == 'closed' else (
+        RESPONSE_FD + 'printf "not a commit\\n" >&"$fd"\nexec sleep 30\n')
+    fast = fake_fast_import(tmp_path, monkeypatch, script, '/bin/bash')
+    process = fast.process
+    monkeypatch.setattr(enforcement_update, 'EXIT_GRACE', 0.2)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(process, 'kill', lambda: None)  # the process does not end
+            patch.setattr(process, 'wait', limited_wait(process))
+            start = time.monotonic()
+            with pytest.raises(EnforcementUpdateError, match='^git fast-import did not return a commit: $'):
+                fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+            elapsed = time.monotonic() - start
+        assert elapsed < 10  # the fake runs for 30 seconds
+        assert process.returncode is None and process.stdin.closed
+        fast.close()
+        assert pipes_closed(fast)
+    finally:
+        stop(process)
+
+
+def test_cleanup_error_after_an_interrupt_in_abort_keeps_the_interrupt(tmp_path, monkeypatch):
+    # A refused kill after Ctrl-C ends the exit wait of ``abort`` does not replace the interrupt (#96, #109).
+    fast = fake_fast_import(tmp_path, monkeypatch, CLOSED_ANSWER, '/bin/bash')
+    process = fast.process
+    interrupt = KeyboardInterrupt()
+
+    def refuse():
+        raise PermissionError
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(process, 'kill', refuse)
+            patch.setattr(process, 'wait', limited_wait(process, interrupt))
+            with pytest.raises(KeyboardInterrupt) as raised:
+                fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+        assert raised.value is interrupt and process.stdin.closed
+        fast.close()
+        assert pipes_closed(fast)
     finally:
         stop(process)
 
