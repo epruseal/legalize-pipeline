@@ -1347,7 +1347,7 @@ def _read_state(git: Git) -> tuple[str | None, dict | None]:
     return sha, state
 
 
-def _copy_packs(pack_dir: Path, destination: Path) -> None:
+def _copy_packs(pack_dir: Path, destination: Path) -> list[Path]:
     """Copy pack files without replacing any file that is already in ``destination``.
 
     Each copy goes to a new temporary file, gets an fsync, then gets a hard link to its final name.
@@ -1355,33 +1355,115 @@ def _copy_packs(pack_dir: Path, destination: Path) -> None:
     pack with the same name holds the same objects and stays. The index files go last, so Git never
     sees an index before its pack. The folder gets an fsync before the reference transaction. The
     temporary prefix is ``tmp_``, which ``git prune`` removes when a killed run leaves a file.
+
+    Return the final names that this call linked. A file that was already there is not in the list.
+    When the copy fails, remove the names that this call linked, then raise.
     """
-    linked = False
-    for path in sorted(pack_dir.iterdir(), key=lambda path: path.suffix == ".idx"):
-        if path.suffix not in {".pack", ".idx", ".rev"}:
-            continue
-        handle, name = tempfile.mkstemp(prefix="tmp_enforcement_", dir=destination)
-        try:
-            with os.fdopen(handle, "wb") as output, path.open("rb") as source:
-                shutil.copyfileobj(source, output)
-                output.flush()
-                os.fsync(output.fileno())
-            os.chmod(name, 0o444)
+    linked: list[Path] = []
+    try:
+        for path in sorted(pack_dir.iterdir(), key=lambda path: path.suffix == ".idx"):
+            if path.suffix not in {".pack", ".idx", ".rev"}:
+                continue
+            handle, name = tempfile.mkstemp(prefix="tmp_enforcement_", dir=destination)
             try:
-                os.link(name, destination / path.name)
-                linked = True
-            except FileExistsError:
-                pass
-            except OSError as exc:
-                raise EnforcementUpdateError("The target pack folder does not support hard links") from exc
-        finally:
-            Path(name).unlink(missing_ok=True)
-    if linked:
-        folder = os.open(destination, os.O_RDONLY)
+                with os.fdopen(handle, "wb") as output, path.open("rb") as source:
+                    shutil.copyfileobj(source, output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.chmod(name, 0o444)
+                try:
+                    os.link(name, destination / path.name)
+                    linked.append(destination / path.name)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise EnforcementUpdateError("The target pack folder does not support hard links") from exc
+            finally:
+                Path(name).unlink(missing_ok=True)
+        if linked:
+            folder = os.open(destination, os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+    except (EnforcementUpdateError, OSError) as exc:
+        message = str(exc) if isinstance(exc, EnforcementUpdateError) else f"Cannot copy the pack files: {exc}"
+        raise EnforcementUpdateError(message + _remove_packs(linked)) from exc
+    return linked
+
+
+def _remove_packs(paths: list[Path]) -> str:
+    """Remove pack files that this run linked, and return a note for the error message.
+
+    Call this only when no reference can point to their objects: the copy failed, or this run never
+    sent the commit of the reference transaction. The index of a pack goes first, so Git never sees
+    an index without its pack. When the index stays, its pack and reverse index stay too, and
+    ``git gc`` removes them later. A pack or reverse index that stays after its index is gone is
+    garbage that ``git gc`` keeps; the error message names it.
+    """
+    if not paths:
+        return ""
+    order = {".idx": 0, ".rev": 1, ".pack": 2}
+    kept, stuck = [], set()
+    for path in sorted(paths, key=lambda path: (path.stem, order[path.suffix])):
+        if path.stem in stuck:
+            kept.append(path.name)
+            continue
         try:
-            os.fsync(folder)
-        finally:
-            os.close(folder)
+            path.unlink(missing_ok=True)
+        except OSError:
+            kept.append(path.name)
+            if path.suffix == ".idx":
+                stuck.add(path.stem)
+    if kept:
+        return f"; these new pack files stay for git gc: {', '.join(kept)}"
+    return "; the new pack files of this run are removed"
+
+
+def _write_all(pipe, data: bytes) -> None:
+    """Write every byte to an unbuffered pipe, which can accept part of the data."""
+    view = memoryview(data)
+    while view:
+        view = view[pipe.write(view):]
+
+
+def _transaction(target: Git, commands: list[str]) -> tuple[bool, bool, str]:
+    """Run one reference transaction, and return ``(committed, commit_sent, error)``.
+
+    The commit goes to Git only after Git reports "prepare: ok". When this run never sends the
+    commit, Git aborts the transaction at the end of its input, so no reference changes, even when
+    a report is lost. After the commit is sent, a failure is ambiguous: the commit can have changed
+    some or all references. Git 2.33.1 or later flushes each report; an older Git can wait here.
+    """
+    # Standard error goes to a file, so a long hook message cannot fill a pipe and stop Git.
+    # Unbuffered pipes: ``readline`` takes no byte past its line, so ``communicate`` reads the rest.
+    errors = None
+    try:
+        errors = tempfile.TemporaryFile()
+        process = subprocess.Popen(["git", "update-ref", "--stdin"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=errors, env=target.env, cwd=target.git_dir, bufsize=0)
+    except OSError as exc:
+        if errors is not None:
+            errors.close()
+        return False, False, f"cannot start git: {exc}"
+    with errors:
+        assert process.stdin is not None and process.stdout is not None
+        commit_sent = False
+        try:
+            _write_all(process.stdin, ("start\n" + "\n".join(commands) + "\nprepare\n").encode())
+            for line in iter(process.stdout.readline, b""):
+                if line == b"prepare: ok\n":
+                    commit_sent = True
+                    _write_all(process.stdin, b"commit\n")
+                    break
+        except BrokenPipeError:
+            pass
+        # The end of the input aborts a transaction that did not get the commit.
+        out, _ = process.communicate()
+        errors.seek(max(0, errors.seek(0, os.SEEK_END) - 300))
+        error = errors.read().decode(errors="replace")
+    committed = commit_sent and process.returncode == 0 and b"commit: ok" in out.splitlines()
+    return committed, commit_sent, error
 
 
 def _publish(target: Git, candidate: Git, old_head: str, new_head: str, old_state: str | None, state: dict) -> None:
@@ -1389,17 +1471,19 @@ def _publish(target: Git, candidate: Git, old_head: str, new_head: str, old_stat
     state_sha = candidate.run("hash-object", "-w", "--stdin", input=data).decode().strip()
     candidate.run("update-ref", STATE_REF, state_sha)
     candidate.run("repack", "-q", "-a", "-d", "-l")
-    _copy_packs(candidate.git_dir / "objects" / "pack", target.git_dir / "objects" / "pack")
+    linked = _copy_packs(candidate.git_dir / "objects" / "pack", target.git_dir / "objects" / "pack")
     commands = [f"update {MAIN} {new_head} {old_head}"]
     if new_head != old_head:
         commands.append(f"update {PREVIOUS_PREFIX}{old_head} {old_head}")
     commands.append(f"update {STATE_REF} {state_sha} {old_state or ZERO}")
-    script = "start\n" + "\n".join(commands) + "\nprepare\ncommit\n"
-    result = subprocess.run(["git", "update-ref", "--stdin"], input=script.encode(), capture_output=True,
-                            env=target.env, cwd=target.git_dir)
-    if result.returncode:
-        raise EnforcementUpdateError("Effective-date reference transaction failed: "
-                                     + result.stderr.decode(errors="replace")[-300:])
+    committed, commit_sent, error = _transaction(target, commands)
+    if committed:
+        return
+    message = "Effective-date reference transaction failed: " + error
+    if commit_sent:
+        raise EnforcementUpdateError(message + "; the commit was sent and can have changed the references,"
+                                     " so check them; the new pack files stay")
+    raise EnforcementUpdateError(message + _remove_packs(linked))
 
 
 @dataclass
