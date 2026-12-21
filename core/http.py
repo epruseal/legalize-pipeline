@@ -30,10 +30,10 @@ class _BudgetAdapter(requests.adapters.HTTPAdapter):
 
 
 # The value of an ``OC=`` parameter in any letter case. Group 2 is the value.
-# The name starts after a character that is not an ASCII letter, or after a percent escape that
-# does not encode an ASCII letter. So ``LAW_OC=``, ``%26OC=`` and ``%3FOC=`` match. An ASCII letter
-# before OC makes a different name, such as ``DOC=``, ``%44OC=`` or ``kordoc=``, which does not
-# match. Other characters, also letters of other scripts, start a name, so doubt hides more (#67).
+# When a percent escape comes before OC, the name starts if the escape does not encode an ASCII
+# letter. Otherwise the name starts if the character before OC is not an ASCII letter.
+# So ``LAW_OC=``, ``%26OC=`` and ``%3FOC=`` match, and ``DOC=``, ``%44OC=`` and ``kordoc=`` do
+# not. Letters of other scripts also start a name, so doubt hides more (#67).
 OC_VALUE = re.compile(r"(?i)((?<!%4[1-9A-F]|%5[0-9A]|%6[1-9A-F]|%7[0-9A])"
                       r"(?:(?<=%[0-9A-F]{2})|(?<!(?-i:[A-Za-z])))OC=)([^&\s\"<>]*)")
 

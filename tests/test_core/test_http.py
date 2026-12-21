@@ -425,9 +425,12 @@ def test_grouped_cause_hides_key(monkeypatch):
 # and ``%26``, ``%3F`` and ``%5F`` are an encoded ``&``, ``?`` and ``_``. An ASCII letter before OC
 # makes a different name, such as ``DOC``, ``kordoc`` or ``%44OC`` (an encoded ``DOC``). Other
 # characters, such as a superscript digit or a Hangul letter, start a name.
+# The escapes next to the ASCII letter ranges are ``%40``, ``%5B``, ``%60`` and ``%7B``.
 OC_HIDDEN = ["?OC=", "&oC=", "LAW_OC=", "law_oc=", "_OC=", "1OC=", "\u00b2OC=", "\ud55cOC=",
-             "\u017fOC=", "u%26OC=", "u%3FOC=", "u%3fOC=", "u%5FOC="]
-OC_SHOWN = ["DOC=", "xOC=", "kordoc=", "u%44OC=", "u%4cOC=", "u%64OC="]
+             "\u017fOC=", "u%26OC=", "u%3FOC=", "u%3fOC=", "u%5FOC=", "u%40OC=", "u%5BOC=", "u%60OC=",
+             "u%7bOC="]
+OC_SHOWN = ["DOC=", "xOC=", "kordoc=", "u%44OC=", "u%4cOC=", "u%64OC=", "u%41OC=", "u%5AOC=",
+            "u%61OC=", "u%7aOC="]
 
 
 @pytest.mark.parametrize("name", OC_HIDDEN + OC_SHOWN)
@@ -456,3 +459,11 @@ def test_key_that_overlaps_an_oc_name(monkeypatch, caplog):
         make_request(TEST_URL, {}, throttle=_throttle(), api_key="OC", max_retries=1, backoff_base=0)
     assert "other-value" not in caplog.text + str(caught.value)
     assert "run LAW_***=***&target=law" in caplog.text
+
+
+def test_empty_oc_value_shows_a_mask(monkeypatch, caplog):
+    error = ConnectionError("run ?OC=&target=law")
+    monkeypatch.setattr("core.http.requests.get", MagicMock(side_effect=error))
+    with pytest.raises(ConnectionError):
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key="other-key", max_retries=1, backoff_base=0)
+    assert "run ?OC=***&target=law" in caplog.text
