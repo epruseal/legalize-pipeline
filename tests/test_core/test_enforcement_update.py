@@ -10,7 +10,7 @@ import subprocess
 
 import pytest
 
-from core import enforcement_update
+from core import config, enforcement_update
 from core.enforcement_update import EnforcementUpdateError, Options, update
 
 
@@ -283,7 +283,7 @@ def test_refuses_mismatched_state_compiler_and_attachments(root):
 # A key that cannot be encoded makes redaction fail; the run keeps its error type and cleanup (#63).
 @pytest.mark.parametrize('key', ['', 'k\udcff'])
 def test_reference_transaction_refuses_concurrent_main_change(root, monkeypatch, key):
-    monkeypatch.setattr(enforcement_update.config, 'LAW_API_KEY', key)
+    monkeypatch.setattr(config, 'LAW_API_KEY', key)
     repo, manifest, cache = baseline(root, 'laws', LAWS)
     add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
     moved = git(repo, 'rev-parse', 'refs/heads/main~1').strip()
@@ -903,25 +903,20 @@ def test_replay_compares_existing_revision_commits(root, monkeypatch, part):
 
 # Git standard error in error messages keeps both ends, stays bounded and hides secrets (#63).
 KEY = 'k3y/+ value'
-SECRETS = [KEY, 'k3y%2F%2B+value', 'k3y%2f%2b%20value', 'OC=other-key', 'https://user:t0ken@example.com/repo.git']
-HIDDEN = [KEY, 'k3y%2F', 'k3y%2f', 'other-key', 't0ken', 'user:']
+# Each secret with the part that must not show. The key also shows in mixed URL encodings.
+SECRETS = [(KEY, KEY), ('k3y%2F%2B+value', 'k3y%2F%2B+value'), ('k%33y%2f%2b%20value', 'k%33y%2f%2b%20value'),
+           ('OC=other-key', 'other-key'), ('https://user:t0ken@example.com/repo.git', 'user:t0ken'),
+           ('https://alice:sample-OC=demo@example.com/r', 'alice:sample-OC=demo')]
+BOUND = 2 * enforcement_update.STDERR_EDGE + len(enforcement_update.STDERR_GAP)
 
 
 def excerpt(data):
     return enforcement_update._stderr_excerpt(io.BytesIO(data))
 
 
-@pytest.fixture
-def api_key(monkeypatch):
-    monkeypatch.setattr(enforcement_update.config, 'LAW_API_KEY', KEY)
-
-
-def test_short_standard_error_stays_whole(api_key):
-    assert excerpt(b'') == ''
-    assert excerpt(b'fatal: one line\n') == 'fatal: one line\n'
-    limit = 2 * enforcement_update.STDERR_EDGE + len(enforcement_update.STDERR_GAP)
-    assert excerpt(b'x' * limit) == 'x' * limit
-    assert excerpt(b'\xff\xfe broken') == '\ufffd\ufffd broken'
+def shown(text, secret):
+    """Return the pieces of three characters of ``secret`` that ``text`` shows."""
+    return [secret[at:at + 3] for at in range(len(secret) - 2) if secret[at:at + 3] in text]
 
 
 def filler(size):
@@ -929,56 +924,92 @@ def filler(size):
     return (b'm' * 79 + b'\n') * (size // 80)
 
 
+@pytest.fixture
+def api_key(monkeypatch):
+    monkeypatch.setattr(config, 'LAW_API_KEY', KEY)
+
+
+def test_short_standard_error_stays_whole(api_key):
+    assert excerpt(b'') == ''
+    assert excerpt(b'fatal: one line\n') == 'fatal: one line\n'
+    assert excerpt(b'x' * BOUND) == 'x' * BOUND
+    assert excerpt(b'\xff\xfe broken') == '\ufffd\ufffd broken'
+
+
 @pytest.mark.parametrize('size', [2_000, 400_000])
 def test_long_standard_error_keeps_both_ends(api_key, size):
-    data = b'first cause\n' + filler(size) + b'last line'
-    text = excerpt(data)
-    edge = enforcement_update.STDERR_EDGE
+    text = excerpt(b'first cause\n' + filler(size) + b'last line')
     assert text.startswith('first cause\n') and text.endswith('\nlast line')
-    assert enforcement_update.STDERR_GAP in text
-    assert len(text) == 2 * edge + len(enforcement_update.STDERR_GAP)
+    assert enforcement_update.STDERR_GAP in text and len(text) == BOUND
 
 
 @pytest.mark.parametrize('size', [2_000, 400_000])
-@pytest.mark.parametrize('place', ['start', 'cut', 'end'])
-def test_standard_error_hides_secrets(api_key, size, place):
+def test_standard_error_hides_secrets_at_every_cut(api_key, size):
     edge = enforcement_update.STDERR_EDGE
-    for secret in SECRETS:
-        line = f' remote {secret} refused '.encode()
-        if place == 'start':
-            data = line + filler(size)
-        elif place == 'end':
-            data = filler(size) + line
-        else:
-            # The secret crosses the place where each kept end is cut.
-            data = b'm' * (edge - 10) + line + filler(size) + line + b'm' * (edge - 10)
-        text = excerpt(data)
-        assert len(text) <= 2 * edge + len(enforcement_update.STDERR_GAP)
-        assert not [word for word in HIDDEN if word in text], (secret, place)
-        assert place == 'cut' or '***' in text
+    for secret, hidden in SECRETS:
+        line = f' peer {secret} denied '.encode()
+        for data in (line + filler(size), filler(size) + line):
+            text = excerpt(data)
+            assert not shown(text, hidden) and '***' in text, secret
+        # The secret crosses the place where each kept end is cut, at every offset.
+        for offset in range(1, len(line)):
+            data = b'm' * (edge - offset) + line + filler(size) + line + b'm' * (edge - len(line) + offset)
+            text = excerpt(data)
+            assert len(text) <= BOUND and not shown(text, hidden), (secret, offset)
 
 
-@pytest.mark.parametrize('secret', [b'OC=', b'https://user:', b'https://'])
-def test_secret_longer_than_the_margin_is_hidden(api_key, secret):
+@pytest.mark.parametrize('secret', [b'OC=', b'https://user:', b'https://', KEY.encode()])
+def test_secret_at_a_window_edge_is_hidden(api_key, secret):
     # A value that starts or ends outside the window that is read cannot be recognized there.
-    value = secret + b'v' * 300_000 + b'@example.com/r.git refused\n'
-    for data in (b'first cause\n' + value + filler(200_000), filler(200_000) + value + b'last line'):
+    # A key with a space must not lose its second word to the edge rule before redaction.
+    value = secret + b'v' * 300_000 + b'@example.com/r.git denied\n'
+    for data in (b'first reason\n' + value + filler(200_000), filler(200_000) + value + b'last line',
+                 secret + b'x' * 200_000, b'x' * 200_000 + secret):
         text = excerpt(data)
-        assert 'vvv' not in text and '***' in text
-        assert len(text) <= 2 * enforcement_update.STDERR_EDGE + len(enforcement_update.STDERR_GAP)
+        assert not shown(text, secret.decode()[-6:]) and 'vvv' not in text and '***' in text, data[:20]
+        assert len(text) <= BOUND
     assert excerpt(b'x' * 400_000) == '***' + enforcement_update.STDERR_GAP + '***'
+
+
+def test_rules_do_not_break_each_other(monkeypatch):
+    monkeypatch.setattr(config, 'LAW_API_KEY', 'OC')
+    assert excerpt(b'fatal: ?OC=other-value&a=1') == 'fatal: ?***=***&a=1'
+    monkeypatch.setattr(config, 'LAW_API_KEY', '')
+    assert excerpt(b'fatal: https://user:t0ken@example.com/r.git and git@example.com:r.git') == \
+        'fatal: https://***@example.com/r.git and git@example.com:r.git'
+    assert excerpt(b'https://alice:sample-OC=demo@example.com/r') == 'https://***'
 
 
 def test_redaction_failure_withholds_standard_error(monkeypatch):
     # An environment value with bytes that are not UTF-8 makes the key encoding fail.
-    monkeypatch.setattr(enforcement_update.config, 'LAW_API_KEY', 'k\udcff')
+    monkeypatch.setattr(config, 'LAW_API_KEY', 'k\udcff')
     assert excerpt(b'fatal: k\xff') == '(standard error withheld: UnicodeEncodeError)'
 
 
-def test_url_credentials_are_hidden_without_an_api_key(monkeypatch):
-    monkeypatch.setattr(enforcement_update.config, 'LAW_API_KEY', '')
-    assert excerpt(b'fatal: https://user:t0ken@example.com/r.git and git@example.com:r.git') == \
-        'fatal: https://***@example.com/r.git and git@example.com:r.git'
+class GrowingFile(io.BytesIO):
+    """A file that a process still writes to after its size was taken."""
+
+    def __init__(self, data):
+        super().__init__(data)
+        self.reads = []
+
+    def seek(self, *args):
+        at = super().seek(*args)
+        if args[1:] == (os.SEEK_END,):
+            self.write(b'x' * 1_000_000)
+        return at
+
+    def read(self, *args):
+        data = super().read(*args)
+        self.reads.append(len(data))
+        return data
+
+
+@pytest.mark.parametrize('size', [6, 400_000])
+def test_file_that_grows_is_read_only_to_its_size(api_key, size):
+    handle = GrowingFile(b'f' * size)
+    text = enforcement_update._stderr_excerpt(handle)
+    assert len(text) <= BOUND and max(handle.reads) <= max(size, 4 * 300 + enforcement_update.STDERR_MARGIN)
 
 
 def fake_fast_import(tmp_path, monkeypatch, script):
@@ -993,26 +1024,26 @@ def fake_fast_import(tmp_path, monkeypatch, script):
     return enforcement_update.FastImport(enforcement_update.Git(tmp_path / 'repo'))
 
 
-# A pipe holds 64 KiB, and the fake writes less before anyone reads its standard error.
+# The fake writes much less than any pipe holds before anyone reads its standard error.
 LONG = ('printf "fatal: first cause https://user:t0ken@example.com/r.git\\n" >&2\n'
-        'head -c 20000 /dev/zero | tr "\\000" m >&2\nprintf "\\nlast line\\n" >&2\nexit 1\n')
+        'head -c 2000 /dev/zero | tr "\\000" m >&2\nprintf "\\nlast line\\n" >&2\nexit 1\n')
 
 
 def test_fast_import_that_returns_no_commit_keeps_both_ends(tmp_path, monkeypatch, api_key):
     fast = fake_fast_import(tmp_path, monkeypatch, LONG)
     commit = enforcement_update.Commit('', b'a <a@b> 0 +0000', b'a <a@b> 0 +0000', b'm')
-    with pytest.raises(EnforcementUpdateError, match='did not return a commit') as error:
+    with pytest.raises(EnforcementUpdateError, match='^git fast-import did not return a commit: fatal') as error:
         fast.commit('refs/heads/main', commit, '0' * 40, [])
     text = str(error.value)
     assert 'fatal: first cause https://***@example.com' in text and text.endswith('last line\n')
-    assert 't0ken' not in text and len(text) < 700
+    assert 't0ken' not in text and len(text) < 100 + BOUND
     fast.close()
 
 
 def test_fast_import_failure_keeps_both_ends(tmp_path, monkeypatch, api_key):
     fast = fake_fast_import(tmp_path, monkeypatch, 'cat >/dev/null\n' + LONG)
-    with pytest.raises(EnforcementUpdateError, match='git fast-import failed') as error:
+    with pytest.raises(EnforcementUpdateError, match='^git fast-import failed: fatal') as error:
         fast.close()
     text = str(error.value)
     assert 'fatal: first cause https://***@example.com' in text and text.endswith('last line\n')
-    assert 't0ken' not in text and len(text) < 700
+    assert 't0ken' not in text and len(text) < 100 + BOUND

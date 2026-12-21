@@ -394,7 +394,9 @@ def test_quoted_oc_in_url(status):
     assert "OC=***&target=law" in str(caught.value)
 
 
-@pytest.mark.parametrize("encoded", ["Test%2bkey%20a%2Fb", "Test%2Bkey+a%2fb", "Test%2Bkey%20a/b"])
+# Mixed forms, such as an escaped letter, also decode to the key (#63).
+@pytest.mark.parametrize("encoded", ["Test%2bkey%20a%2Fb", "Test%2Bkey+a%2fb", "Test%2Bkey%20a/b",
+                                     "T%65st+key%20a/b", "Test%2Bk%65y a%2fb"])
 def test_encoded_key_variants_in_notes(monkeypatch, encoded):
     error = ConnectionError("failure")
     error.add_note(f"encoded {encoded}")

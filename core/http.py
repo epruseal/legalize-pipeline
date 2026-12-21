@@ -6,7 +6,6 @@ import random
 import re
 import time
 from collections.abc import Callable, Collection
-from urllib.parse import quote, quote_plus
 
 import requests
 
@@ -30,16 +29,33 @@ class _BudgetAdapter(requests.adapters.HTTPAdapter):
             return response
 
 
+# The value of an ``OC=`` parameter in any letter case. Group 2 is the value.
+OC_VALUE = re.compile(r"(?i)(\bOC=)([^&\s\"<>]*)")
+
+
+def _key_pattern(api_key: str) -> re.Pattern | None:
+    """Match the key in raw or URL-encoded form.
+
+    Each character matches as itself or as the percent escapes of its UTF-8 bytes in any hex case,
+    and a space also matches ``+``. So every ``quote`` and ``quote_plus`` form and mixed forms match.
+    """
+    if not api_key:
+        return None
+    parts = []
+    for char in api_key:
+        forms = [re.escape(char), "".join(f"%[{b >> 4:X}{b >> 4:x}][{b & 15:X}{b & 15:x}]" for b in char.encode())]
+        if char == " ":
+            forms.append(r"\+")
+        parts.append("(?:" + "|".join(forms) + ")")
+    return re.compile("".join(parts))
+
+
 def _redact_key(text: str, api_key: str) -> str:
     """Hide authentication values in diagnostics without changing the request."""
-    if api_key:
-        encoded = {quote(api_key), quote(api_key, safe=""), quote_plus(api_key), quote_plus(api_key, safe="/")}
-        for value in sorted(encoded, key=len, reverse=True):
-            # Ignore case only in percent escapes, not in the key itself.
-            pattern = re.sub(r"%[0-9A-F]{2}", r"(?i:\g<0>)", re.escape(value))
-            text = re.sub(pattern, "***", text)
-        text = text.replace(api_key, "***")
-    return re.sub(r"(?i)(\bOC=)[^&\s\"<>]*", r"\1***", text)
+    pattern = _key_pattern(api_key)
+    if pattern is not None:
+        text = pattern.sub("***", text)
+    return OC_VALUE.sub(r"\1***", text)
 
 
 def _redact_exception(error: BaseException, api_key: str) -> None:

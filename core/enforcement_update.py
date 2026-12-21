@@ -40,7 +40,7 @@ from .atomic_io import atomic_write_bytes
 from .attachments import key_dir as attachment_key_dir
 from .compiler_handoff import CompilerHandoffError
 from . import config
-from .http import _redact_key
+from .http import OC_VALUE, _key_pattern
 
 MAIN = "refs/heads/main"
 STATE_REF = "refs/legalize/enforcement-state"
@@ -59,7 +59,8 @@ STDERR_EDGE = 300
 # Bytes read past each kept end, so redaction sees a whole value that crosses the cut.
 STDERR_MARGIN = 1 << 16
 STDERR_GAP = " [...] "
-USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
+# URL credentials, as in ``scheme://user:password@host``. Group 2 is the credentials.
+USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s@]+)@")
 
 
 class EnforcementUpdateError(CompilerHandoffError):
@@ -95,8 +96,26 @@ def _strict_json(raw: bytes):
 
 
 def _redact(text: str) -> str:
-    """Hide the API key, ``OC=`` values and URL credentials, as ``core.http`` does for requests."""
-    return USERINFO.sub(r"\1***@", _redact_key(text, config.LAW_API_KEY))
+    """Hide the API key, ``OC=`` values and URL credentials with the rules of ``core.http``.
+
+    All matches are found in the original text and overlapping matches are joined, so one rule
+    cannot break the text that another rule needs.
+    """
+    spans = [match.span(2) for rule in (USERINFO, OC_VALUE) for match in rule.finditer(text)]
+    key = _key_pattern(config.LAW_API_KEY)
+    if key is not None:
+        spans += [match.span() for match in key.finditer(text)]
+    joined: list[list[int]] = []
+    for start, end in sorted(span for span in spans if span[1] > span[0]):
+        if joined and start <= joined[-1][1]:
+            joined[-1][1] = max(joined[-1][1], end)
+        else:
+            joined.append([start, end])
+    pieces, at = [], 0
+    for start, end in joined:
+        pieces += [text[at:start], "***"]
+        at = end
+    return "".join(pieces) + text[at:]
 
 
 def _edge_token(text: str, start: bool) -> str:
@@ -128,15 +147,16 @@ def _stderr_excerpt(handle) -> str:
         size = handle.seek(0, os.SEEK_END)
         window = 4 * STDERR_EDGE + STDERR_MARGIN  # one character has at most 4 bytes in UTF-8
         handle.seek(0)
+        # A process that inherits the file can still write to it, so no read goes past ``size``.
         if size <= 2 * window:
-            text = _redact(handle.read().decode(errors="replace"))
+            text = _redact(handle.read(size).decode(errors="replace"))
             if len(text) <= 2 * STDERR_EDGE + len(STDERR_GAP):
                 return text
             head, tail = text[:STDERR_EDGE], text[-STDERR_EDGE:]
         else:
-            head = _redact(_edge_token(handle.read(window).decode(errors="replace"), False))[:STDERR_EDGE]
+            head = _edge_token(_redact(handle.read(window).decode(errors="replace")), False)[:STDERR_EDGE]
             handle.seek(size - window)
-            tail = _redact(_edge_token(handle.read(window).decode(errors="replace"), True))[-STDERR_EDGE:]
+            tail = _edge_token(_redact(handle.read(window).decode(errors="replace")), True)[-STDERR_EDGE:]
         return head + STDERR_GAP + tail
     except Exception as exc:  # noqa: BLE001 - the message must not fail or show the raw text
         return f"(standard error withheld: {type(exc).__name__})"
