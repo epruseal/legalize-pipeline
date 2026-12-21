@@ -23,6 +23,7 @@ import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import hashlib
+import io
 import json
 import logging
 import os
@@ -38,6 +39,8 @@ from .admrule_originals import OriginalStore, OriginalStoreError, original_candi
 from .atomic_io import atomic_write_bytes
 from .attachments import key_dir as attachment_key_dir
 from .compiler_handoff import CompilerHandoffError
+from . import config
+from .http import _redact_key
 
 MAIN = "refs/heads/main"
 STATE_REF = "refs/legalize/enforcement-state"
@@ -51,6 +54,12 @@ SNAPSHOT = re.compile(r"Record date snapshot (\d{4}-\d{2}-\d{2})\n\nEffective-Da
 EVENT = re.compile(r"^event_date: (.+)$", re.M)
 REVISION = re.compile(r"^revision: (.+)$", re.M)
 TRAILER = re.compile(r"\nEffective-Date: \d{4}-\d{2}-\d{2}\Z")
+# Characters of Git standard error that an error message keeps from each end.
+STDERR_EDGE = 300
+# Bytes read past each kept end, so redaction sees a whole value that crosses the cut.
+STDERR_MARGIN = 1 << 16
+STDERR_GAP = " [...] "
+USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
 
 
 class EnforcementUpdateError(CompilerHandoffError):
@@ -83,6 +92,54 @@ def _strict_json(raw: bytes):
     if _dump(value) != raw:
         raise EnforcementUpdateError("Compiler date-index bytes do not round-trip")
     return value
+
+
+def _redact(text: str) -> str:
+    """Hide the API key, ``OC=`` values and URL credentials, as ``core.http`` does for requests."""
+    return USERINFO.sub(r"\1***@", _redact_key(text, config.LAW_API_KEY))
+
+
+def _edge_token(text: str, start: bool) -> str:
+    """Hide the run of non-space characters at a cut edge of a window.
+
+    The run can be the rest of a secret whose start or end is outside the window, so redaction
+    cannot recognize it. A run shorter than the margin never reaches the kept part.
+    """
+    if start:
+        at = 0
+        while at < len(text) and not text[at].isspace():
+            at += 1
+        return "***" + text[at:] if at else text
+    at = len(text)
+    while at and not text[at - 1].isspace():
+        at -= 1
+    return text[:at] + "***" if at < len(text) else text
+
+
+def _stderr_excerpt(handle) -> str:
+    """Return the start and the end of Git standard error in ``handle``, a binary file, with secrets hidden.
+
+    The text is redacted before it is cut. A long file is read only in a window at each end, and each
+    window has a margin past the kept part, so the length of the result and the memory that this
+    function adds stay bounded. When redaction or reading fails, the result is a fixed text without
+    the standard error, so the caller keeps its error type and its cleanup.
+    """
+    try:
+        size = handle.seek(0, os.SEEK_END)
+        window = 4 * STDERR_EDGE + STDERR_MARGIN  # one character has at most 4 bytes in UTF-8
+        handle.seek(0)
+        if size <= 2 * window:
+            text = _redact(handle.read().decode(errors="replace"))
+            if len(text) <= 2 * STDERR_EDGE + len(STDERR_GAP):
+                return text
+            head, tail = text[:STDERR_EDGE], text[-STDERR_EDGE:]
+        else:
+            head = _redact(_edge_token(handle.read(window).decode(errors="replace"), False))[:STDERR_EDGE]
+            handle.seek(size - window)
+            tail = _redact(_edge_token(handle.read(window).decode(errors="replace"), True))[-STDERR_EDGE:]
+        return head + STDERR_GAP + tail
+    except Exception as exc:  # noqa: BLE001 - the message must not fail or show the raw text
+        return f"(standard error withheld: {type(exc).__name__})"
 
 
 class Git:
@@ -1162,7 +1219,7 @@ class FastImport:
         if self.process.poll() is None:
             self.process.kill()
         self.process.wait()
-        self.error = self.process.stderr.read().decode(errors="replace")[-300:]
+        self.error = _stderr_excerpt(io.BytesIO(self.process.stderr.read()))
 
     def close(self) -> None:
         if self.process.poll() is not None or self.process.stdin.closed:
@@ -1176,7 +1233,7 @@ class FastImport:
         error = self.process.stderr.read()
         self.reader.close()
         if self.process.wait():
-            raise EnforcementUpdateError("git fast-import failed: " + error.decode(errors="replace")[-300:])
+            raise EnforcementUpdateError("git fast-import failed: " + _stderr_excerpt(io.BytesIO(error)))
 
 
 def _rewrite(raw: bytes, ranks: dict, bodies: dict) -> bytes:
@@ -1460,9 +1517,9 @@ def _transaction(target: Git, commands: list[str]) -> tuple[bool, bool, str]:
             pass
         # The end of the input aborts a transaction that did not get the commit.
         out, _ = process.communicate()
-        errors.seek(max(0, errors.seek(0, os.SEEK_END) - 300))
-        error = errors.read().decode(errors="replace")
-    committed = commit_sent and process.returncode == 0 and b"commit: ok" in out.splitlines()
+        committed = commit_sent and process.returncode == 0 and b"commit: ok" in out.splitlines()
+        # A published update needs no message, so its standard error is not read.
+        error = "" if committed else _stderr_excerpt(errors)
     return committed, commit_sent, error
 
 

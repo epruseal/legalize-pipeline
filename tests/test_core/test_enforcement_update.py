@@ -1,5 +1,6 @@
 """Compare incremental effective-date updates with real full compiler builds."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -279,7 +280,10 @@ def test_refuses_mismatched_state_compiler_and_attachments(root):
     refused(root, 'laws', repo, cache, 'state differs')
 
 
-def test_reference_transaction_refuses_concurrent_main_change(root, monkeypatch):
+# A key that cannot be encoded makes redaction fail; the run keeps its error type and cleanup (#63).
+@pytest.mark.parametrize('key', ['', 'k\udcff'])
+def test_reference_transaction_refuses_concurrent_main_change(root, monkeypatch, key):
+    monkeypatch.setattr(enforcement_update.config, 'LAW_API_KEY', key)
     repo, manifest, cache = baseline(root, 'laws', LAWS)
     add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
     moved = git(repo, 'rev-parse', 'refs/heads/main~1').strip()
@@ -293,8 +297,10 @@ def test_reference_transaction_refuses_concurrent_main_change(root, monkeypatch)
     monkeypatch.setattr(enforcement_update, 'replay', race)
     packs = sorted((repo / 'objects' / 'pack').iterdir())
     # The previous SHA does not match, so the prepare stage fails and the new pack files go (#60).
-    with pytest.raises(EnforcementUpdateError, match='(?s)transaction failed.*pack files of this run are removed'):
+    with pytest.raises(EnforcementUpdateError, match='(?s)transaction failed.*pack files of this run are removed') as error:
         update(options(root, 'laws', repo, cache, manifest))
+    assert ('standard error withheld: UnicodeEncodeError' in str(error.value)) == bool(key)
+    assert key or 'cannot lock ref' in str(error.value)
     assert sorted((repo / 'objects' / 'pack').iterdir()) == packs
     assert git(repo, 'rev-parse', 'refs/heads/main').strip() == moved
     assert 'refs/legalize/' not in git(repo, 'for-each-ref')
@@ -893,3 +899,120 @@ def test_replay_compares_existing_revision_commits(root, monkeypatch, part):
     with pytest.raises(EnforcementUpdateError, match='Subset commit differs from the existing revision commit'):
         update(options(root, 'laws', repo, cache))
     assert seen and repository_state(repo) == before
+
+
+# Git standard error in error messages keeps both ends, stays bounded and hides secrets (#63).
+KEY = 'k3y/+ value'
+SECRETS = [KEY, 'k3y%2F%2B+value', 'k3y%2f%2b%20value', 'OC=other-key', 'https://user:t0ken@example.com/repo.git']
+HIDDEN = [KEY, 'k3y%2F', 'k3y%2f', 'other-key', 't0ken', 'user:']
+
+
+def excerpt(data):
+    return enforcement_update._stderr_excerpt(io.BytesIO(data))
+
+
+@pytest.fixture
+def api_key(monkeypatch):
+    monkeypatch.setattr(enforcement_update.config, 'LAW_API_KEY', KEY)
+
+
+def test_short_standard_error_stays_whole(api_key):
+    assert excerpt(b'') == ''
+    assert excerpt(b'fatal: one line\n') == 'fatal: one line\n'
+    limit = 2 * enforcement_update.STDERR_EDGE + len(enforcement_update.STDERR_GAP)
+    assert excerpt(b'x' * limit) == 'x' * limit
+    assert excerpt(b'\xff\xfe broken') == '\ufffd\ufffd broken'
+
+
+def filler(size):
+    """Return lines of about ``size`` bytes; 400 000 bytes take the path that reads two windows."""
+    return (b'm' * 79 + b'\n') * (size // 80)
+
+
+@pytest.mark.parametrize('size', [2_000, 400_000])
+def test_long_standard_error_keeps_both_ends(api_key, size):
+    data = b'first cause\n' + filler(size) + b'last line'
+    text = excerpt(data)
+    edge = enforcement_update.STDERR_EDGE
+    assert text.startswith('first cause\n') and text.endswith('\nlast line')
+    assert enforcement_update.STDERR_GAP in text
+    assert len(text) == 2 * edge + len(enforcement_update.STDERR_GAP)
+
+
+@pytest.mark.parametrize('size', [2_000, 400_000])
+@pytest.mark.parametrize('place', ['start', 'cut', 'end'])
+def test_standard_error_hides_secrets(api_key, size, place):
+    edge = enforcement_update.STDERR_EDGE
+    for secret in SECRETS:
+        line = f' remote {secret} refused '.encode()
+        if place == 'start':
+            data = line + filler(size)
+        elif place == 'end':
+            data = filler(size) + line
+        else:
+            # The secret crosses the place where each kept end is cut.
+            data = b'm' * (edge - 10) + line + filler(size) + line + b'm' * (edge - 10)
+        text = excerpt(data)
+        assert len(text) <= 2 * edge + len(enforcement_update.STDERR_GAP)
+        assert not [word for word in HIDDEN if word in text], (secret, place)
+        assert place == 'cut' or '***' in text
+
+
+@pytest.mark.parametrize('secret', [b'OC=', b'https://user:', b'https://'])
+def test_secret_longer_than_the_margin_is_hidden(api_key, secret):
+    # A value that starts or ends outside the window that is read cannot be recognized there.
+    value = secret + b'v' * 300_000 + b'@example.com/r.git refused\n'
+    for data in (b'first cause\n' + value + filler(200_000), filler(200_000) + value + b'last line'):
+        text = excerpt(data)
+        assert 'vvv' not in text and '***' in text
+        assert len(text) <= 2 * enforcement_update.STDERR_EDGE + len(enforcement_update.STDERR_GAP)
+    assert excerpt(b'x' * 400_000) == '***' + enforcement_update.STDERR_GAP + '***'
+
+
+def test_redaction_failure_withholds_standard_error(monkeypatch):
+    # An environment value with bytes that are not UTF-8 makes the key encoding fail.
+    monkeypatch.setattr(enforcement_update.config, 'LAW_API_KEY', 'k\udcff')
+    assert excerpt(b'fatal: k\xff') == '(standard error withheld: UnicodeEncodeError)'
+
+
+def test_url_credentials_are_hidden_without_an_api_key(monkeypatch):
+    monkeypatch.setattr(enforcement_update.config, 'LAW_API_KEY', '')
+    assert excerpt(b'fatal: https://user:t0ken@example.com/r.git and git@example.com:r.git') == \
+        'fatal: https://***@example.com/r.git and git@example.com:r.git'
+
+
+def fake_fast_import(tmp_path, monkeypatch, script):
+    """Put a ``git`` first on PATH that writes a long standard error instead of running fast-import."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    fake = bin_dir / 'git'
+    fake.write_text('#!/bin/sh\n' + script)
+    fake.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    (tmp_path / 'repo').mkdir()
+    return enforcement_update.FastImport(enforcement_update.Git(tmp_path / 'repo'))
+
+
+# A pipe holds 64 KiB, and the fake writes less before anyone reads its standard error.
+LONG = ('printf "fatal: first cause https://user:t0ken@example.com/r.git\\n" >&2\n'
+        'head -c 20000 /dev/zero | tr "\\000" m >&2\nprintf "\\nlast line\\n" >&2\nexit 1\n')
+
+
+def test_fast_import_that_returns_no_commit_keeps_both_ends(tmp_path, monkeypatch, api_key):
+    fast = fake_fast_import(tmp_path, monkeypatch, LONG)
+    commit = enforcement_update.Commit('', b'a <a@b> 0 +0000', b'a <a@b> 0 +0000', b'm')
+    with pytest.raises(EnforcementUpdateError, match='did not return a commit') as error:
+        fast.commit('refs/heads/main', commit, '0' * 40, [])
+    text = str(error.value)
+    assert 'fatal: first cause https://***@example.com' in text and text.endswith('last line\n')
+    assert 't0ken' not in text and len(text) < 700
+    fast.close()
+
+
+def test_fast_import_failure_keeps_both_ends(tmp_path, monkeypatch, api_key):
+    fast = fake_fast_import(tmp_path, monkeypatch, 'cat >/dev/null\n' + LONG)
+    with pytest.raises(EnforcementUpdateError, match='git fast-import failed') as error:
+        fast.close()
+    text = str(error.value)
+    assert 'fatal: first cause https://***@example.com' in text and text.endswith('last line\n')
+    assert 't0ken' not in text and len(text) < 700
