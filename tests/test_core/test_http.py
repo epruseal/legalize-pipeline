@@ -420,13 +420,14 @@ def test_grouped_cause_hides_key(monkeypatch):
     assert key not in "".join(traceback.format_exception(caught.value))
 
 
-# An OC name starts after a character that is not a letter, or after a percent escape that does
-# not encode an ASCII letter (#67). ``LAW_OC`` is the environment variable that holds the key, and
-# ``%26``, ``%3F`` and ``%5F`` are an encoded ``&``, ``?`` and ``_``. A letter before OC makes a
-# different name, such as ``DOC``, ``kordoc`` or ``%44OC`` (an encoded ``DOC``).
-OC_HIDDEN = ["?OC=", "&oC=", "LAW_OC=", "law_oc=", "_OC=", "1OC=", "u%26OC=", "u%3FOC=", "u%3fOC=",
-             "u%5FOC="]
-OC_SHOWN = ["DOC=", "xOC=", "kordoc=", "\ud55cOC=", "u%44OC=", "u%4cOC=", "u%64OC="]
+# An OC name starts after a character that is not an ASCII letter, or after a percent escape that
+# does not encode an ASCII letter (#67). ``LAW_OC`` is the environment variable that holds the key,
+# and ``%26``, ``%3F`` and ``%5F`` are an encoded ``&``, ``?`` and ``_``. An ASCII letter before OC
+# makes a different name, such as ``DOC``, ``kordoc`` or ``%44OC`` (an encoded ``DOC``). Other
+# characters, such as a superscript digit or a Hangul letter, start a name.
+OC_HIDDEN = ["?OC=", "&oC=", "LAW_OC=", "law_oc=", "_OC=", "1OC=", "\u00b2OC=", "\ud55cOC=",
+             "\u017fOC=", "u%26OC=", "u%3FOC=", "u%3fOC=", "u%5FOC="]
+OC_SHOWN = ["DOC=", "xOC=", "kordoc=", "u%44OC=", "u%4cOC=", "u%64OC="]
 
 
 @pytest.mark.parametrize("name", OC_HIDDEN + OC_SHOWN)

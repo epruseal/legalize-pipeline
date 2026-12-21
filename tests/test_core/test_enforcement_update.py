@@ -1008,8 +1008,9 @@ def test_rules_do_not_break_each_other(monkeypatch):
 # The OC rule of ``core.http`` decides where an OC name starts (#67).
 @pytest.mark.parametrize('name, hidden', [
     ('?OC=', True), ('LAW_OC=', True), ('law_oc=', True), ('_OC=', True), ('1OC=', True),
+    ('\u00b2OC=', True), ('\ud55cOC=', True), ('\u017fOC=', True),
     ('u%26OC=', True), ('u%3FOC=', True), ('u%3fOC=', True), ('u%5FOC=', True),
-    ('DOC=', False), ('xOC=', False), ('kordoc=', False), ('\ud55cOC=', False),
+    ('DOC=', False), ('xOC=', False), ('kordoc=', False),
     ('u%44OC=', False), ('u%4cOC=', False), ('u%64OC=', False)])
 def test_oc_name_boundary_in_standard_error(monkeypatch, name, hidden):
     monkeypatch.setattr(config, 'LAW_API_KEY', '')
