@@ -1011,7 +1011,7 @@ def test_rules_do_not_break_each_other(monkeypatch):
     assert excerpt(b'https://alice:sample-OC=demo@example.com/r') == 'https://***'
 
 
-# The OC rule of ``core.http`` decides where an OC name starts (#67).
+# The OC rule of ``core.http`` decides where an OC name starts (#67, #70, #74).
 @pytest.mark.parametrize('name, hidden', [
     ('?OC=', True), ('LAW_OC=', True), ('law_oc=', True), ('_OC=', True), ('1OC=', True),
     ('\u00b2OC=', True), ('\ud55cOC=', True), ('\u017fOC=', True),
@@ -1020,6 +1020,11 @@ def test_rules_do_not_break_each_other(monkeypatch):
     ('u%253FOC=', True), ('u%25253fOC=', True), ('u\\u003FOC=', True), ('u\\\\u003fOC=', True),
     ('u\\x3fOC=', True), ('u\\uD55COC=', True), ('u%2544OC=', True), ('u\\u0044OC=', True),
     ('u%254AOC=', True), ('u\\x4aOC=', True),
+    ('u%5Cu003FOC=', True), ('u%255cu003fOC=', True), ('u%5Cx3fOC=', True), ('u%5Cu0044OC=', True),
+    ('OC%3D', True), ('oc%3d', True), ('?OC%253D', True), ('u%3FOC%3D', True), ('u%253FOC%253D', True),
+    ('LAW_OC%3D', True), ('u%5Cu003FOC%3D', True), ('u5Cx3FOC=', True),
+    ('u=OC%25253D', True),
+    ('DOC%3D', False), ('kordoc%3D', False), ('u%44OC%3D', False),
     ('DOC=', False), ('xOC=', False), ('kordoc=', False),
     ('u%44OC=', False), ('u%4cOC=', False), ('u%64OC=', False),
     ('u%41OC=', False), ('u%5AOC=', False), ('u%61OC=', False), ('u%7aOC=', False)])
@@ -1033,7 +1038,7 @@ def test_oc_name_boundary_in_standard_error(monkeypatch, name, hidden):
     assert text.endswith(expected) and ('synthetic-value' in text) is not hidden
 
 
-# Quoted OC values use the rule of ``core.http`` (#70). See ``OC_QUOTED`` in ``test_http.py``.
+# Quoted OC values use the rule of ``core.http`` (#70, #74). See ``OC_QUOTED`` in ``test_http.py``.
 @pytest.mark.parametrize('text, expected', [
     ('fatal: LAW_OC="synthetic value" next', 'fatal: LAW_OC=*** next'),
     ("fatal: ?OC='synthetic value' next", 'fatal: ?OC=*** next'),
@@ -1047,9 +1052,42 @@ def test_oc_name_boundary_in_standard_error(monkeypatch, name, hidden):
     ('fatal: OC="a\\" synthetic value"&a=1', 'fatal: OC=***&a=1'),
     ('fatal: OC=first%2526OC="synthetic value"&a=1', 'fatal: OC=***&a=1'),
     ("fatal: OC=first\\u0026OC='synthetic value'&a=1", 'fatal: OC=***&a=1'),
-    ("fatal: OC='a\\' synthetic value'&a=1", 'fatal: OC=***&a=1'),
+    ("fatal: OC='a\\' synthetic value'&a=1", 'fatal: OC=***'),
     ("fatal: OC='synthetic value&a=1", 'fatal: OC=***'),
     ('fatal: OC=first%2526oc="synthetic value"&a=1', 'fatal: OC=***&a=1'),
+    ('fatal: OC=\\\\\\"synthetic value\\\\\\" next', 'fatal: OC=***'),
+    ('fatal: {\\"c\\": \\"OC=\\\\\\"synthetic value\\\\\\"\\"} next', 'fatal: {\\"c\\": \\"OC=***'),
+    ("fatal: OC='a'\"'\"'synthetic value' next", 'fatal: OC=*** next'),
+    ("fatal: OC='a'\"synthetic value\" next", 'fatal: OC=*** next'),
+    ("fatal: LAW_OC='a'\\''synthetic value' next", 'fatal: LAW_OC=***'),
+    ("fatal: LAW_OC=$'synthetic\\tvalue x' next", 'fatal: LAW_OC=*** next'),
+    ('fatal: LAW_OC=$"synthetic value" next', 'fatal: LAW_OC=*** next'),
+    ("fatal: LAW_OC=synthetic\\ value\\'x next", 'fatal: LAW_OC=*** next'),
+    ('fatal: u=https%3A%2F%2Fy%2F%3FOC%3Dsynthetic+value&a=1', 'fatal: u=https%3A%2F%2Fy%2F%3FOC%3D***&a=1'),
+    ('fatal: j=%5Cu003FOC%3Dsynthetic+value&a=1', 'fatal: j=%5Cu003FOC%3D***&a=1'),
+    ('fatal: OC=\\\\\\"first\\\\\\"&OC=\\"second synthetic\\"&a=1', "fatal: OC=***"),
+    ("fatal: LAW_OC='a\\'\\'' synthetic' next", "fatal: LAW_OC=***"),
+    ("fatal: LAW_OC='a\\'\"'\"''\"'\"' synthetic' next", "fatal: LAW_OC=***"),
+    ('fatal: OC%3D"synthetic value"&a=1', "fatal: OC%3D***&a=1"),
+    ("fatal: OC='x'\"oc=\"synthetic value\" next", "fatal: OC=***"),
+    ('fatal: OC%3D\'x OC="a \' synthetic" d', 'fatal: OC%3D***'),
+    ('fatal: OC=\'a\'\'x OC="\' synthetic" end', 'fatal: OC=***'),
+    ('fatal: OC=$\'x OC="\' synthetic" end', 'fatal: OC=***'),
+    ('fatal: OC=$"x OC=\'" synthetic\' end', 'fatal: OC=***'),
+    ('fatal: u%5Cu003FOC=\'x OC="\' synthetic" end', 'fatal: u%5Cu003FOC=***'),
+    ('fatal: OC=\'a\'\\"x OC="\\" synthetic" end', 'fatal: OC=***'),
+    ("fatal: OC='x''oc='&a synthetic' next", 'fatal: OC=***'),
+    ('fatal: OC=\'x\'\\"oc=\\"&a synthetic\\" next', 'fatal: OC=***'),
+    ("fatal: OC='x'\\'oc=\\'&a synthetic\\' next", 'fatal: OC=***'),
+    ('fatal: OC="x oc="synthetic value" next', "fatal: OC=***"),
+    ("fatal: OC='abc OC='&OC=\"a' synthetic\"&a=1", "fatal: OC=***"),
+    ("fatal: LAW_OC='OC='\"'\"'\" synthetic' next", "fatal: LAW_OC=***"),
+    ('fatal: OC="x OC%3D"synthetic value" next', "fatal: OC=***"),
+    ('fatal: OC="x OC%253D"synthetic value" next', "fatal: OC=***"),
+    ('fatal: OC%253D"synthetic value"&a=1', "fatal: OC%253D***&a=1"),
+    ('fatal: OC=\\"x OC=\\"synthetic value\\" next', "fatal: OC=***"),
+    ("fatal: OC=\\'x OC=\\'synthetic value\\' next", "fatal: OC=***"),
+    ('fatal: u=\"https://x/?OC=abc253D\": reason', 'fatal: u=\"https://x/?OC=***\": reason'),
     ('fatal: DOC="synthetic value" next', 'fatal: DOC="synthetic value" next'),
     ('fatal: u%44OC="synthetic value" next', 'fatal: u%44OC="synthetic value" next')])
 def test_quoted_oc_value_in_standard_error(monkeypatch, text, expected):
