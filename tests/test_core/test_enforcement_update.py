@@ -1,4 +1,5 @@
 """Compare incremental effective-date updates with real full compiler builds."""
+import gc
 import hashlib
 import io
 import json
@@ -1335,6 +1336,40 @@ def test_interrupt_during_the_exit_wait_kills_and_reaps_the_process(tmp_path, mo
     with pytest.raises(KeyboardInterrupt):
         fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
     assert fast.process.returncode == -signal.SIGKILL  # killed and reaped, so no zombie stays
+
+
+@pytest.mark.parametrize('interrupt', [False, True])
+def test_fast_import_that_ended_before_the_write_leaves_no_input_to_flush(tmp_path, monkeypatch, interrupt):
+    # A small write stays in the input buffer, and its flush fails because the process already ended.
+    # ``abort`` closes the input, so the cleanup of the object does not flush it again and warn (#79).
+    # The process ends before the write, so the result does not depend on timing.
+    fast = fake_fast_import(tmp_path, monkeypatch, 'exit 1\n')
+    assert fast.process.wait() == 1
+    if interrupt:
+        # Ctrl-C ends the exit wait of ``abort`` (#68).
+        original = fast.process.wait
+
+        def interrupted_wait(timeout=None):
+            if timeout:
+                raise KeyboardInterrupt
+            return original(timeout)
+
+        with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            patch.setattr(fast.process, 'wait', interrupted_wait)
+            fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+        del original, interrupted_wait  # the check below needs the only references to the process
+        assert fast.process.returncode == 1
+    else:
+        with pytest.raises(EnforcementUpdateError,
+                           match=r'^git fast-import did not return a commit \(exit code 1\): $'):
+            fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+    fast.close()
+    gc.collect()  # objects of earlier tests do not count
+    unraisable = []
+    monkeypatch.setattr(sys, 'unraisablehook', lambda args: unraisable.append(repr(args.exc_value)))
+    del fast
+    gc.collect()
+    assert unraisable == []
 
 
 @pytest.mark.parametrize('script, expected', [
