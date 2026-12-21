@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -59,6 +60,8 @@ STDERR_EDGE = 300
 # Bytes read past each kept end, so redaction sees a whole value that crosses the cut.
 STDERR_MARGIN = 1 << 16
 STDERR_GAP = " [...] "
+# Seconds that ``FastImport`` waits for the exit status of a process that closed its response stream.
+EXIT_GRACE = 5
 # URL credentials, as in ``scheme://user:password@host``. Group 2 is the credentials. A scheme starts
 # after any character that cannot be in a scheme; ``\b`` would also skip ``x_https://`` and would try
 # a match at each ``.`` in a long run such as ``a.a.a.``, which takes time in the square of its length.
@@ -158,6 +161,22 @@ def _stderr_excerpt(handle) -> str:
         return head + STDERR_GAP + tail
     except Exception as exc:  # noqa: BLE001 - the message must not fail or show the raw text
         return f"(standard error withheld: {type(exc).__name__})"
+
+
+def _exit_status(returncode: int | None) -> str:
+    """Return ``" (exit code N)"`` or ``" (signal NAME)"`` for a failed process, and ``""`` otherwise.
+
+    A process that a signal ends has no standard error of its own about the cause, so the
+    status is the only cause in the message.
+    """
+    if not returncode:
+        return ""
+    if returncode > 0:
+        return f" (exit code {returncode})"
+    try:
+        return f" (signal {signal.Signals(-returncode).name})"
+    except ValueError:
+        return f" (signal {-returncode})"
 
 
 class Git:
@@ -1203,7 +1222,7 @@ class FastImport:
             env=git.env, cwd=git.git_dir, pass_fds=(write,))
         os.close(write)
         self.mark = 0
-        self.error = ""
+        self.error = ""  # set by ``abort``: the exit status when the process ended by itself, and the excerpt
         self.ended = False  # ``abort`` or ``close`` already ended the process
 
     def commit(self, ref: str, commit: Commit, parent: str | None, changes: list) -> str:
@@ -1228,18 +1247,34 @@ class FastImport:
             self.process.stdin.flush()
         except BrokenPipeError:
             pass
-        line = self.reader.readline().strip().decode()
+        raw = self.reader.readline()
+        line = raw.strip().decode()
         if not re.fullmatch(r"[0-9a-f]{40}", line):
-            self.abort()
-            raise EnforcementUpdateError("git fast-import did not return a commit: " + self.error)
+            # The end of the response stream comes from an exit that Git can report a moment later.
+            self.abort(grace=0 if raw else EXIT_GRACE)
+            raise EnforcementUpdateError("git fast-import did not return a commit" + self.error)
         return line
 
-    def abort(self) -> None:
+    def abort(self, grace: float = 0) -> None:
+        """Stop the process. Its exit status goes into ``error`` only when it ended by itself.
+
+        A process that is still running after ``grace`` seconds is killed and reaped, also when an
+        interrupt ends the wait. That kill is not a cause, so the message does not show it.
+        """
         self.ended = True
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait()
-        self.error = _stderr_excerpt(io.BytesIO(self.process.stderr.read()))
+        ended_by_itself = False
+        try:
+            self.process.wait(timeout=grace)
+            ended_by_itself = True
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            if not ended_by_itself:
+                self.process.kill()
+                self.process.wait()  # an interrupt must not leave the killed process unreaped
+        returncode = self.process.wait()
+        status = _exit_status(returncode) if ended_by_itself else ""
+        self.error = status + ": " + _stderr_excerpt(io.BytesIO(self.process.stderr.read()))
 
     def close(self) -> None:
         """End the stream and raise when fast-import fails.
@@ -1260,8 +1295,10 @@ class FastImport:
             pass
         error = self.process.stderr.read()
         self.reader.close()
-        if self.process.wait():
-            raise EnforcementUpdateError("git fast-import failed: " + _stderr_excerpt(io.BytesIO(error)))
+        returncode = self.process.wait()
+        if returncode:
+            raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: "
+                                         + _stderr_excerpt(io.BytesIO(error)))
 
 
 def _rewrite(raw: bytes, ranks: dict, bodies: dict) -> bytes:
@@ -1521,6 +1558,10 @@ def _write_all(pipe, data: bytes) -> None:
 def _transaction(target: Git, commands: list[str]) -> tuple[bool, bool, str]:
     """Run one reference transaction, and return ``(committed, commit_sent, error)``.
 
+    ``error`` is empty after a commit. Otherwise it is the end of the failure message: the exit
+    status of Git when it failed, a colon and the standard error excerpt. When Git cannot start,
+    it is a colon and the start error.
+
     The commit goes to Git only after Git reports "prepare: ok". When this run never sends the
     commit, Git aborts the transaction at the end of its input, so no reference changes, even when
     a report is lost. After the commit is sent, a failure is ambiguous: the commit can have changed
@@ -1536,7 +1577,7 @@ def _transaction(target: Git, commands: list[str]) -> tuple[bool, bool, str]:
     except OSError as exc:
         if errors is not None:
             errors.close()
-        return False, False, f"cannot start git: {exc}"
+        return False, False, f": cannot start git: {exc}"
     with errors:
         assert process.stdin is not None and process.stdout is not None
         commit_sent = False
@@ -1553,7 +1594,7 @@ def _transaction(target: Git, commands: list[str]) -> tuple[bool, bool, str]:
         out, _ = process.communicate()
         committed = commit_sent and process.returncode == 0 and b"commit: ok" in out.splitlines()
         # A published update needs no message, so its standard error is not read.
-        error = "" if committed else _stderr_excerpt(errors)
+        error = "" if committed else _exit_status(process.returncode) + ": " + _stderr_excerpt(errors)
     return committed, commit_sent, error
 
 
@@ -1570,7 +1611,7 @@ def _publish(target: Git, candidate: Git, old_head: str, new_head: str, old_stat
     committed, commit_sent, error = _transaction(target, commands)
     if committed:
         return
-    message = "Effective-date reference transaction failed: " + error
+    message = "Effective-date reference transaction failed" + error
     if commit_sent:
         raise EnforcementUpdateError(message + "; the commit was sent and can have changed the references,"
                                      " so check them; the new pack files stay")
