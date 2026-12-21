@@ -2,6 +2,7 @@
 import errno
 import gc
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -1813,6 +1814,76 @@ def test_cleanup_error_after_an_interrupt_in_abort_keeps_the_interrupt(tmp_path,
         assert raised.value is interrupt and process.stdin.closed
         fast.close()
         assert pipes_closed(fast)
+    finally:
+        stop(process)
+
+
+def test_interrupt_in_the_timeout_handler_of_abort_kills_and_reaps(tmp_path, monkeypatch):
+    # Ctrl-C can come after the grace wait ends with ``TimeoutExpired``, before the kill. The process must
+    # still be killed and reaped, and the same interrupt goes on (#109).
+    fast = fake_fast_import(tmp_path, monkeypatch, RESPONSE_FD + 'printf "not a commit\\n" >&"$fd"\nexec sleep 30\n',
+                            '/bin/bash')
+    process = fast.process
+    lines, first = inspect.getsourcelines(enforcement_update.FastImport.abort)
+    [handler] = [first + offset + 1 for offset, text in enumerate(lines)
+                 if text.strip() == 'except subprocess.TimeoutExpired:']
+    code = enforcement_update.FastImport.abort.__code__
+    interrupt = KeyboardInterrupt()
+    fired = []
+
+    def local(frame, event, arg):
+        if event == 'line' and frame.f_lineno == handler and not fired:
+            fired.append(handler)
+            raise interrupt
+        return local
+
+    try:
+        sys.settrace(lambda frame, event, arg: local if frame.f_code is code else None)
+        try:
+            with pytest.raises(KeyboardInterrupt) as raised:
+                fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+        finally:
+            sys.settrace(None)
+        assert fired == [handler] and raised.value is interrupt
+        assert process.returncode == -signal.SIGKILL and process.stdin.closed
+        fast.close()
+        assert pipes_closed(fast)
+    finally:
+        stop(process)
+
+
+def test_close_closes_an_input_that_abort_left_open(tmp_path, monkeypatch):
+    # The first Ctrl-C ends the exit wait of ``abort``, and a second one ends the input close of its
+    # cleanup. The input stays open, so the last step of ``close`` closes it (#90, #109).
+    fast = fake_fast_import(tmp_path, monkeypatch, CLOSED_ANSWER, '/bin/bash')
+    process = fast.process
+    stdin = process.stdin
+    first, second = KeyboardInterrupt(), KeyboardInterrupt()
+
+    class Input:
+        """The input of the process, with a first ``close`` that Ctrl-C ends before it starts."""
+        closes = 0
+        closed = property(lambda self: stdin.closed)
+
+        def __getattr__(self, name):
+            return getattr(stdin, name)
+
+        def close(self):
+            Input.closes += 1
+            if Input.closes == 1:
+                raise second
+            stdin.close()
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(process, 'stdin', Input())
+            patch.setattr(process, 'wait', limited_wait(process, first))
+            with pytest.raises(KeyboardInterrupt) as raised:
+                fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+            assert raised.value is second and raised.value.__context__ is first
+            assert not stdin.closed
+            fast.close()
+        assert stdin.closed
     finally:
         stop(process)
 

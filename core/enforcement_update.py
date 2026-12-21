@@ -1295,19 +1295,19 @@ class FastImport:
 
         The kill and the reap use ``_stop``, as ``close`` does (#96, #109). The reap wait stops after
         ``EXIT_GRACE`` seconds, and a cleanup ``OSError`` does not replace an interrupt, which then goes
-        on unchanged (#68). A killed process that does not end in that time stays unreaped. It can still
-        hold its standard error, so the message then has no excerpt.
+        on unchanged (#68). A killed process that does not end in that time, or a process that refuses
+        the kill, stays unreaped. It can still hold its standard error, so the message then has no excerpt.
         """
         self.ended = True
+        returncode = None
         try:
             returncode = self.process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
-            returncode = None
-        except BaseException:
-            self._stop()
-            raise
+            pass
+        finally:
+            if returncode is None:  # also when an interrupt comes in the handler above
+                self._stop()
         if returncode is None:
-            self._stop()
             if self.process.returncode is None:
                 self.error = ": "
                 return
