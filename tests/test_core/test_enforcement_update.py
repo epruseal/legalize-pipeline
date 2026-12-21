@@ -1446,6 +1446,31 @@ def test_fast_import_close_leaves_no_open_pipe(tmp_path, monkeypatch, case):
     assert [str(warning.message) for warning in caught if warning.category is ResourceWarning] == []
 
 
+def test_interrupt_while_close_reads_the_error_still_closes_the_pipes(tmp_path, monkeypatch):
+    # Ctrl-C can come while ``close`` waits for the standard error of a running process. The
+    # interrupt goes on as before, and the pipes still close.
+    fast = fake_fast_import(tmp_path, monkeypatch, 'exec sleep 30\n')
+    stderr = fast.process.stderr
+
+    class InterruptedRead:
+        closed = property(lambda self: stderr.closed)
+
+        def read(self):
+            raise KeyboardInterrupt
+
+        def close(self):
+            stderr.close()
+
+    monkeypatch.setattr(fast.process, 'stderr', InterruptedRead())
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            fast.close()
+        assert pipes_closed(fast)
+    finally:
+        fast.process.kill()
+        fast.process.wait()
+
+
 @pytest.mark.parametrize('script, expected', [
     ('kill -KILL $$\n', ' (signal SIGKILL): '),
     ('printf "fatal: cannot lock ref\\n" >&2\nexit 128\n', ' (exit code 128): fatal: cannot lock ref\n'),

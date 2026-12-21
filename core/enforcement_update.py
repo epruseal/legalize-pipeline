@@ -1299,8 +1299,10 @@ class FastImport:
         except BrokenPipeError:
             pass
         self._close_input()
-        error = self.process.stderr.read()
-        self._close_pipes()
+        try:
+            error = self.process.stderr.read()
+        finally:
+            self._close_pipes()  # also when Ctrl-C ends the read
         returncode = self.process.wait()
         if returncode:
             raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: "
