@@ -134,7 +134,7 @@ def committed_metadata(repo: Path, *, index: SerialIndex | None = None) -> tuple
         if not _plain_history(repo):
             index = None
     result = subprocess.run(
-        ["git", "log", "-z", "HEAD", "--format=%H%n%as%n%B" if index else "--format=%as%n%B"],
+        ["git", "log", "-z", "HEAD", "--format=%H%n%as%n%B" if index else "--format=%as%n%B", "--"],
         cwd=repo,
         capture_output=True,
         text=True,

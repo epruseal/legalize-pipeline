@@ -163,3 +163,11 @@ def test_failed_status_read_of_a_staged_deletion_is_an_error(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match=rf"^git status --porcelain -- a\.md failed {status}: "):
         git_engine.commit_with_historical_date(repo, [Path("a.md")], "delete", "2026-01-01")
     assert git(repo, "rev-parse", "HEAD") == head
+
+
+def test_file_named_head_does_not_make_the_history_read_fail(tmp_path):
+    # Without "--", git log HEAD returns 128 ("ambiguous argument") when the work tree has a file HEAD.
+    repo = new_repo(tmp_path / "repo", commit=KEY)
+    (repo / "HEAD").write_text("x")
+    assert git_engine.commit_exists(repo, KEY) is True
+    assert git_engine.commit_exists(repo, "법령MST: 2") is False

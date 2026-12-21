@@ -63,7 +63,8 @@ def commit_exists(repo_dir: Path, grep_key: str) -> bool:
     """
     pattern = f"^{re.escape(grep_key)}$"
     result = subprocess.run(
-        ["git", "log", "--oneline", "HEAD", "--extended-regexp", f"--grep={pattern}"],
+        # "--" keeps a file named HEAD in the work tree from making the revision ambiguous (128).
+        ["git", "log", "--oneline", "HEAD", "--extended-regexp", f"--grep={pattern}", "--"],
         cwd=repo_dir,
         capture_output=True,
     )

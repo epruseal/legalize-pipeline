@@ -43,3 +43,9 @@ def test_signal_is_an_error_on_an_unborn_head_too(tmp_path, monkeypatch, action,
     wrap_git(tmp_path, monkeypatch, '*" log -z HEAD "*', action)
     with pytest.raises(PublicationReadError, match=rf"^Cannot read ordinance history: git log {status}$"):
         git_engine.committed_metadata(repo)
+
+
+def test_file_named_head_does_not_make_the_history_read_fail(tmp_path):
+    repo = new_repo(tmp_path / "repo", commit=MESSAGE)
+    (repo / "HEAD").write_text("x")
+    assert git_engine.committed_metadata(repo)[0] == {"10"}

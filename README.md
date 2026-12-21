@@ -376,7 +376,7 @@ Markdown 변환 규칙:
   - 법령 HEAD 본문(`laws/git_engine.head_law_snapshot`): `git show HEAD:<경로>`의 128만 없는 경로나 unborn 확인으로 넘깁니다. 그 밖의 실패는 `Cannot read law HEAD: git show<종료 상태>`입니다.
   - 법령 감사(`laws/audit_history_vs_git`): `rev-parse --verify --quiet HEAD`의 종료 코드 1은 unborn과 손상되거나 읽을 수 없는 ref에 같습니다. 게시 HEAD 확인이 unborn을 확인한 때만 빈 이력입니다.
   - 행정규칙 원 게시 대조(`admrules/snapshot.reconcile_published_selection`): 이력이 가리킨 blob을 읽지 못하면 재빌드 안내 대신 `Cannot read original publication: git cat-file<종료 상태>`로 거부합니다. 본문이 다르면 종전처럼 재빌드를 안내합니다.
-  - 캐시 manifest의 출처 커밋(`cache/pack.git_head`): 폴더나 그 `.git`이 없거나 HEAD가 unborn이면 종전처럼 `null`입니다. 그 밖의 실패(신호, 다른 종료 코드, git 실행 실패, 10초 초과)는 `null`이 '저장소 없음'과 구별되지 않으므로 `Cannot read the HEAD commit of <폴더 이름>: git rev-parse<종료 상태>` 등으로 manifest 생성을 멈춥니다.
+  - 캐시 manifest의 출처 커밋(`cache/pack.git_head`): 폴더나 그 `.git`이 없거나 HEAD가 unborn이면 종전처럼 `null`입니다. 자기 `.git`이 없는 폴더가 다른 저장소 안에 있으면 종전처럼 그 저장소의 HEAD를 적습니다. 그 밖의 실패(신호, 다른 종료 코드, git 실행 실패, 10초 초과)는 `null`이 '저장소 없음'과 구별되지 않으므로 `Cannot read the HEAD commit of <폴더 이름>: git rev-parse<종료 상태>` 등으로 manifest 생성을 멈춥니다.
   - 법령 경로 이전(`laws/migrate_ministry_paths --execute`): `git status` 실패를 깨끗한 작업 트리로 읽지 않고 멈춥니다.
   - HEAD 확인(`source_tip`) 자체가 실패하면 그 문구(`Cannot resolve publication HEAD` 등)로 거부합니다. 이 문구는 종료 상태를 담지 않습니다(#80).
 
