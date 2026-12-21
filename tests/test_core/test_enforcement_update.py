@@ -1529,7 +1529,7 @@ def interrupt_close_step(fast, patch, step, interrupt):
         stand_in.close = real.close  # the next close works
         raise interrupt
 
-    stand_in = SimpleNamespace(write=real.write, read=real.read, close=real.close, closed=False)
+    stand_in = SimpleNamespace(write=real.write, read=real.read, close=real.close, closed=False, fileno=real.fileno)
     setattr(stand_in, {'write': 'write', 'flush': 'close', 'read': 'read'}[step], raise_interrupt)
     patch.setattr(fast.process, name, stand_in)
 
@@ -1647,9 +1647,12 @@ def test_ctrl_c_signal_inside_close_reaps_the_process(tmp_path, monkeypatch):
 
 def test_reap_after_an_interrupt_in_close_has_a_time_limit(tmp_path, monkeypatch):
     # A process that the kill does not end at once, for example one that is stuck in the kernel, must
-    # not hold the interrupt for longer than the limit. The same interrupt goes on.
+    # not hold the interrupt for longer than the limit. Its input is full and holds unsent bytes, so a
+    # flush that waits would block until the process ends. The same interrupt goes on.
     fast = fake_fast_import(tmp_path, monkeypatch, RUNNING)
     process = fast.process
+    fill_input(fast)
+    input_fd = process.stdin.fileno()
     real_wait = process.wait
     interrupt = KeyboardInterrupt()
 
@@ -1660,13 +1663,40 @@ def test_reap_after_an_interrupt_in_close_has_a_time_limit(tmp_path, monkeypatch
     monkeypatch.setattr(enforcement_update, 'EXIT_GRACE', 0.2)
     try:
         with monkeypatch.context() as patch:
-            interrupt_close_step(fast, patch, 'read', interrupt)
+            interrupt_close_step(fast, patch, 'write', interrupt)  # the flush of the full input comes later
             patch.setattr(process, 'kill', lambda: None)  # the process does not end
             patch.setattr(process, 'wait', limited_wait)
+            start = time.monotonic()
             with pytest.raises(KeyboardInterrupt) as error:
                 fast.close()
+            elapsed = time.monotonic() - start
         assert error.value is interrupt
+        assert elapsed < 10  # the fake runs for 30 seconds
         assert process.returncode is None and pipes_closed(fast)
+        with pytest.raises(OSError) as closed:
+            os.fstat(input_fd)  # the descriptor closed although the flush could not finish
+        assert closed.value.errno == errno.EBADF
+    finally:
+        stop(process)
+
+
+@pytest.mark.parametrize('error', [PermissionError, ChildProcessError])
+def test_cleanup_error_after_an_interrupt_in_close_keeps_the_interrupt(tmp_path, monkeypatch, error):
+    # A refused kill or a failed reap does not replace the interrupt, and the pipes still close (#96).
+    fast = fake_fast_import(tmp_path, monkeypatch, RUNNING)
+    process = fast.process
+    interrupt = KeyboardInterrupt()
+
+    def fail(*args, **kwargs):
+        raise error
+
+    try:
+        with monkeypatch.context() as patch:
+            interrupt_close_step(fast, patch, 'read', interrupt)
+            patch.setattr(process, 'kill' if error is PermissionError else 'wait', fail)
+            with pytest.raises(KeyboardInterrupt) as raised:
+                fast.close()
+        assert raised.value is interrupt and pipes_closed(fast)
     finally:
         stop(process)
 

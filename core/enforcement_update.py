@@ -1222,12 +1222,14 @@ class FastImport:
 
         If ``Popen`` raises, both ends of the response stream close. The original exception then
         continues. Examples are a ``git`` that cannot run and Ctrl-C while ``Popen`` runs. The caller
-        has no object to close (#92). If Ctrl-C comes after ``Popen`` returns the process, the process is
+        has no object to close (#92). If Ctrl-C comes after the process is stored, the process is
         killed and reaped, and its pipes close (#96).
 
-        A Ctrl-C inside ``Popen`` after the fork, or before the process is stored, leaves no object to
-        stop. Then the input of the process closes when the ``Popen`` cleanup or object cleanup runs.
-        Git ends by itself, and the standard library reaps it at a later ``Popen`` (#96).
+        Two windows leave no object to stop (#96). After a Ctrl-C inside ``Popen`` after the fork, the
+        ``Popen`` cleanup closes the input. Git then ends by itself, and the standard library reaps it
+        at a later ``Popen``. After a Ctrl-C between the return of ``Popen`` and the store, the standard
+        library keeps the lost ``Popen`` object and its open input. Git then waits for input until this
+        interpreter ends.
         """
         self.mark = 0
         self.error = ""  # set by ``abort``: the exit status when the process ended by itself, and the excerpt
@@ -1246,7 +1248,7 @@ class FastImport:
             if hasattr(self, "process"):
                 self.ended = True
                 try:
-                    self._kill()
+                    self._stop()
                 finally:
                     self._close_pipes()
             else:
@@ -1313,9 +1315,9 @@ class FastImport:
         checked. After ``abort`` or an earlier ``close``, only the pipes that are still open are closed,
         so the error of ``commit`` is not replaced. Every pipe is closed when this returns or raises (#90).
 
-        When Ctrl-C or another error ends a step before the exit wait returns, the process is killed and
-        reaped, and then the pipes close. The same exception then continues (#96). The kill comes first
-        because the flush of the input can block on a full pipe while the process runs.
+        When Ctrl-C or another error ends a step before the exit wait returns, the unread input is
+        dropped, the process is killed and reaped, and the pipes close. The same exception then
+        continues (#96).
         """
         if self.ended:
             self._close_pipes()
@@ -1331,7 +1333,7 @@ class FastImport:
             error = self.process.stderr.read()
             returncode = self.process.wait()
         except BaseException:
-            self._kill()
+            self._stop()
             raise
         finally:
             self._close_pipes()  # also when Ctrl-C ends a step (#90)
@@ -1339,16 +1341,26 @@ class FastImport:
             raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: "
                                          + _stderr_excerpt(io.BytesIO(error)))
 
-    def _kill(self) -> None:
-        """Kill the process and reap it.
+    def _stop(self) -> None:
+        """Drop the unread input, then kill and reap the process (#96).
 
-        The wait stops after ``EXIT_GRACE`` seconds, so the interrupt still ends the run soon. A process
-        that does not end in that time stays unreaped, for example one that is stuck in the kernel.
+        The input closes without a flush that waits, because the process or another holder of the
+        pipe may not read it. The wait stops after ``EXIT_GRACE`` seconds, so the interrupt still ends
+        the run soon. A process that does not end in that time stays unreaped, for example one that is
+        stuck in the kernel. An ``OSError`` here, for example a refused kill, does not replace the
+        exception that the caller raises again.
         """
-        self.process.kill()
+        stdin = self.process.stdin
         try:
+            if not stdin.closed:
+                os.set_blocking(stdin.fileno(), False)
+            stdin.close()  # a flush that fails drops the input, and the descriptor still closes
+        except OSError:
+            pass
+        try:
+            self.process.kill()
             self.process.wait(timeout=EXIT_GRACE)
-        except subprocess.TimeoutExpired:
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
     def _close_input(self) -> None:
