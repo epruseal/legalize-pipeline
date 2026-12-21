@@ -79,21 +79,27 @@ def collect_files(cache_root: Path) -> tuple[list[dict], dict]:
 
 
 def git_head(repo_path: Path) -> str | None:
-    """Return HEAD SHA for repo_path, or None on any failure."""
+    """Return HEAD SHA for repo_path, or None when the folder, its repository or its HEAD is absent.
+
+    ``git rev-parse HEAD`` returns 128 for an unborn HEAD and for a damaged HEAD reference alike.
+    After 128, ``source_tip`` tells the two apart. Any other failure is an error, because ``null``
+    in the manifest would read as "no repository".
+    """
     if not repo_path.exists():
         return None
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if result.returncode == 0:
-            return result.stdout.strip()
-    except Exception:
-        pass
-    return None
+    result = subprocess.run(
+        ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if result.returncode == 0:
+        return result.stdout.strip()
+    from core.process_status import exit_status
+    from core.publication import source_tip
+    if result.returncode == 128 and not source_tip(repo_path):
+        return None
+    raise RuntimeError(f"Cannot read the HEAD commit of {repo_path.name}: git rev-parse{exit_status(result.returncode)}")
 
 
 def collect_source_commits(cache_root: Path) -> dict:

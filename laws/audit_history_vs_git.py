@@ -179,8 +179,11 @@ def _git_commit_records(repo_dir: Path, *, all_refs: bool = True) -> dict[str, G
     if not all_refs:
         head = subprocess.run(["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", "HEAD"],
                               capture_output=True)
-        if head.returncode == 1:  # Unborn branch.
-            return {}
+        if head.returncode == 1:
+            # A damaged or unreadable HEAD reference also returns 1. Only a confirmed unborn HEAD is empty.
+            from core.publication import source_tip
+            if not source_tip(repo_dir):
+                return {}
         head.check_returncode()
     result = subprocess.run(
         ["git", "-C", str(repo_dir), "log", "--all" if all_refs else "HEAD", "--format=%H%x00%cI%x00%B%x1e"],

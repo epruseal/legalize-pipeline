@@ -6,7 +6,11 @@ import subprocess
 from datetime import date
 from pathlib import Path
 
+import pytest
+
+from core.publication import PublicationReadError
 from laws.audit_history_vs_git import audit, failure_reasons
+from tests.git_fault import damage_head_ref, new_repo, wrap_git
 
 
 def _write_history(cache_dir: Path, name: str, entries: list[dict]) -> None:
@@ -327,3 +331,38 @@ def test_audit_counts_only_versions_reachable_from_head(tmp_path):
     _run_git(repo, "commit", "--allow-empty", "-m", "archived", "-m", "법령MST: 500")
     _run_git(repo, "switch", "-")
     assert audit(cache_dir=tmp_path / "cache", repo_dir=repo).git_msts == 0
+
+
+def test_audit_of_an_unborn_head_is_empty(tmp_path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    assert audit(cache_dir=tmp_path / "cache", repo_dir=repo).git_msts == 0
+
+
+def test_audit_refuses_a_damaged_head_reference(tmp_path):
+    # #85: rev-parse --verify --quiet returns 1 for this reference too, the same as for an unborn HEAD.
+    repo = new_repo(tmp_path / "repo", commit="법령MST: 500")
+    damage_head_ref(repo)
+    with pytest.raises(PublicationReadError):
+        audit(cache_dir=tmp_path / "cache", repo_dir=repo)
+
+
+def test_audit_refuses_an_unreadable_head_reference(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root reads a file without read permission")
+    repo = new_repo(tmp_path / "repo", commit="법령MST: 500")
+    ref = repo / ".git" / "refs" / "heads" / "main"
+    ref.chmod(0)
+    try:
+        with pytest.raises(PublicationReadError):
+            audit(cache_dir=tmp_path / "cache", repo_dir=repo)
+    finally:
+        ref.chmod(0o644)
+
+
+def test_audit_refuses_a_head_read_that_a_signal_ends(tmp_path, monkeypatch):
+    repo = new_repo(tmp_path / "repo", commit="법령MST: 500")
+    wrap_git(tmp_path, monkeypatch, '*" rev-parse --verify --quiet HEAD "*', "kill -KILL $$")
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        audit(cache_dir=tmp_path / "cache", repo_dir=repo)
+    assert error.value.returncode < 0

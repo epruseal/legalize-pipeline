@@ -140,6 +140,8 @@ def test_commit_with_historical_date_sets_author_and_committer(tmp_path: Path):
 
 def test_commit_with_historical_date_allows_tracked_deletion(tmp_path: Path):
     file_path = Path("old.md")
+    # The mocked Git models a repository root with an unborn HEAD (#85: a folder without .git has no index).
+    (tmp_path / ".git").mkdir()
     run_results = [
         _make_run_result("old.md"),
         _make_run_result(""),
@@ -147,7 +149,7 @@ def test_commit_with_historical_date_allows_tracked_deletion(tmp_path: Path):
         _make_run_result(""),
     ]
 
-    with patch("subprocess.run", side_effect=run_results):
+    with patch("subprocess.run", side_effect=run_results), patch("core.publication.source_tip", return_value=""):
         result = git_engine.commit_with_historical_date(tmp_path, [file_path], "msg", "2024-01-01")
 
     assert result is True

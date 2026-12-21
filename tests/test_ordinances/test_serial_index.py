@@ -25,7 +25,16 @@ def test_index_matches_history(tmp_path, case):
         run('commit', '--allow-empty', '-qm', marker + '\n' + key + '0')
     index = engine.SerialIndex()
     if case == 'failure':
-        with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)):
+        # #85: the failed history read stops the import and leaves the index without a tip.
+        from core.publication import PublicationReadError
+        real_run = subprocess.run
+
+        def fail_log(args, *rest, **kwargs):
+            if args[:2] == ['git', 'log']:
+                return subprocess.CompletedProcess(args, 1)
+            return real_run(args, *rest, **kwargs)
+
+        with patch.object(subprocess, 'run', fail_log), pytest.raises(PublicationReadError):
             engine.committed_metadata(tmp_path, index=index)
     else:
         assert engine.committed_metadata(tmp_path, index=index) == engine.committed_metadata(tmp_path) == ({'10'}, {'1': ('2026-01-01', 10)})
