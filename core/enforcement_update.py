@@ -1258,8 +1258,8 @@ class FastImport:
     def abort(self, grace: float = 0) -> None:
         """Stop the process. Its exit status goes into ``error`` only when it ended by itself.
 
-        A process that is still running after ``grace`` seconds is killed, also when an interrupt
-        ends the wait. That kill is not a cause, so the message does not show it.
+        A process that is still running after ``grace`` seconds is killed and reaped, also when an
+        interrupt ends the wait. That kill is not a cause, so the message does not show it.
         """
         self.ended = True
         ended_by_itself = False
@@ -1271,6 +1271,7 @@ class FastImport:
         finally:
             if not ended_by_itself:
                 self.process.kill()
+                self.process.wait()  # an interrupt must not leave the killed process unreaped
         returncode = self.process.wait()
         status = _exit_status(returncode) if ended_by_itself else ""
         self.error = status + ": " + _stderr_excerpt(io.BytesIO(self.process.stderr.read()))

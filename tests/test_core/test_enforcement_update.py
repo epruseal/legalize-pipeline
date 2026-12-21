@@ -1237,6 +1237,22 @@ def test_fast_import_that_this_run_kills_shows_no_status(tmp_path, monkeypatch):
     assert fast.process.returncode == -signal.SIGKILL
 
 
+def test_interrupt_during_the_exit_wait_kills_and_reaps_the_process(tmp_path, monkeypatch):
+    # The fake closes its answer and stays, so ``abort`` waits for its exit; Ctrl-C ends that wait.
+    fast = fake_fast_import(tmp_path, monkeypatch, RESPONSE_FD + 'eval "exec $fd>&-"\nexec sleep 30\n', '/bin/bash')
+    original = fast.process.wait
+
+    def interrupted_wait(timeout=None):
+        if timeout:
+            raise KeyboardInterrupt
+        return original(timeout)
+
+    monkeypatch.setattr(fast.process, 'wait', interrupted_wait)
+    with pytest.raises(KeyboardInterrupt):
+        fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+    assert fast.process.returncode == -signal.SIGKILL  # killed and reaped, so no zombie stays
+
+
 @pytest.mark.parametrize('script, expected', [
     ('kill -KILL $$\n', ' (signal SIGKILL): '),
     ('printf "fatal: cannot lock ref\\n" >&2\nexit 128\n', ' (exit code 128): fatal: cannot lock ref\n'),
