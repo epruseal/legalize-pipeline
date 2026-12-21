@@ -1,4 +1,5 @@
 """Compare incremental effective-date updates with real full compiler builds."""
+import errno
 import gc
 import hashlib
 import io
@@ -1446,6 +1447,56 @@ def test_fast_import_close_leaves_no_open_pipe(tmp_path, monkeypatch, case):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always', ResourceWarning)
         del fast, process
+        gc.collect()
+    assert [str(warning.message) for warning in caught if warning.category is ResourceWarning] == []
+
+
+@pytest.mark.parametrize('case', ['no_git', 'interrupt'])
+def test_fast_import_that_cannot_start_closes_both_ends(tmp_path, monkeypatch, case):
+    # When the process cannot start, the caller gets no object to close. The start closes both ends of
+    # the response stream, and the original exception goes on unchanged (#92).
+    ends = []
+    real_pipe = os.pipe
+
+    def pipe():
+        pair = real_pipe()
+        if not ends:  # the response stream; later pipes belong to ``Popen``
+            ends.extend(pair)
+        return pair
+
+    monkeypatch.setattr(enforcement_update.os, 'pipe', pipe)
+    (tmp_path / 'repo').mkdir()
+    if case == 'no_git':
+        (tmp_path / 'empty').mkdir()
+        git = enforcement_update.Git(tmp_path / 'repo', env={'PATH': str(tmp_path / 'empty')})
+        expected = FileNotFoundError
+    else:
+        git = enforcement_update.Git(tmp_path / 'repo')
+        interrupt = KeyboardInterrupt()  # Ctrl-C while the process starts (#68)
+
+        def popen(*args, **kwargs):
+            raise interrupt
+
+        monkeypatch.setattr(enforcement_update.subprocess, 'Popen', popen)
+        expected = KeyboardInterrupt
+    with pytest.raises(expected) as error:
+        enforcement_update.FastImport(git)
+    if case == 'no_git':
+        assert error.value.filename == 'git'
+    else:
+        assert error.value is interrupt
+    assert error.value.__context__ is None
+    # The traceback still holds the object, so its cleanup has not closed the response stream yet.
+    assert len(ends) == 2
+    for end in ends:
+        with pytest.raises(OSError) as closed:
+            os.fstat(end)
+        assert closed.value.errno == errno.EBADF
+    gc.collect()  # objects of earlier tests do not count
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always', ResourceWarning)
+        interrupt = None  # the exception holds its traceback and so the object
+        del error
         gc.collect()
     assert [str(warning.message) for warning in caught if warning.category is ResourceWarning] == []
 
