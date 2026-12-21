@@ -1298,7 +1298,7 @@ def test_reference_transaction_failure_shows_the_exit_status(tmp_path, monkeypat
 @pytest.mark.parametrize('name', ['SIGTERM', 'SIGKILL'])
 def test_git_command_that_a_signal_ends_shows_the_signal(tmp_path, monkeypatch, name):
     git = enforcement_update.Git(fake_git(tmp_path, monkeypatch, f'kill -{name[3:]} $$\n'))
-    with pytest.raises(EnforcementUpdateError, match=rf'^Git command failed: git cat-file \({name}\): $'):
+    with pytest.raises(EnforcementUpdateError, match=rf'^Git command failed: git cat-file \(signal {name}\): $'):
         git.run('cat-file', '-t', 'HEAD')
 
 
