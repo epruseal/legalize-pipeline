@@ -1196,7 +1196,7 @@ def test_fast_import_that_failed_before_close_keeps_both_ends(tmp_path, monkeypa
     text = str(error.value)
     assert 'fatal: first cause https://***@example.com' in text and text.endswith('last line\n')
     assert 't0ken' not in text and len(text) < 100 + BOUND
-    fast.close()  # a second close only closes the reader
+    fast.close()  # a second close only closes the pipes that are still open
 
 
 def real_fast_import(tmp_path):
@@ -1399,19 +1399,22 @@ def test_fast_import_close_closes_the_input_when_the_last_write_fails(tmp_path, 
     assert stdin.closed
 
 
-def interrupt_exit_wait(fast, patch):
-    """Make the exit wait of ``abort`` raise ``KeyboardInterrupt``, as Ctrl-C does (#68)."""
+def interrupt_exit_wait(fast, patch, again=False):
+    """Make the exit wait of ``abort`` raise ``KeyboardInterrupt``, as Ctrl-C does (#68).
+
+    With ``again``, the wait after the kill is interrupted too, as a second Ctrl-C does.
+    """
     original = fast.process.wait
 
     def interrupted_wait(timeout=None):
-        if timeout:
+        if timeout or again:
             raise KeyboardInterrupt
         return original(timeout)
 
     patch.setattr(fast.process, 'wait', interrupted_wait)
 
 
-@pytest.mark.parametrize('case', ['normal', 'failed_close', 'no_commit', 'interrupt'])
+@pytest.mark.parametrize('case', ['normal', 'failed_close', 'no_commit', 'interrupt', 'second_interrupt'])
 def test_fast_import_close_leaves_no_open_pipe(tmp_path, monkeypatch, case):
     # ``close`` ends every pipe of the process on each path, so the cleanup of the object does not
     # warn about an unclosed file in development mode (#90).
@@ -1424,11 +1427,12 @@ def test_fast_import_close_leaves_no_open_pipe(tmp_path, monkeypatch, case):
         with pytest.raises(EnforcementUpdateError, match=r'^git fast-import failed \(exit code 1\): fatal'):
             fast.close()
     else:
-        fast = fake_fast_import(tmp_path, monkeypatch, 'exit 1\n' if case == 'interrupt' else LONG)
+        fast = fake_fast_import(tmp_path, monkeypatch, LONG if case == 'no_commit' else 'exit 1\n')
         with monkeypatch.context() as patch:
-            if case == 'interrupt':
+            if case != 'no_commit':
                 assert fast.process.wait() == 1
-                interrupt_exit_wait(fast, patch)
+                # A second interrupt ends ``abort`` before it closes the input, so ``close`` closes it.
+                interrupt_exit_wait(fast, patch, again=case == 'second_interrupt')
                 with pytest.raises(KeyboardInterrupt):
                     fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
             else:
@@ -1446,25 +1450,23 @@ def test_fast_import_close_leaves_no_open_pipe(tmp_path, monkeypatch, case):
     assert [str(warning.message) for warning in caught if warning.category is ResourceWarning] == []
 
 
-def test_interrupt_while_close_reads_the_error_still_closes_the_pipes(tmp_path, monkeypatch):
-    # Ctrl-C can come while ``close`` waits for the standard error of a running process. The
-    # interrupt goes on as before, and the pipes still close.
+@pytest.mark.parametrize('step', ['write', 'read'])
+def test_interrupt_inside_close_still_closes_the_pipes(tmp_path, monkeypatch, step):
+    # Ctrl-C can come while ``close`` writes the end of the stream or waits for the standard error of a
+    # running process. The interrupt goes on as before, and the pipes still close.
     fast = fake_fast_import(tmp_path, monkeypatch, 'exec sleep 30\n')
-    stderr = fast.process.stderr
+    name = 'stdin' if step == 'write' else 'stderr'
+    real = getattr(fast.process, name)
 
-    class InterruptedRead:
-        closed = property(lambda self: stderr.closed)
+    def interrupt(*args):
+        raise KeyboardInterrupt
 
-        def read(self):
-            raise KeyboardInterrupt
-
-        def close(self):
-            stderr.close()
-
-    monkeypatch.setattr(fast.process, 'stderr', InterruptedRead())
+    stand_in = SimpleNamespace(write=interrupt, read=interrupt, close=real.close)
+    monkeypatch.setattr(fast.process, name, stand_in)
     try:
         with pytest.raises(KeyboardInterrupt):
             fast.close()
+        monkeypatch.setattr(fast.process, name, real)
         assert pipes_closed(fast)
     finally:
         fast.process.kill()

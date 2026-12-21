@@ -1294,15 +1294,15 @@ class FastImport:
             return
         self.ended = True
         try:
-            if self.process.poll() is None:
-                self.process.stdin.write(b"done\n")
-        except BrokenPipeError:
-            pass
-        self._close_input()
-        try:
+            try:
+                if self.process.poll() is None:
+                    self.process.stdin.write(b"done\n")
+            except BrokenPipeError:
+                pass
+            self._close_input()
             error = self.process.stderr.read()
         finally:
-            self._close_pipes()  # also when Ctrl-C ends the read
+            self._close_pipes()  # also when Ctrl-C ends the write or the read
         returncode = self.process.wait()
         if returncode:
             raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: "
@@ -1316,14 +1316,16 @@ class FastImport:
             pass
 
     def _close_pipes(self) -> None:
-        """Close the input, the standard error and the response stream. A closed file stays closed.
+        """Close the standard error, the response stream and the input. A closed file stays closed.
 
-        ``abort`` leaves the standard error and the response stream open, also when an interrupt ends
-        it, so this step closes them.
+        The input closes last because its flush can block on a full pipe while the process runs.
+
+        ``abort`` leaves the standard error and the response stream open. A second interrupt during its
+        kill can also leave the input open. This step closes them.
         """
-        self._close_input()
         self.process.stderr.close()
         self.reader.close()
+        self._close_input()
 
 
 def _rewrite(raw: bytes, ranks: dict, bodies: dict) -> bytes:
