@@ -1222,23 +1222,36 @@ class FastImport:
 
         If ``Popen`` raises, both ends of the response stream close. The original exception then
         continues. Examples are a ``git`` that cannot run and Ctrl-C while ``Popen`` runs. The caller
-        has no object to close (#92).
+        has no object to close (#92). If Ctrl-C comes after ``Popen`` returns the process, the process is
+        killed and reaped, and its pipes close (#96).
+
+        A Ctrl-C inside ``Popen`` after the fork, or before the process is stored, leaves no object to
+        stop. Then the input of the process closes when the ``Popen`` cleanup or object cleanup runs.
+        Git ends by itself, and the standard library reaps it at a later ``Popen`` (#96).
         """
-        read, write = os.pipe()
-        self.reader = os.fdopen(read, "rb")
-        try:
-            self.process = subprocess.Popen(
-                ["git", "fast-import", "--quiet", "--done", f"--cat-blob-fd={write}"],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                env=git.env, cwd=git.git_dir, pass_fds=(write,))
-        except BaseException:
-            self.reader.close()
-            raise
-        finally:
-            os.close(write)  # only the process uses this end
         self.mark = 0
         self.error = ""  # set by ``abort``: the exit status when the process ended by itself, and the excerpt
         self.ended = False  # ``abort`` or ``close`` already ended the process
+        read, write = os.pipe()
+        self.reader = os.fdopen(read, "rb")
+        try:
+            try:
+                self.process = subprocess.Popen(
+                    ["git", "fast-import", "--quiet", "--done", f"--cat-blob-fd={write}"],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    env=git.env, cwd=git.git_dir, pass_fds=(write,))
+            finally:
+                os.close(write)  # only the process uses this end
+        except BaseException:
+            if hasattr(self, "process"):
+                self.ended = True
+                try:
+                    self._kill()
+                finally:
+                    self._close_pipes()
+            else:
+                self.reader.close()
+            raise
 
     def commit(self, ref: str, commit: Commit, parent: str | None, changes: list) -> str:
         self.mark += 1
@@ -1299,6 +1312,10 @@ class FastImport:
         A process that ended before this call, for example after a kill, still has its exit code
         checked. After ``abort`` or an earlier ``close``, only the pipes that are still open are closed,
         so the error of ``commit`` is not replaced. Every pipe is closed when this returns or raises (#90).
+
+        When Ctrl-C or another error ends a step before the exit wait returns, the process is killed and
+        reaped, and then the pipes close. The same exception then continues (#96). The kill comes first
+        because the flush of the input can block on a full pipe while the process runs.
         """
         if self.ended:
             self._close_pipes()
@@ -1312,12 +1329,27 @@ class FastImport:
                 pass
             self._close_input()
             error = self.process.stderr.read()
+            returncode = self.process.wait()
+        except BaseException:
+            self._kill()
+            raise
         finally:
-            self._close_pipes()  # also when Ctrl-C ends the write or the read
-        returncode = self.process.wait()
+            self._close_pipes()  # also when Ctrl-C ends a step (#90)
         if returncode:
             raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: "
                                          + _stderr_excerpt(io.BytesIO(error)))
+
+    def _kill(self) -> None:
+        """Kill the process and reap it.
+
+        The wait stops after ``EXIT_GRACE`` seconds, so the interrupt still ends the run soon. A process
+        that does not end in that time stays unreaped, for example one that is stuck in the kernel.
+        """
+        self.process.kill()
+        try:
+            self.process.wait(timeout=EXIT_GRACE)
+        except subprocess.TimeoutExpired:
+            pass
 
     def _close_input(self) -> None:
         """Close the input. A flush to an ended process fails, but the descriptor still closes (#79)."""

@@ -1501,27 +1501,197 @@ def test_fast_import_that_cannot_start_closes_both_ends(tmp_path, monkeypatch, c
     assert [str(warning.message) for warning in caught if warning.category is ResourceWarning] == []
 
 
-@pytest.mark.parametrize('step', ['write', 'read'])
-def test_interrupt_inside_close_still_closes_the_pipes(tmp_path, monkeypatch, step):
-    # Ctrl-C can come while ``close`` writes the end of the stream or waits for the standard error of a
-    # running process. The interrupt goes on as before, and the pipes still close.
-    fast = fake_fast_import(tmp_path, monkeypatch, 'exec sleep 30\n')
-    name = 'stdin' if step == 'write' else 'stderr'
+# The fake closes its standard error and keeps running, so ``close`` reaches its exit wait.
+RUNNING = 'exec sleep 30 2>&-\n'
+
+
+def interrupt_close_step(fast, patch, step, interrupt):
+    """Make one step of ``close`` raise ``interrupt``, as Ctrl-C does there (#90, #96).
+
+    The steps are the ``done`` write, the flush when the input closes, the standard error read and
+    the exit wait. Every other call works as before.
+    """
+    if step == 'wait':
+        original = fast.process.wait
+
+        def wait(timeout=None):
+            if timeout is None:
+                patch.setattr(fast.process, 'wait', original)
+                raise interrupt
+            return original(timeout)
+
+        patch.setattr(fast.process, 'wait', wait)
+        return
+    name = 'stderr' if step == 'read' else 'stdin'
     real = getattr(fast.process, name)
 
-    def interrupt(*args):
+    def raise_interrupt(*args):
+        stand_in.close = real.close  # the next close works
+        raise interrupt
+
+    stand_in = SimpleNamespace(write=real.write, read=real.read, close=real.close, closed=False)
+    setattr(stand_in, {'write': 'write', 'flush': 'close', 'read': 'read'}[step], raise_interrupt)
+    patch.setattr(fast.process, name, stand_in)
+
+
+def stop(process):
+    """End a process that a failed test left running."""
+    if process.poll() is None:
+        process.kill()
+        process.wait()
+
+
+def fill_input(fast):
+    """Fill the input pipe of a process that does not read it, and leave one more byte in the buffer."""
+    stdin = fast.process.stdin
+    os.set_blocking(stdin.fileno(), False)
+    try:
+        while True:
+            os.write(stdin.fileno(), b'x' * 4096)
+    except BlockingIOError:
+        pass
+    finally:
+        os.set_blocking(stdin.fileno(), True)
+    stdin.write(b'x')  # a flush of this byte blocks until the process reads or ends
+
+
+@pytest.mark.parametrize('step', ['write', 'flush', 'read', 'wait', 'write_full_input'])
+def test_interrupt_inside_close_closes_the_pipes_and_reaps_the_process(tmp_path, monkeypatch, step):
+    # Ctrl-C can come while ``close`` writes the end of the stream, flushes the input, waits for the
+    # standard error or waits for the exit of a running process. The same interrupt goes on as before,
+    # the pipes close (#90), and the process is killed and reaped (#96). With a full input pipe, the
+    # kill must come before the input closes, because that flush blocks while the process runs.
+    fast = fake_fast_import(tmp_path, monkeypatch, RUNNING)
+    process, stdin, stderr = fast.process, fast.process.stdin, fast.process.stderr
+    if step == 'write_full_input':
+        fill_input(fast)
+        step = 'write'
+    interrupt = KeyboardInterrupt()
+    try:
+        with monkeypatch.context() as patch:
+            interrupt_close_step(fast, patch, step, interrupt)
+            with pytest.raises(KeyboardInterrupt) as error:
+                fast.close()
+        assert error.value is interrupt
+        assert process.returncode == -signal.SIGKILL  # killed and reaped, so no zombie stays
+        assert fast.reader.closed and stdin.closed and stderr.closed
+    finally:
+        stop(process)
+
+
+def test_interrupt_after_the_start_reaps_the_process(tmp_path, monkeypatch):
+    # Ctrl-C can come after ``Popen`` returns, for example when the start closes its end of the response
+    # stream. The same interrupt goes on, the process is killed and reaped, and no pipe stays open (#96).
+    repo = fake_git(tmp_path, monkeypatch, 'exec sleep 30\n')
+    started = []
+
+    class Recording(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    ends = []
+    interrupt = KeyboardInterrupt()
+
+    class InterruptingOs:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def pipe(self):
+            pair = os.pipe()
+            ends.extend(pair)
+            return pair
+
+        def close(self, fd):
+            os.close(fd)
+            if fd == ends[1]:
+                raise interrupt
+
+    monkeypatch.setattr(enforcement_update.subprocess, 'Popen', Recording)
+    monkeypatch.setattr(enforcement_update, 'os', InterruptingOs())
+    try:
+        with pytest.raises(KeyboardInterrupt) as error:
+            enforcement_update.FastImport(enforcement_update.Git(repo))
+        assert error.value is interrupt
+        [process] = started
+        assert process.returncode == -signal.SIGKILL
+        assert process.stdin.closed and process.stderr.closed
+        with pytest.raises(OSError) as closed:
+            os.fstat(ends[0])  # the response stream
+        assert closed.value.errno == errno.EBADF
+    finally:
+        for process in started:
+            stop(process)
+
+
+def test_ctrl_c_signal_inside_close_reaps_the_process(tmp_path, monkeypatch):
+    # The condition of #96: a SIGINT handler raises while ``close`` waits for the standard error of a
+    # process that is still running. SIGALRM stands in for SIGINT, so only this process gets it.
+    fast = fake_fast_import(tmp_path, monkeypatch, 'cat >/dev/null\nexec sleep 30\n')
+
+    def handler(signum, frame):
         raise KeyboardInterrupt
 
-    stand_in = SimpleNamespace(write=interrupt, read=interrupt, close=real.close)
-    monkeypatch.setattr(fast.process, name, stand_in)
+    previous = signal.signal(signal.SIGALRM, handler)
     try:
+        signal.setitimer(signal.ITIMER_REAL, 0.5)
         with pytest.raises(KeyboardInterrupt):
             fast.close()
-        monkeypatch.setattr(fast.process, name, real)
+        assert fast.process.returncode == -signal.SIGKILL  # before the cleanup below reaps it
         assert pipes_closed(fast)
     finally:
-        fast.process.kill()
-        fast.process.wait()
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        stop(fast.process)
+
+
+def test_reap_after_an_interrupt_in_close_has_a_time_limit(tmp_path, monkeypatch):
+    # A process that the kill does not end at once, for example one that is stuck in the kernel, must
+    # not hold the interrupt for longer than the limit. The same interrupt goes on.
+    fast = fake_fast_import(tmp_path, monkeypatch, RUNNING)
+    process = fast.process
+    real_wait = process.wait
+    interrupt = KeyboardInterrupt()
+
+    def limited_wait(timeout=None):
+        assert timeout is not None, 'a wait without a limit'
+        return real_wait(timeout)
+
+    monkeypatch.setattr(enforcement_update, 'EXIT_GRACE', 0.2)
+    try:
+        with monkeypatch.context() as patch:
+            interrupt_close_step(fast, patch, 'read', interrupt)
+            patch.setattr(process, 'kill', lambda: None)  # the process does not end
+            patch.setattr(process, 'wait', limited_wait)
+            with pytest.raises(KeyboardInterrupt) as error:
+                fast.close()
+        assert error.value is interrupt
+        assert process.returncode is None and pipes_closed(fast)
+    finally:
+        stop(process)
+
+
+def test_interrupt_in_the_last_close_of_replay_reaps_fast_import(root, monkeypatch):
+    # The ``close`` at the end of replay waits for the pack. Ctrl-C there ends the run with the same
+    # interrupt, and no fast-import process stays (#96).
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    writers = track_fast_imports(monkeypatch)
+    interrupt = KeyboardInterrupt()
+    original = enforcement_update.FastImport.close
+
+    def interrupted_close(self):
+        with monkeypatch.context() as patch:
+            interrupt_close_step(self, patch, 'read', interrupt)
+            original(self)
+
+    monkeypatch.setattr(enforcement_update.FastImport, 'close', interrupted_close)
+    before = repository_state(repo)
+    with pytest.raises(KeyboardInterrupt) as error:
+        update(options(root, 'laws', repo, cache, manifest))
+    assert error.value is interrupt
+    assert writers and all(writer.process.returncode is not None and pipes_closed(writer) for writer in writers)
+    assert repository_state(repo) == before
 
 
 @pytest.mark.parametrize('script, expected', [
