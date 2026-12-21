@@ -46,7 +46,7 @@
 
 ### 1. 설정
 
-Python 3.11 이상이 필요합니다.
+Python 3.11.5 이상이 필요합니다.
 
 ```bash
 pip install -r requirements.txt
