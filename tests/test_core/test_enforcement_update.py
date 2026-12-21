@@ -1005,6 +1005,25 @@ def test_rules_do_not_break_each_other(monkeypatch):
     assert excerpt(b'https://alice:sample-OC=demo@example.com/r') == 'https://***'
 
 
+# The OC rule of ``core.http`` decides where an OC name starts (#67).
+@pytest.mark.parametrize('name, hidden', [
+    ('?OC=', True), ('LAW_OC=', True), ('law_oc=', True), ('_OC=', True), ('1OC=', True),
+    ('\u00b2OC=', True), ('\ud55cOC=', True), ('\u017fOC=', True),
+    ('u%26OC=', True), ('u%3FOC=', True), ('u%3fOC=', True), ('u%5FOC=', True),
+    ('u%40OC=', True), ('u%5BOC=', True), ('u%60OC=', True), ('u%7bOC=', True),
+    ('DOC=', False), ('xOC=', False), ('kordoc=', False),
+    ('u%44OC=', False), ('u%4cOC=', False), ('u%64OC=', False),
+    ('u%41OC=', False), ('u%5AOC=', False), ('u%61OC=', False), ('u%7aOC=', False)])
+def test_oc_name_boundary_in_standard_error(monkeypatch, name, hidden):
+    monkeypatch.setattr(config, 'LAW_API_KEY', '')
+    line = f'fatal: {name}synthetic-value&a=1\n'
+    expected = f'fatal: {name}***&a=1\n' if hidden else line
+    assert excerpt(line.encode()) == expected
+    # The same line after a long run takes the path that reads two windows.
+    text = excerpt(filler(400_000) + line.encode())
+    assert text.endswith(expected) and ('synthetic-value' in text) is not hidden
+
+
 def test_redaction_failure_withholds_standard_error(monkeypatch):
     # An environment value with bytes that are not UTF-8 makes the key encoding fail.
     monkeypatch.setattr(config, 'LAW_API_KEY', 'k\udcff')
