@@ -15,7 +15,7 @@ from core.attachments import AttachmentCacheError, add_rendering_argument, apply
 from core.atomic_io import atomic_write_text
 from core.recovery import RecoveryStateError, defer_revision, pending
 from core.frontmatter import load_front_matter
-from core.publication import PublicationReadError
+from core.publication import PublicationReadError, source_tip
 
 from . import cache
 from .config import ADMRULE_REPO
@@ -415,8 +415,12 @@ def main() -> None:
         if args.commit:
             if not (args.repo / ".git").exists():
                 parser.error("initialize a fresh Git repository before rebuilding administrative rules")
-            if subprocess.run(["git", "-C", str(args.repo), "rev-parse", "--verify", "HEAD"],
-                              capture_output=True).returncode == 0:
+            # Only a HEAD that Git reports as unborn makes a fresh repository. A failure to read it refuses.
+            try:
+                head = source_tip(args.repo)
+            except PublicationReadError as exc:
+                parser.error(f"cannot read the HEAD of the rebuild repository: {exc}")
+            if head:
                 parser.error("full administrative rule rebuild requires a fresh Git repository")
     stats = import_from_cache(args.repo, limit=args.limit, commit=args.commit)
     if args.limit is None and not stats["errors"]:

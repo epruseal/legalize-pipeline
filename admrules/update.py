@@ -67,16 +67,17 @@ def _require_published_details(cache, evidence) -> set[str]:
 
 
 def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False) -> dict[str, int]:
-    def git(*args, check=True):
-        return subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True)
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
     if git("status", "--porcelain=v1", "--untracked-files=all").stdout:
         raise RuntimeError("Administrative rule update requires a clean worktree")
-    base = git("rev-parse", "--verify", "HEAD", check=False)
-    if base.returncode:
+    from core.publication import publication_state, revision_evidence, source_tip
+    # Only a HEAD that Git reports as unborn is missing. Any other failure to read it refuses the update.
+    base = source_tip(repo)
+    if not base:
         raise RebuildRequired("Administrative rule rebuild required: daily updates require an existing HEAD")
     from .publication import identity, publish
-    from core.publication import publication_state, revision_evidence
     expected = identity(repo) if expected is None else expected
     if identity(repo) != expected:
         raise RuntimeError("Administrative rule branch changed after handoff")
@@ -94,7 +95,7 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     # Keep the candidate tree and the import spool on the data disk. /tmp can be RAM-backed.
     with TemporaryDirectory(prefix=".admrule-update-", dir=repo.parent) as temporary:
         candidate = Path(temporary) / "candidate"
-        git("worktree", "add", "--detach", str(candidate), base.stdout.decode().strip())
+        git("worktree", "add", "--detach", str(candidate), base)
         from core.publication import hand_over_state
         try:
             hand_over_state(repo, candidate)

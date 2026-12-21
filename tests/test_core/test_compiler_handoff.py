@@ -214,3 +214,38 @@ def test_admin_unsupported_call_precedes_receive(tmp_path, monkeypatch, kwargs):
         update.run(repo=repo, compiler_manifest=manifest, compiler_attachments='off', **kwargs)
     after = {str(path.relative_to(tmp_path)): path.read_bytes() for path in tmp_path.rglob('*') if path.is_file()}
     assert after == before
+
+
+def wrap_git(tmp_path, monkeypatch, command, action):
+    """Put a ``git`` first on PATH that runs ``action`` for ``command``; other commands run Git."""
+    import os
+    import shutil
+    real = shutil.which('git')
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    fake = bin_dir / 'git'
+    fake.write_text(f'#!/bin/sh\ncase " $* " in *" {command} "*) {action};; esac\nexec "{real}" "$@"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+
+
+@pytest.mark.parametrize('action, status', [('kill -KILL $$', r'\(signal SIGKILL\)'),
+                                            ('kill -TERM $$', r'\(signal SIGTERM\)'),
+                                            ('echo "fatal: x" >&2; exit 128', r'\(exit code 128\)')])
+def test_baseline_git_failure_names_the_command_and_its_exit_status(tmp_path, monkeypatch, baseline, action, status):
+    # #80: the message shows the exit status, but no other argument and no standard error.
+    repo, path, _ = baseline
+    wrap_git(tmp_path, monkeypatch, 'fsck', action)
+    with pytest.raises(CompilerHandoffError,
+                       match=rf'^Cannot read compiler baseline Git evidence: git fsck {status}$'):
+        require_compiler_handoff(repo, 'laws', manifest=path, attachments='off')
+
+
+def test_baseline_that_is_not_an_ancestor_shows_exit_code_one(tmp_path, baseline):
+    repo, path, manifest = baseline
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'later')
+    git(repo, 'checkout', '-q', '--orphan', 'other')
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'unrelated')
+    with pytest.raises(CompilerHandoffError,
+                       match=r'^Cannot read compiler baseline Git evidence: git merge-base \(exit code 1\)$'):
+        require_compiler_handoff(repo, 'laws', manifest=path, attachments='off')
