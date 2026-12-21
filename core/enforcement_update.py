@@ -190,10 +190,16 @@ class Git:
             self.env.pop(name, None)
 
     def run(self, *args: str, input: bytes | None = None, check: bool = True) -> bytes:
+        """Run ``git args`` and return its standard output.
+
+        With ``check``, a failure raises an error that names the command, its exit status and an
+        excerpt of its standard error with secrets hidden. Other arguments are not in the message.
+        """
         result = subprocess.run(["git", *args], input=input, capture_output=True, env=self.env,
                                 cwd=self.git_dir)
         if check and result.returncode:
-            raise EnforcementUpdateError(f"Git command failed: git {args[0]}")
+            raise EnforcementUpdateError(f"Git command failed: git {args[0]}{_exit_status(result.returncode)}: "
+                                         + _stderr_excerpt(io.BytesIO(result.stderr)))
         return result.stdout
 
     def text(self, *args: str) -> str:

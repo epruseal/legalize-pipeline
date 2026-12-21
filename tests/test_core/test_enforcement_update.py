@@ -1294,6 +1294,34 @@ def test_reference_transaction_failure_shows_the_exit_status(tmp_path, monkeypat
     assert enforcement_update._transaction(target, [command]) == (False, False, expected)
 
 
+# A run that starts with SIGINT ignored passes that to the fake, so the fake ends itself with other signals.
+@pytest.mark.parametrize('name', ['SIGTERM', 'SIGKILL'])
+def test_git_command_that_a_signal_ends_shows_the_signal(tmp_path, monkeypatch, name):
+    git = enforcement_update.Git(fake_git(tmp_path, monkeypatch, f'kill -{name[3:]} $$\n'))
+    with pytest.raises(EnforcementUpdateError, match=rf'^Git command failed: git cat-file \({name}\): $'):
+        git.run('cat-file', '-t', 'HEAD')
+
+
+def test_git_command_failure_shows_the_exit_code_and_hides_secrets(tmp_path, monkeypatch, api_key):
+    script = f"printf 'fatal: secret {KEY} OC=other-key\\n' >&2\n" + LONG
+    git = enforcement_update.Git(fake_git(tmp_path, monkeypatch, script))
+    with pytest.raises(EnforcementUpdateError) as error:
+        git.run('repack', '-q', '-a', '-d', '-l')
+    text = str(error.value)
+    assert text.startswith('Git command failed: git repack (exit code 1): fatal: secret *** OC=***\n'
+                           'fatal: first cause https://***@example.com/r.git\n')
+    assert text.endswith('last line\n') and len(text) < 100 + BOUND
+    assert not any(secret in text for secret in ('k3y', 'other-key', 't0ken'))
+
+
+def test_failed_git_command_shows_its_standard_error(tmp_path):
+    repo = tmp_path / 'repo.git'
+    subprocess.run(['git', 'init', '-q', '--bare', str(repo)], check=True)
+    with pytest.raises(EnforcementUpdateError,
+                       match=r'^Git command failed: git rev-parse \(exit code 128\): fatal: '):
+        enforcement_update.Git(repo).run('rev-parse', '--verify', 'refs/heads/absent')
+
+
 def test_reference_transaction_that_cannot_start_git_keeps_the_separator(tmp_path, monkeypatch):
     (tmp_path / 'empty').mkdir()
     monkeypatch.setenv('PATH', str(tmp_path / 'empty'))
