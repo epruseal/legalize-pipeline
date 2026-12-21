@@ -60,7 +60,8 @@ STDERR_EDGE = 300
 # Bytes read past each kept end, so redaction sees a whole value that crosses the cut.
 STDERR_MARGIN = 1 << 16
 STDERR_GAP = " [...] "
-# Seconds that ``FastImport`` waits for the exit status of a process that closed its response stream.
+# Seconds that ``FastImport`` waits for the exit status of a process that closed its response stream,
+# and the limit of the reap wait after a kill that follows an interrupt (#96).
 EXIT_GRACE = 5
 # URL credentials, as in ``scheme://user:password@host``. Group 2 is the credentials. A scheme starts
 # after any character that cannot be in a scheme; ``\b`` would also skip ``x_https://`` and would try
@@ -1246,7 +1247,6 @@ class FastImport:
                 os.close(write)  # only the process uses this end
         except BaseException:
             if hasattr(self, "process"):
-                self.ended = True
                 try:
                     self._stop()
                 finally:

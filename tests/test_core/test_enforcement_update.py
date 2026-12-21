@@ -1701,6 +1701,43 @@ def test_cleanup_error_after_an_interrupt_in_close_keeps_the_interrupt(tmp_path,
         stop(process)
 
 
+def test_second_interrupt_during_the_reap_wait_goes_on(tmp_path, monkeypatch):
+    # A second Ctrl-C during the reap wait ends that wait at once. It is not dropped, and the pipes close.
+    fast = fake_fast_import(tmp_path, monkeypatch, RUNNING)
+    process = fast.process
+    first, second = KeyboardInterrupt(), KeyboardInterrupt()
+
+    def interrupted_wait(timeout=None):
+        raise second
+
+    try:
+        with monkeypatch.context() as patch:
+            interrupt_close_step(fast, patch, 'read', first)
+            patch.setattr(process, 'wait', interrupted_wait)
+            with pytest.raises(KeyboardInterrupt) as raised:
+                fast.close()
+        assert raised.value is second and raised.value.__context__ is first
+        assert pipes_closed(fast)
+    finally:
+        stop(process)
+
+
+def test_other_error_inside_close_reaps_the_process(tmp_path, monkeypatch):
+    # An error other than Ctrl-C in a step of ``close`` also kills and reaps the process, and goes on.
+    fast = fake_fast_import(tmp_path, monkeypatch, RUNNING)
+    process = fast.process
+    failure = OSError(errno.EIO, 'read failed')
+    try:
+        with monkeypatch.context() as patch:
+            interrupt_close_step(fast, patch, 'read', failure)
+            with pytest.raises(OSError) as raised:
+                fast.close()
+        assert raised.value is failure
+        assert process.returncode == -signal.SIGKILL and pipes_closed(fast)
+    finally:
+        stop(process)
+
+
 def test_interrupt_in_the_last_close_of_replay_reaps_fast_import(root, monkeypatch):
     # The ``close`` at the end of replay waits for the pack. Ctrl-C there ends the run with the same
     # interrupt, and no fast-import process stays (#96).
