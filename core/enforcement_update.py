@@ -30,7 +30,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -42,6 +41,7 @@ from .attachments import key_dir as attachment_key_dir
 from .compiler_handoff import CompilerHandoffError
 from . import config
 from .http import OC_VALUE, _hide_spans, _key_pattern
+from .process_status import exit_status as _exit_status
 
 MAIN = "refs/heads/main"
 STATE_REF = "refs/legalize/enforcement-state"
@@ -156,22 +156,6 @@ def _stderr_excerpt(handle) -> str:
         return f"(standard error withheld: {type(exc).__name__})"
 
 
-def _exit_status(returncode: int | None) -> str:
-    """Return ``" (exit code N)"`` or ``" (signal NAME)"`` for a failed process, and ``""`` otherwise.
-
-    A process that a signal ends has no standard error of its own about the cause, so the
-    status is the only cause in the message.
-    """
-    if not returncode:
-        return ""
-    if returncode > 0:
-        return f" (exit code {returncode})"
-    try:
-        return f" (signal {signal.Signals(-returncode).name})"
-    except ValueError:
-        return f" (signal {-returncode})"
-
-
 class Git:
     """Run Git in one repository directory."""
 
@@ -182,26 +166,42 @@ class Git:
                      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR"):
             self.env.pop(name, None)
 
-    def run(self, *args: str, input: bytes | None = None, check: bool = True) -> bytes:
+    def run(self, *args: str, input: bytes | None = None) -> bytes:
         """Run ``git args`` and return its standard output.
 
-        With ``check``, a failure raises an error that names the command, its exit status and an
-        excerpt of its standard error with secrets hidden. Other arguments are not in the message.
+        A failure raises an error that names the command, its exit status and an excerpt of its
+        standard error with secrets hidden. Other arguments are not in the message.
         """
-        result = subprocess.run(["git", *args], input=input, capture_output=True, env=self.env,
-                                cwd=self.git_dir)
-        if check and result.returncode:
-            raise EnforcementUpdateError(f"Git command failed: git {args[0]}{_exit_status(result.returncode)}: "
-                                         + _stderr_excerpt(io.BytesIO(result.stderr)))
+        result = self._call(args, input)
+        if result.returncode:
+            raise self._failure(args[0], result)
         return result.stdout
+
+    def _call(self, args: tuple[str, ...], input: bytes | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], input=input, capture_output=True, env=self.env, cwd=self.git_dir)
+
+    @staticmethod
+    def _failure(command: str, result: subprocess.CompletedProcess) -> "EnforcementUpdateError":
+        return EnforcementUpdateError(f"Git command failed: git {command}{_exit_status(result.returncode)}: "
+                                      + _stderr_excerpt(io.BytesIO(result.stderr)))
 
     def text(self, *args: str) -> str:
         return self.run(*args).decode().strip()
 
     def ref(self, name: str) -> str | None:
-        """Read the exact reference ``name``; a tag such as ``refs/tags/refs/heads/main`` never matches."""
-        out = self.run("show-ref", "--verify", "--hash", name, check=False).decode().strip()
-        return out or None
+        """Read the exact reference ``name``; a tag such as ``refs/tags/refs/heads/main`` never matches.
+
+        Only exit code 2 of ``git show-ref --exists`` means that the reference is missing. Any other
+        failure, such as a signal or a reference file that Git cannot read, raises the ``run`` error.
+        Without ``--quiet``, ``show-ref --verify`` exits with 128 for a missing reference and for other
+        errors alike, and with ``--quiet`` it exits with 1 for both, so it cannot tell them apart.
+        """
+        found = self._call(("show-ref", "--exists", name))
+        if found.returncode == 2:
+            return None
+        if found.returncode:
+            raise self._failure("show-ref", found)
+        return self.text("show-ref", "--verify", "--hash", name)
 
     def objects(self, names: list[str]) -> list[tuple[str, bytes]]:
         """Read objects in one batch, in request order."""

@@ -1375,6 +1375,89 @@ def test_failed_git_command_shows_its_standard_error(tmp_path):
         enforcement_update.Git(repo).run('rev-parse', '--verify', 'refs/heads/absent')
 
 
+
+# Reference lookups (#80). Only exit code 2 of ``show-ref --exists`` means a missing reference.
+
+@pytest.mark.parametrize('name', ['SIGTERM', 'SIGKILL'])
+def test_reference_lookup_that_a_signal_ends_is_not_a_missing_reference(tmp_path, monkeypatch, name):
+    git = enforcement_update.Git(fake_git(tmp_path, monkeypatch, f'kill -{name[3:]} $$\n'))
+    with pytest.raises(EnforcementUpdateError, match=rf'^Git command failed: git show-ref \(signal {name}\): $'):
+        git.ref(enforcement_update.MAIN)
+
+
+def test_hash_read_that_a_signal_ends_after_the_lookup_is_not_a_missing_reference(tmp_path, monkeypatch):
+    script = 'case "$*" in *--exists*) exit 0;; esac\nkill -KILL $$\n'
+    git = enforcement_update.Git(fake_git(tmp_path, monkeypatch, script))
+    with pytest.raises(EnforcementUpdateError, match=r'^Git command failed: git show-ref \(signal SIGKILL\): $'):
+        git.ref(enforcement_update.MAIN)
+
+
+def test_reference_lookup_failure_hides_secrets(tmp_path, monkeypatch, api_key):
+    script = f"printf 'error: secret {KEY} OC=other-key\\n' >&2\n" + LONG
+    git = enforcement_update.Git(fake_git(tmp_path, monkeypatch, script))
+    with pytest.raises(EnforcementUpdateError) as error:
+        git.ref(enforcement_update.STATE_REF)
+    text = str(error.value)
+    assert text.startswith('Git command failed: git show-ref (exit code 1): error: secret *** OC=***\n'
+                           'fatal: first cause https://***@example.com/r.git\n')
+    assert text.endswith('last line\n') and len(text) < 100 + BOUND
+    assert not any(secret in text for secret in ('k3y', 'other-key', 't0ken'))
+
+
+def test_reference_lookup_tells_a_missing_reference_from_a_broken_one(tmp_path):
+    repo = tmp_path / 'repo.git'
+    subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(repo)], check=True)
+    target = enforcement_update.Git(repo)
+    assert target.ref(enforcement_update.MAIN) is None
+    assert target.ref(enforcement_update.STATE_REF) is None
+    tree = target.run('mktree', input=b'').decode().strip()  # the empty tree
+    commit = target.text('-c', 'user.name=a', '-c', 'user.email=a@b', 'commit-tree', '-m', 'x', tree)
+    target.run('update-ref', enforcement_update.MAIN, commit)
+    assert target.ref(enforcement_update.MAIN) == commit
+    broken = repo / enforcement_update.STATE_REF
+    broken.parent.mkdir(parents=True)
+    broken.write_text('not an object name\n')
+    with pytest.raises(EnforcementUpdateError,
+                       match=r'^Git command failed: git show-ref \(exit code 1\): error: failed to look up reference'):
+        target.ref(enforcement_update.STATE_REF)
+    if os.geteuid() != 0:  # root reads a file without read permission
+        broken.write_text(commit + '\n')
+        broken.chmod(0)
+        try:
+            with pytest.raises(EnforcementUpdateError, match=r'^Git command failed: git show-ref \(exit code 1\): '):
+                target.ref(enforcement_update.STATE_REF)
+        finally:
+            broken.chmod(0o644)
+        assert target.ref(enforcement_update.STATE_REF) == commit
+
+
+def git_that_kills(tmp_path, monkeypatch, reference):
+    """Put a ``git`` first on PATH that a signal ends when it looks up ``reference``; other commands run Git."""
+    real = shutil.which('git')
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    fake = bin_dir / 'git'
+    fake.write_text(f'#!/bin/sh\ncase " $* " in *" show-ref "*" {reference} "*) kill -KILL $$;; esac\n'
+                    f'exec "{real}" "$@"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+
+
+@pytest.mark.parametrize('reference', [enforcement_update.MAIN, enforcement_update.STATE_REF])
+def test_update_refuses_with_the_signal_of_a_reference_lookup(root, monkeypatch, reference):
+    # Before #80 these runs refused with "has no main branch" and "requires --compiler-manifest".
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    git_that_kills(root, monkeypatch, reference)
+    refused(root, 'laws', repo, cache, r'^Git command failed: git show-ref \(signal SIGKILL\): $', manifest)
+
+
+def test_compiler_subset_build_without_main_refuses(tmp_path):
+    options = fake_compiler(tmp_path, 'git init -q --bare "$3"\n')
+    (tmp_path / 'run').mkdir()
+    with pytest.raises(EnforcementUpdateError, match='^Compiler subset build has no main branch$'):
+        enforcement_update.compile_subset(options, {}, tmp_path / 'run')
+
+
 def fake_compiler(tmp_path, script, corpus='admrules'):
     """Return options for ``compile_subset`` whose compiler is a shell script that runs ``script``."""
     compiler = tmp_path / 'compiler'

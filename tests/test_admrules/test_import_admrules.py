@@ -1,6 +1,7 @@
 """Tests for admrules/import_admrules.py."""
 
 from admrules import import_admrules
+import pytest
 
 
 def test_import_from_cache_writes_markdown(tmp_path, monkeypatch):
@@ -337,3 +338,46 @@ def test_import_from_cache_holds_one_detail_body_at_a_time(tmp_path, monkeypatch
     # All bodies together take more than 40 x 300 KB. A few bodies at a time stay far below it.
     assert peak < 10 * len(body)
     assert not list(tmp_path.glob(".admrule-import-*"))
+
+
+class _Imported(Exception):
+    pass
+
+
+def _rebuild_main(repo, monkeypatch):
+    import sys
+
+    from admrules import snapshot
+
+    def imported(*args, **kwargs):
+        raise _Imported
+
+    monkeypatch.setattr(snapshot, "validate_snapshot_inputs", lambda **kwargs: None)
+    monkeypatch.setattr(import_admrules, "import_from_cache", imported)
+    monkeypatch.setattr(sys, "argv", ["import_admrules", "--repo", str(repo), "--commit"])
+    import_admrules.main()
+
+
+def test_full_rebuild_refuses_a_head_read_that_a_signal_ends(tmp_path, monkeypatch, capsys):
+    # #80: before, a failed HEAD read counted as a fresh repository and the rebuild went on.
+    from tests.test_admrules.test_update import _committed_repo, _wrap_git
+
+    repo = _committed_repo(tmp_path)
+    _wrap_git(tmp_path, monkeypatch, "kill -KILL $$")
+    with pytest.raises(SystemExit) as exit_:
+        _rebuild_main(repo, monkeypatch)
+    assert exit_.value.code == 2
+    assert "cannot read the HEAD of the rebuild repository: Cannot resolve publication HEAD" in capsys.readouterr().err
+
+
+def test_full_rebuild_keeps_its_fresh_repository_check(tmp_path, monkeypatch, capsys):
+    from tests.test_admrules.test_snapshot import init_repo
+    from tests.test_admrules.test_update import _committed_repo
+
+    fresh = tmp_path / "fresh"
+    init_repo(fresh)
+    with pytest.raises(_Imported):
+        _rebuild_main(fresh, monkeypatch)
+    with pytest.raises(SystemExit):
+        _rebuild_main(_committed_repo(tmp_path), monkeypatch)
+    assert "full administrative rule rebuild requires a fresh Git repository" in capsys.readouterr().err

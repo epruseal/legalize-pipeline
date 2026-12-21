@@ -7,6 +7,7 @@ import re
 import subprocess
 
 from .attachments import rendering_root
+from .process_status import exit_status
 from .publication import PublicationReadError, _KEYS, _publications, discard_state, publication_state, source_tip
 
 
@@ -32,10 +33,16 @@ def require_repeal_sources(repo: Path) -> None:
 
 
 def _git(repo: Path, *args: str) -> bytes:
+    """Run ``git args`` in ``repo`` and return its standard output.
+
+    A failure names the command and its exit status. Other arguments and the standard error are not
+    in the message.
+    """
     result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
                             env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
     if result.returncode:
-        raise CompilerHandoffError("Cannot read compiler baseline Git evidence")
+        raise CompilerHandoffError(f"Cannot read compiler baseline Git evidence: git {args[0]}"
+                                   f"{exit_status(result.returncode)}")
     return result.stdout
 
 

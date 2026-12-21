@@ -468,3 +468,50 @@ def test_body_rejection_keeps_earlier_recovery_after_window_moves(tmp_path, monk
         assert body.read_bytes() == original
         assert set(pending(repo)) == {'admrules:3'}
         cache.put_detail('1', sources['1'])
+
+
+def _wrap_git(tmp_path, monkeypatch, action):
+    """Put a ``git`` first on PATH that runs ``action`` when it reads HEAD with ``rev-parse --verify``."""
+    import os
+    import shutil
+
+    real = shutil.which("git")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "git"
+    fake.write_text(f'#!/bin/sh\ncase " $* " in *" rev-parse --verify "*" HEAD "*) {action};; esac\nexec "{real}" "$@"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+def _committed_repo(tmp_path):
+    import subprocess
+
+    from tests.test_admrules.test_snapshot import init_repo
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    return repo
+
+
+def test_publish_refuses_a_head_read_that_a_signal_ends(tmp_path, monkeypatch):
+    # #80: before, any failure read as "no HEAD" and asked for a rebuild.
+    from admrules.snapshot import RebuildRequired
+    from core.publication import PublicationReadError
+
+    repo = _committed_repo(tmp_path)
+    _wrap_git(tmp_path, monkeypatch, "kill -KILL $$")
+    with pytest.raises(PublicationReadError) as error:
+        update._publish_incremental(repo, [], {"rules": {}, "required_body_ids": []})
+    assert not isinstance(error.value, RebuildRequired)
+
+
+def test_publish_still_asks_for_a_rebuild_without_head(tmp_path):
+    from admrules.snapshot import RebuildRequired
+    from tests.test_admrules.test_snapshot import init_repo
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    with pytest.raises(RebuildRequired, match="daily updates require an existing HEAD$"):
+        update._publish_incremental(repo, [], {"rules": {}, "required_body_ids": []})
