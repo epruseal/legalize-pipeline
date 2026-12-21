@@ -78,7 +78,7 @@ def test_cli_with_a_failed_duplicate_lookup_does_not_succeed(tmp_path, cache_roo
     head = git(repo, "rev-parse", "HEAD")
     wrap_git(tmp_path, monkeypatch, LOG, "kill -KILL $$")
     result = _cli("--git", "--output-dir", str(repo))
-    assert result.returncode != 0
+    assert result.returncode == 1
     assert "Cannot read publication history: git log (signal SIGKILL)" in result.stderr
     assert "converted=" not in result.stdout
     assert git(repo, "rev-parse", "HEAD") == head
@@ -157,3 +157,14 @@ def test_dry_run_with_a_damaged_file_fails(tmp_path, cache_root):
     assert result.returncode == 1
     assert result.stdout.strip() == "total=3 converted=2 skipped_errors=1 skipped_empty=0"
     assert not out.exists()
+
+
+def test_cli_names_a_cached_no_result_response_and_fails(tmp_path, cache_root):
+    (cache_root / "precedent" / "5.xml").write_bytes(
+        '<?xml version="1.0" encoding="UTF-8"?><Law>일치하는 판례가 없습니다.</Law>'.encode()
+    )
+    out = tmp_path / "out"
+    result = _cli("--output-dir", str(out))
+    assert result.returncode == 1
+    assert result.stdout.strip() == "total=3 converted=2 skipped_errors=1 skipped_empty=0"
+    assert "ERROR Skipping error XML: 5.xml" in result.stderr

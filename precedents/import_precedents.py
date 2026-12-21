@@ -89,7 +89,7 @@ def run(
             raw = xml_file.read_bytes()
             parsed = parse_precedent_xml(raw)
             if parsed is None:
-                logger.debug(f"Skipping error XML: {xml_file.name}")
+                logger.error(f"Skipping error XML: {xml_file.name}")
                 parse_errors += 1
                 continue
             if not parsed.get("판례정보일련번호"):
