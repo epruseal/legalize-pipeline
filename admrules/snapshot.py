@@ -406,7 +406,12 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
         if len(blobs) != 1:
             raise RebuildRequired("Administrative rule rebuild required: original publication is ambiguous or absent")
         result = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", next(iter(blobs)).decode()], capture_output=True)
-        if result.returncode or result.stdout != content or not any(old_path.decode() == path for old_path, _ in originals):
+        if result.returncode:
+            # The history of this repository named the blob, so a failed read is damage, not a different body.
+            from core.process_status import exit_status
+            from core.publication import PublicationReadError
+            raise PublicationReadError(f"Cannot read original publication: git cat-file{exit_status(result.returncode)}")
+        if result.stdout != content or not any(old_path.decode() == path for old_path, _ in originals):
             raise RebuildRequired("Administrative rule rebuild required: selected body differs from its original publication")
         # Keep a digest per selected body, not the body. The selection holds every current rule.
         verified[path] = hashlib.sha256(content).digest()

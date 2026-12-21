@@ -8,6 +8,7 @@ from pathlib import Path
 
 from core.config import BOT_AUTHOR
 from core.git_engine import commit_with_historical_date
+from core.process_status import exit_status
 
 
 def _plain_history(repo: Path) -> bool:
@@ -139,7 +140,11 @@ def committed_metadata(repo: Path, *, index: SerialIndex | None = None) -> tuple
         text=True,
     )
     if result.returncode != 0:
-        return set(), {}
+        # An unborn HEAD and a damaged HEAD reference both end ``git log HEAD`` with 128.
+        from core.publication import PublicationReadError, source_tip
+        if result.returncode == 128 and not source_tip(repo):
+            return set(), {}
+        raise PublicationReadError(f"Cannot read ordinance history: git log{exit_status(result.returncode)}")
     serial_prefix = "자치법규일련번호: "
     identity_prefix = "자치법규ID: "
     serials = set()

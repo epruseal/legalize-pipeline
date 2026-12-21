@@ -370,6 +370,15 @@ Markdown 변환 규칙:
 - checkpoint와 실패 원장의 쓰기는 잠금 안에서 기존 입력을 엄격히 읽습니다. 신뢰 오류가 나면 같은 실행의 metadata 재시도를 중단합니다.
 - 검색 실패와 파싱 실패 진단은 최종 입력의 상충 검사와 본문 신뢰 검사를 통과한 뒤 원장에 기록합니다.
 - metadata는 실제 Markdown 경로와 바이트를 HEAD와 대조합니다. ignored 미추적 Markdown도 검사하며 비Markdown 설정 파일은 제외합니다. 모든 입력 읽기와 계산을 마친 뒤 산출물을 순서대로 씁니다.
+- Git 조회 실패는 '없음'이 아닙니다(#85). 아래 경로는 Git이 실제로 보고한 '없음'만 없음으로 읽고, 신호나 그 밖의 종료 코드로 끝난 조회는 명령 이름과 종료 상태를 담은 오류로 거부합니다. 예: `Cannot read publication history: git log (signal SIGKILL)`.
+  - 커밋 중복 확인(`core/git_engine.commit_exists`, 법령, 행정규칙, 자치법규, 판례 공용)과 자치법규 게시 이력(`committed_metadata`): `git log HEAD`의 종료 코드 0이 '일치 없음'입니다. unborn HEAD도 128을 내지만 손상되거나 읽을 수 없는 HEAD ref도 128을 냅니다. 그래서 128 뒤에는 게시 HEAD 확인(`source_tip`)이 unborn을 확인한 때만 '커밋 없음'으로 읽습니다. 문구는 `Cannot read publication history: git log<종료 상태>`, `Cannot read ordinance history: git log<종료 상태>`입니다.
+  - 지운 파일의 커밋: `ls-files --error-unmatch`의 종료 코드 1만 '추적하지 않음'입니다. 손상되거나 읽을 수 없는 index는 128이며 `Cannot read the Git index: git ls-files<종료 상태>`로 거부합니다. 스테이지 확인(`git status`)의 실패도 '파일 없음' 건너뛰기 대신 `git status ... failed<종료 상태>: <stderr>`로 거부합니다. 자기 `.git`이 없는 폴더는 종전처럼 'File not found'로 건너뜁니다.
+  - 법령 HEAD 본문(`laws/git_engine.head_law_snapshot`): `git show HEAD:<경로>`의 128만 없는 경로나 unborn 확인으로 넘깁니다. 그 밖의 실패는 `Cannot read law HEAD: git show<종료 상태>`입니다.
+  - 법령 감사(`laws/audit_history_vs_git`): `rev-parse --verify --quiet HEAD`의 종료 코드 1은 unborn과 손상되거나 읽을 수 없는 ref에 같습니다. 게시 HEAD 확인이 unborn을 확인한 때만 빈 이력입니다.
+  - 행정규칙 원 게시 대조(`admrules/snapshot.reconcile_published_selection`): 이력이 가리킨 blob을 읽지 못하면 재빌드 안내 대신 `Cannot read original publication: git cat-file<종료 상태>`로 거부합니다. 본문이 다르면 종전처럼 재빌드를 안내합니다.
+  - 캐시 manifest의 출처 커밋(`cache/pack.git_head`): 폴더나 그 `.git`이 없거나 HEAD가 unborn이면 종전처럼 `null`입니다. 그 밖의 실패(신호, 다른 종료 코드, git 실행 실패, 10초 초과)는 `null`이 '저장소 없음'과 구별되지 않으므로 `Cannot read the HEAD commit of <폴더 이름>: git rev-parse<종료 상태>` 등으로 manifest 생성을 멈춥니다.
+  - 법령 경로 이전(`laws/migrate_ministry_paths --execute`): `git status` 실패를 깨끗한 작업 트리로 읽지 않고 멈춥니다.
+  - HEAD 확인(`source_tip`) 자체가 실패하면 그 문구(`Cannot resolve publication HEAD` 등)로 거부합니다. 이 문구는 종료 상태를 담지 않습니다(#80).
 
 ## 병렬 처리
 
