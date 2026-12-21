@@ -529,10 +529,12 @@ def test_git_start_failure_removes_the_pack_files(root, corpus, monkeypatch):
 
 
 @pytest.mark.parametrize('corpus', ['laws', CORPUS])
-def test_long_hook_message_does_not_stop_the_transaction(root, corpus):
+def test_long_hook_message_does_not_stop_the_transaction(root, corpus, monkeypatch):
     # A reference-transaction hook writes 1 MiB to standard error and refuses the prepare stage.
     # Git must not wait on a full pipe: the run ends, keeps every reference and removes its files.
     # The message keeps the first cause and the last line, and hides the URL credentials (#63).
+    # No API key from the environment may change the expected text.
+    monkeypatch.setattr(enforcement_update.config, 'LAW_API_KEY', '')
     repo, cache, sources = corpus_case(root, corpus)
     hook = repo / 'hooks' / 'reference-transaction'
     hook.parent.mkdir(exist_ok=True)

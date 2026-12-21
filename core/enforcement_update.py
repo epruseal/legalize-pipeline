@@ -59,8 +59,10 @@ STDERR_EDGE = 300
 # Bytes read past each kept end, so redaction sees a whole value that crosses the cut.
 STDERR_MARGIN = 1 << 16
 STDERR_GAP = " [...] "
-# URL credentials, as in ``scheme://user:password@host``. Group 2 is the credentials.
-USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s@]+)@")
+# URL credentials, as in ``scheme://user:password@host``. Group 2 is the credentials. A scheme starts
+# after any character that cannot be in a scheme; ``\b`` would also skip ``x_https://`` and would try
+# a match at each ``.`` in a long run such as ``a.a.a.``, which takes time in the square of its length.
+USERINFO = re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)([^/\s@]+)@")
 
 
 class EnforcementUpdateError(CompilerHandoffError):
@@ -96,7 +98,7 @@ def _strict_json(raw: bytes):
 
 
 def _redact(text: str) -> str:
-    """Hide the API key, ``OC=`` values and URL credentials with the rules of ``core.http``.
+    """Hide the API key and ``OC=`` values with the rules of ``core.http``, and URL credentials.
 
     All matches are found in the original text and overlapping matches are joined, so one rule
     cannot break the text that another rule needs.
@@ -118,21 +120,17 @@ def _redact(text: str) -> str:
     return "".join(pieces) + text[at:]
 
 
-def _edge_token(text: str, start: bool) -> str:
-    """Hide the run of non-space characters at a cut edge of a window.
+def _edge_line(text: str, start: bool) -> str:
+    """Hide the part of a line at a cut edge of a window.
 
-    The run can be the rest of a secret whose start or end is outside the window, so redaction
-    cannot recognize it. A run shorter than the margin never reaches the kept part.
+    That part can hold the rest of a secret whose start or end is outside the window, so redaction
+    cannot recognize it. A secret has no line break, so its other parts stay outside the window.
     """
     if start:
-        at = 0
-        while at < len(text) and not text[at].isspace():
-            at += 1
-        return "***" + text[at:] if at else text
-    at = len(text)
-    while at and not text[at - 1].isspace():
-        at -= 1
-    return text[:at] + "***" if at < len(text) else text
+        at = text.find("\n")
+        return text if at == 0 else "***" + (text[at:] if at > 0 else "")
+    at = text.rfind("\n") + 1
+    return text if at == len(text) else text[:at] + "***"
 
 
 def _stderr_excerpt(handle) -> str:
@@ -154,9 +152,9 @@ def _stderr_excerpt(handle) -> str:
                 return text
             head, tail = text[:STDERR_EDGE], text[-STDERR_EDGE:]
         else:
-            head = _edge_token(_redact(handle.read(window).decode(errors="replace")), False)[:STDERR_EDGE]
+            head = _edge_line(_redact(handle.read(window).decode(errors="replace")), False)[:STDERR_EDGE]
             handle.seek(size - window)
-            tail = _edge_token(_redact(handle.read(window).decode(errors="replace")), True)[-STDERR_EDGE:]
+            tail = _edge_line(_redact(handle.read(window).decode(errors="replace")), True)[-STDERR_EDGE:]
         return head + STDERR_GAP + tail
     except Exception as exc:  # noqa: BLE001 - the message must not fail or show the raw text
         return f"(standard error withheld: {type(exc).__name__})"

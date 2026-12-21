@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 
@@ -969,6 +970,36 @@ def test_secret_at_a_window_edge_is_hidden(api_key, secret):
         assert not shown(text, secret.decode()[-6:]) and 'vvv' not in text and '***' in text, data[:20]
         assert len(text) <= BOUND
     assert excerpt(b'x' * 400_000) == '***' + enforcement_update.STDERR_GAP + '***'
+
+
+def test_key_with_a_space_after_a_long_value_is_hidden(api_key):
+    # Redaction makes the window much shorter, so the window end comes into the kept part.
+    window = 4 * enforcement_update.STDERR_EDGE + enforcement_update.STDERR_MARGIN
+    head = b'first reason\nOC=' + b'v' * (window - 20)
+    data = head + b' ' + KEY.encode() + b' denied ' + b'm' * 200_000
+    assert len(head) + 1 < window < len(head) + 1 + len(KEY)
+    text = excerpt(data)
+    assert text.startswith('first reason\n***') and not shown(text, KEY)
+
+
+def test_url_after_a_word_character_is_hidden(monkeypatch):
+    monkeypatch.setattr(config, 'LAW_API_KEY', '')
+    assert excerpt(b'x_https://user:t0ken@h \xc3\xa9https://user:t0ken@h') == 'x_https://***@h \xe9https://***@h'
+
+
+def test_long_run_of_scheme_characters_takes_linear_time(api_key):
+    # ``\b`` before the scheme made this input take minutes; the hook test allows the same time.
+    def stuck(*args):
+        raise TimeoutError('redaction takes too long')
+
+    previous = signal.signal(signal.SIGALRM, stuck)
+    signal.alarm(20)
+    try:
+        for data in (b'a.' * 66_000, b'a.' * 400_000, b'x-' * 66_000 + b'https://user:t0ken@h'):
+            assert 't0ken' not in excerpt(data)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def test_rules_do_not_break_each_other(monkeypatch):
