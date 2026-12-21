@@ -479,7 +479,7 @@ def _wrap_git(tmp_path, monkeypatch, action):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake = bin_dir / "git"
-    fake.write_text(f'#!/bin/sh\ncase " $* " in *" rev-parse --verify "*" HEAD "*) {action};; esac\nexec "{real}" "$@"\n')
+    fake.write_text(f'#!/bin/sh\ncase " $* " in *" rev-parse --verify"*" HEAD "*) {action};; esac\nexec "{real}" "$@"\n')
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
@@ -502,7 +502,7 @@ def test_publish_refuses_a_head_read_that_a_signal_ends(tmp_path, monkeypatch):
 
     repo = _committed_repo(tmp_path)
     _wrap_git(tmp_path, monkeypatch, "kill -KILL $$")
-    with pytest.raises(PublicationReadError) as error:
+    with pytest.raises(PublicationReadError, match="^Cannot resolve publication HEAD$") as error:
         update._publish_incremental(repo, [], {"rules": {}, "required_body_ids": []})
     assert not isinstance(error.value, RebuildRequired)
 
