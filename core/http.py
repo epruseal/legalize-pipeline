@@ -30,7 +30,11 @@ class _BudgetAdapter(requests.adapters.HTTPAdapter):
 
 
 # The value of an ``OC=`` parameter in any letter case. Group 2 is the value.
-OC_VALUE = re.compile(r"(?i)(\bOC=)([^&\s\"<>]*)")
+# The name starts after a character that is not a letter, or after a percent escape that does not
+# encode an ASCII letter. So ``LAW_OC=``, ``%26OC=`` and ``%3FOC=`` match. A letter before OC
+# makes a different name, such as ``DOC=``, ``%44OC=`` or ``kordoc=``, which does not match (#67).
+OC_VALUE = re.compile(r"(?i)((?<!%4[1-9A-F]|%5[0-9A]|%6[1-9A-F]|%7[0-9A])"
+                      r"(?:(?<=%[0-9A-F]{2})|(?<![^\W\d_]))OC=)([^&\s\"<>]*)")
 
 
 def _key_pattern(api_key: str) -> re.Pattern | None:
@@ -50,12 +54,35 @@ def _key_pattern(api_key: str) -> re.Pattern | None:
     return re.compile("".join(parts))
 
 
+def _hide_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """Replace each span with ``***``. Overlapping or touching spans become one.
+
+    An empty span inserts ``***``, so an empty ``OC=`` value shows as ``OC=***`` as before.
+    """
+    joined: list[list[int]] = []
+    for start, end in sorted(spans):
+        if joined and start <= joined[-1][1]:
+            joined[-1][1] = max(joined[-1][1], end)
+        else:
+            joined.append([start, end])
+    pieces, at = [], 0
+    for start, end in joined:
+        pieces += [text[at:start], "***"]
+        at = end
+    return "".join(pieces) + text[at:]
+
+
 def _redact_key(text: str, api_key: str) -> str:
-    """Hide authentication values in diagnostics without changing the request."""
+    """Hide authentication values in diagnostics without changing the request.
+
+    Both rules find their matches in the original text, so a key that overlaps an ``OC`` name
+    cannot remove the name before the value is found (#67).
+    """
+    spans = [match.span(2) for match in OC_VALUE.finditer(text)]
     pattern = _key_pattern(api_key)
     if pattern is not None:
-        text = pattern.sub("***", text)
-    return OC_VALUE.sub(r"\1***", text)
+        spans += [match.span() for match in pattern.finditer(text)]
+    return _hide_spans(text, spans)
 
 
 def _redact_exception(error: BaseException, api_key: str) -> None:
