@@ -1361,11 +1361,12 @@ def test_compiler_subset_build_failure_shows_the_exit_code_and_hides_secrets(tmp
 
 
 def test_law_history_check_shows_the_cause_of_the_compiler_failure(tmp_path):
-    options = fake_compiler(tmp_path, 'kill -KILL $$\n', 'laws')
+    # The excerpt shows after a signal too, and the wrapper keeps it.
+    options = fake_compiler(tmp_path, "printf 'cause\\n' >&2\nkill -KILL $$\n", 'laws')
     (tmp_path / 'run').mkdir()
     base = SimpleNamespace(sources={'1.xml': None})
     with pytest.raises(EnforcementUpdateError, match=r'^The compiler refuses the law history cache: '
-                                                     r'Compiler subset build failed \(signal SIGKILL\): $'):
+                                                     r'Compiler subset build failed \(signal SIGKILL\): cause\n$'):
         enforcement_update._check_history(options, base, tmp_path / 'run')
 
 

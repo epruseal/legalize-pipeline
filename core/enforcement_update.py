@@ -504,8 +504,8 @@ def _anchor(options, base: "Index") -> dict:
 
     ``_update_in`` checks every published source against its ``copy_id`` before any compiler
     run. The compiler parsed this file in the baseline build, so the run succeeds unless another
-    input fails. Thus the exit code alone decides. The diagnostic text only goes into the message. A published
-    source parses alone too, so a same-name copy of the anchor is not needed.
+    input fails. Thus the exit code alone decides. The diagnostic text only goes into the message.
+    A published source parses alone too, so a same-name copy of the anchor is not needed.
     """
     for name in sorted(base.sources):
         return {name: options.sources[name]}
@@ -822,7 +822,7 @@ def compile_subset(options, sources: dict, root: Path) -> Build:
     """Run the compiler on a subset cache. Any nonzero exit code refuses the update.
 
     The refusal names the exit status and an excerpt of the compiler standard error with secrets
-    hidden, because the run folder with ``compiler.stderr`` is removed after a refusal.
+    hidden. A refusal removes the run folder with ``compiler.stderr``, so the message keeps the cause.
     """
     subset = _subset_cache(options.corpus, options.cache, sources, root)
     output, manifest = root / "out.git", root / "manifest.json"
