@@ -1204,6 +1204,7 @@ class FastImport:
         os.close(write)
         self.mark = 0
         self.error = ""
+        self.ended = False  # ``abort`` or ``close`` already ended the process
 
     def commit(self, ref: str, commit: Commit, parent: str | None, changes: list) -> str:
         self.mark += 1
@@ -1234,17 +1235,26 @@ class FastImport:
         return line
 
     def abort(self) -> None:
+        self.ended = True
         if self.process.poll() is None:
             self.process.kill()
         self.process.wait()
         self.error = _stderr_excerpt(io.BytesIO(self.process.stderr.read()))
 
     def close(self) -> None:
-        if self.process.poll() is not None or self.process.stdin.closed:
+        """End the stream and raise when fast-import fails.
+
+        A process that ended before this call, for example after a kill, still has its exit code
+        checked. After ``abort`` or an earlier ``close``, only the reader is closed, so the error of
+        ``commit`` is not replaced.
+        """
+        if self.ended:
             self.reader.close()
             return
+        self.ended = True
         try:
-            self.process.stdin.write(b"done\n")
+            if self.process.poll() is None:
+                self.process.stdin.write(b"done\n")
             self.process.stdin.close()
         except BrokenPipeError:
             pass
@@ -1332,8 +1342,14 @@ def replay(options, target: Git, head: str, base: Index, plan: Plan, candidate: 
                 changes.append(("M", path, _rewrite(raw, ranks, bodies)))
             template = snapshots.get(date) or build.snapshots[date]
             parent = writer.commit(ref, template, parent, changes)
-    finally:
-        writer.close()
+    except BaseException:
+        # The first error is the cause. A fast-import failure that ``close`` finds now does not replace it.
+        try:
+            writer.close()
+        except EnforcementUpdateError:
+            pass
+        raise
+    writer.close()
     return parent
 
 
