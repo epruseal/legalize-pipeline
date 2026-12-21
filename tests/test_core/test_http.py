@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -10,7 +11,7 @@ from requests.exceptions import ConnectionError
 from requests.exceptions import HTTPError
 from requests.exceptions import RequestException
 
-from core.http import make_request
+from core.http import _redact_key, make_request
 from core.throttle import Throttle
 
 LAW_API_BASE = "https://www.law.go.kr/DRF"
@@ -426,9 +427,12 @@ def test_grouped_cause_hides_key(monkeypatch):
 # makes a different name, such as ``DOC``, ``kordoc`` or ``%44OC`` (an encoded ``DOC``). Other
 # characters, such as a superscript digit or a Hangul letter, start a name.
 # The escapes next to the ASCII letter ranges are ``%40``, ``%5B``, ``%60`` and ``%7B``.
+# A name also starts after an escape of more layers, such as ``%253F``, and after a JS escape. These
+# forms hide also when they encode an ASCII letter (``%2544``, ``\u0044``), as before (#70).
 OC_HIDDEN = ["?OC=", "&oC=", "LAW_OC=", "law_oc=", "_OC=", "1OC=", "\u00b2OC=", "\ud55cOC=",
              "\u017fOC=", "u%26OC=", "u%3FOC=", "u%3fOC=", "u%5FOC=", "u%40OC=", "u%5BOC=", "u%60OC=",
-             "u%7bOC="]
+             "u%7bOC=", "u%253FOC=", "u%25253fOC=", "u\\u003FOC=", "u\\\\u003fOC=", "u\\x3fOC=",
+             "u\\uD55COC=", "u%2544OC=", "u\\u0044OC="]
 OC_SHOWN = ["DOC=", "xOC=", "kordoc=", "u%44OC=", "u%4cOC=", "u%64OC=", "u%41OC=", "u%5AOC=",
             "u%61OC=", "u%7aOC="]
 
@@ -467,3 +471,43 @@ def test_empty_oc_value_shows_a_mask(monkeypatch, caplog):
     with pytest.raises(ConnectionError):
         make_request(TEST_URL, {}, throttle=_throttle(), api_key="other-key", max_retries=1, backoff_base=0)
     assert "run ?OC=***&target=law" in caplog.text
+
+
+# A value in quotes can hold a space or ``&``. It runs to the same quote or to the line end, and a
+# backslash in the quotes escapes the next character. A quote right after a second ``OC=`` in the
+# value also starts quotes (#70).
+OC_QUOTED = [
+    ('run LAW_OC="synthetic value" next', "run LAW_OC=*** next"),
+    ("run ?OC='synthetic value' next", "run ?OC=*** next"),
+    ("run ?OC='synthetic value'tail&a=1", "run ?OC=***&a=1"),
+    ('run OC=\\"synthetic value\\" next', "run OC=***"),
+    ('run OC="synthetic value&a=1', "run OC=***"),
+    ('run OC="a\\" synthetic value"&a=1', "run OC=***&a=1"),
+    ('run OC=first%2526OC="synthetic value"&a=1', "run OC=***&a=1"),
+    ("run OC=first\\u0026OC='synthetic value'&a=1", "run OC=***&a=1"),
+    ('run DOC="synthetic value" next', 'run DOC="synthetic value" next'),
+    ('run u%44OC="synthetic value" next', 'run u%44OC="synthetic value" next'),
+]
+
+
+@pytest.mark.parametrize("text, expected", OC_QUOTED)
+def test_quoted_oc_value(monkeypatch, caplog, text, expected):
+    import traceback
+
+    error = ConnectionError(text)
+    error.add_note(text)
+    monkeypatch.setattr("core.http.requests.get", MagicMock(side_effect=error))
+    with pytest.raises(ConnectionError) as caught:
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key="other-key", max_retries=1, backoff_base=0)
+    assert str(caught.value) == expected and caught.value.__notes__ == [expected]
+    assert f"Request failed: {expected}. Retry" in caplog.text
+    if expected != text:
+        assert "synthetic" not in caplog.text + "".join(traceback.format_exception(caught.value))
+
+
+def test_repeated_quotes_and_escapes_take_linear_time():
+    for text in ('OC="' * 100_000, "OC='\\" * 100_000, "_OC=" * 100_000, "\\" * 400_000,
+                 "%" + "25" * 200_000, 'OC=OC="' * 60_000, "OC=" + "\\u003F" * 60_000):
+        started = time.monotonic()
+        _redact_key(text, "other-key")
+        assert time.monotonic() - started < 5

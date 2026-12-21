@@ -34,8 +34,18 @@ class _BudgetAdapter(requests.adapters.HTTPAdapter):
 # letter. Otherwise the name starts if the character before OC is not an ASCII letter.
 # So ``LAW_OC=``, ``%26OC=`` and ``%3FOC=`` match, and ``DOC=``, ``%44OC=`` and ``kordoc=`` do
 # not. Letters of other scripts also start a name, so doubt hides more (#67).
+# The name also starts after an escape of more layers (``%253F``, which ends in ``25`` and two hex
+# digits) and after a JS escape (``\u003F``, ``\x3f``). These forms hide also when they encode an
+# ASCII letter, as they did before (#70).
+# A value that starts with a quote, or with a quote after a backslash, runs to the same quote or to
+# the line end. A backslash in the quotes escapes the next character. The same applies to a quote
+# right after an ``OC=`` in the value. Other value characters stop at ``&``, a space, ``"``, ``<``
+# and ``>`` (#70).
+_OC_QUOTED = r"""\\?"(?:[^"\\\r\n]|\\[^\r\n])*"?|\\?'(?:[^'\\\r\n]|\\[^\r\n])*'?"""
 OC_VALUE = re.compile(r"(?i)((?<!%4[1-9A-F]|%5[0-9A]|%6[1-9A-F]|%7[0-9A])"
-                      r"(?:(?<=%[0-9A-F]{2})|(?<!(?-i:[A-Za-z])))OC=)([^&\s\"<>]*)")
+                      r"(?:(?<=%[0-9A-F]{2})|(?<=25[0-9A-F]{2})|(?<=\\u[0-9A-F]{4})|(?<=\\x[0-9A-F]{2})"
+                      r"|(?<!(?-i:[A-Za-z])))OC=)"
+                      r"((?:(?<=OC=)(?:" + _OC_QUOTED + r")|[^&\s\"<>])*)")
 
 
 def _key_pattern(api_key: str) -> re.Pattern | None:
