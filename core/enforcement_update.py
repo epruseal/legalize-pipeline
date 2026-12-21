@@ -1286,11 +1286,11 @@ class FastImport:
         """End the stream and raise when fast-import fails.
 
         A process that ended before this call, for example after a kill, still has its exit code
-        checked. After ``abort`` or an earlier ``close``, only the reader is closed, so the error of
-        ``commit`` is not replaced.
+        checked. After ``abort`` or an earlier ``close``, only the pipes that are still open are closed,
+        so the error of ``commit`` is not replaced. Every pipe is closed when this returns or raises (#90).
         """
         if self.ended:
-            self.reader.close()
+            self._close_pipes()
             return
         self.ended = True
         try:
@@ -1300,7 +1300,7 @@ class FastImport:
             pass
         self._close_input()
         error = self.process.stderr.read()
-        self.reader.close()
+        self._close_pipes()
         returncode = self.process.wait()
         if returncode:
             raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: "
@@ -1312,6 +1312,16 @@ class FastImport:
             self.process.stdin.close()
         except BrokenPipeError:
             pass
+
+    def _close_pipes(self) -> None:
+        """Close the input, the standard error and the response stream. A closed file stays closed.
+
+        ``abort`` leaves the standard error and the response stream open, also when an interrupt ends
+        it, so this step closes them.
+        """
+        self._close_input()
+        self.process.stderr.close()
+        self.reader.close()
 
 
 def _rewrite(raw: bytes, ranks: dict, bodies: dict) -> bytes:
