@@ -36,12 +36,16 @@ class _BudgetAdapter(requests.adapters.HTTPAdapter):
 # not. Letters of other scripts also start a name, so doubt hides more (#67).
 # The name also starts after an escape of more layers (``%253F``, which ends in ``25`` and two hex
 # digits) and after a JS escape (``\u003F``, ``\x3f``). These forms hide also when they encode an
-# ASCII letter, as they did before (#70).
-# A value that starts with a quote, or with a quote after a backslash, runs to the same quote or to
-# the line end. A backslash in the quotes escapes the next character. The same applies to a quote
-# right after an ``OC=`` in the value. Other value characters stop at ``&``, a space, ``"``, ``<``
-# and ``>`` (#70).
-_OC_QUOTED = r"""\\?"(?:[^"\\\r\n]|\\[^\r\n])*"?|\\?'(?:[^'\\\r\n]|\\[^\r\n])*'?"""
+# ASCII letter. Before #70 only the forms that end in a digit, such as ``%2544``, were hidden.
+# A value that starts with a quote runs to the same quote or to the line end, and a backslash in the
+# quotes escapes the next character. A value that starts with an escaped quote (``\"``) runs to the
+# next escaped quote, and a run of two or more backslashes before a quote stays in the value. The
+# same applies to a quote right after an ``OC=`` in the value. Other value characters stop at ``&``,
+# a space, ``"``, ``<`` and ``>`` (#70).
+_OC_QUOTED = (r'"(?:[^"\\\r\n]|\\[^\r\n])*"?'
+              r"|'(?:[^'\\\r\n]|\\[^\r\n])*'?"
+              r'|\\"(?:[^\\\r\n]|\\{2,}"|\\+[^\\"\r\n])*(?:\\")?'
+              r"|\\'(?:[^\\\r\n]|\\{2,}'|\\+[^\\'\r\n])*(?:\\')?")
 OC_VALUE = re.compile(r"(?i)((?<!%4[1-9A-F]|%5[0-9A]|%6[1-9A-F]|%7[0-9A])"
                       r"(?:(?<=%[0-9A-F]{2})|(?<=25[0-9A-F]{2})|(?<=\\u[0-9A-F]{4})|(?<=\\x[0-9A-F]{2})"
                       r"|(?<!(?-i:[A-Za-z])))OC=)"
