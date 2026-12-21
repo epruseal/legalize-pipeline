@@ -1559,7 +1559,8 @@ def _transaction(target: Git, commands: list[str]) -> tuple[bool, bool, str]:
     """Run one reference transaction, and return ``(committed, commit_sent, error)``.
 
     ``error`` is empty after a commit. Otherwise it is the end of the failure message: the exit
-    status of Git when it failed, a colon and the standard error excerpt.
+    status of Git when it failed, a colon and the standard error excerpt. When Git cannot start,
+    it is a colon and the start error.
 
     The commit goes to Git only after Git reports "prepare: ok". When this run never sends the
     commit, Git aborts the transaction at the end of its input, so no reference changes, even when

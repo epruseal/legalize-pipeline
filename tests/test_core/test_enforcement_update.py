@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import socket
@@ -1263,6 +1264,14 @@ def test_reference_transaction_failure_shows_the_exit_status(tmp_path, monkeypat
     assert enforcement_update._transaction(target, [command]) == (False, False, expected)
 
 
+def test_reference_transaction_that_cannot_start_git_keeps_the_separator(tmp_path, monkeypatch):
+    (tmp_path / 'empty').mkdir()
+    monkeypatch.setenv('PATH', str(tmp_path / 'empty'))
+    (tmp_path / 'repo').mkdir()
+    committed, sent, error = enforcement_update._transaction(enforcement_update.Git(tmp_path / 'repo'), ['start'])
+    assert (committed, sent) == (False, False) and error.startswith(': cannot start git: ')
+
+
 # The child takes the default Python handler, as a terminal run has. A run that starts with SIGINT
 # ignored, for example from a shell without job control, would ignore it in Git too.
 INTERRUPTED_RUN = r'''
@@ -1296,6 +1305,8 @@ def test_ctrl_c_during_replay_ends_the_run_as_an_interrupt(root):
         cwd=Path(__file__).resolve().parents[2], start_new_session=True,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
+        # A run that stops before its first replay commit fails here instead of at the outer timeout.
+        assert select.select([process.stdout], [], [], 300)[0], 'the run wrote no replay commit'
         assert process.stdout.readline() == b'committed\n'
         os.killpg(process.pid, signal.SIGINT)
         _, err = process.communicate(timeout=60)
