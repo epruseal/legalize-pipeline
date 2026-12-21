@@ -1502,6 +1502,22 @@ def test_update_refuses_when_a_signal_ends_the_candidate_init(root, monkeypatch)
     refused(root, 'laws', repo, cache, r'^Git command failed: git init \(signal SIGKILL\): $', manifest)
 
 
+def test_candidate_init_with_a_relative_run_folder(root, monkeypatch):
+    # Python 3.11 ``mkdtemp`` returns a relative path for a relative work folder. Git runs in the run
+    # folder, so a relative candidate path would name a nested folder (#78 verdict).
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    monkeypatch.chdir(root)
+    real = enforcement_update.tempfile.mkdtemp
+    monkeypatch.setattr(enforcement_update.tempfile, 'mkdtemp',
+                        lambda *args, **kwargs: os.path.relpath(real(*args, **kwargs)))
+    adopt = options(root, 'laws', repo, cache, manifest)
+    adopt.work_dir = Path('work')
+    stats = update(adopt)
+    assert stats['head'] == git(repo, 'rev-parse', 'refs/heads/main').strip()
+    assert git(repo, 'rev-parse', enforcement_update.STATE_REF)
+    assert not list((root / 'work').glob('run-*'))
+
+
 def test_main_ends_a_failed_candidate_init_with_the_refusal(root, monkeypatch, api_key):
     repo, manifest, cache = baseline(root, 'laws', LAWS)
     git_that_fails_init(root, monkeypatch, INIT_FAILS)
