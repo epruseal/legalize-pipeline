@@ -1072,3 +1072,49 @@ def test_fast_import_failure_keeps_both_ends(tmp_path, monkeypatch, api_key):
     text = str(error.value)
     assert 'fatal: first cause https://***@example.com' in text and text.endswith('last line\n')
     assert 't0ken' not in text and len(text) < 100 + BOUND
+
+
+def test_fast_import_that_failed_before_close_keeps_both_ends(tmp_path, monkeypatch, api_key):
+    # The process ends with exit code 1 before ``close`` (#66).
+    fast = fake_fast_import(tmp_path, monkeypatch, LONG)
+    assert fast.process.wait() == 1
+    with pytest.raises(EnforcementUpdateError, match='^git fast-import failed: fatal') as error:
+        fast.close()
+    text = str(error.value)
+    assert 'fatal: first cause https://***@example.com' in text and text.endswith('last line\n')
+    assert 't0ken' not in text and len(text) < 100 + BOUND
+    fast.close()  # a second close only closes the reader
+
+
+def real_fast_import(tmp_path):
+    """Return a real fast-import on a new bare repository, and the first commit of that repository."""
+    repo = tmp_path / 'repo.git'
+    subprocess.run(['git', 'init', '-q', '--bare', str(repo)], check=True)
+    tree = subprocess.run(['git', '-C', str(repo), 'hash-object', '-t', 'tree', '-w', '--stdin'],
+                          input=b'', check=True, capture_output=True).stdout.decode().strip()
+    parent = subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t',
+                             'commit-tree', tree, '-m', 'root'], check=True, capture_output=True).stdout.decode().strip()
+    return repo, enforcement_update.FastImport(enforcement_update.Git(repo)), parent
+
+
+def test_fast_import_killed_before_close_raises(tmp_path):
+    # A kill (for example by the OOM killer) after the last commit leaves no reference and no
+    # readable commit object, so ``close`` must not report success (#66).
+    repo, fast, parent = real_fast_import(tmp_path)
+    commit = enforcement_update.Commit('', b't <t@t> 0 +0000', b't <t@t> 0 +0000', b'm\n')
+    sha = fast.commit('refs/heads/candidate', commit, parent, [('M', 'a.txt', b'a\n')])
+    fast.process.kill()
+    fast.process.wait()
+    with pytest.raises(EnforcementUpdateError, match='^git fast-import failed: '):
+        fast.close()
+    assert subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', sha]).returncode != 0
+
+
+def test_fast_import_normal_close_writes_the_reference(tmp_path):
+    repo, fast, parent = real_fast_import(tmp_path)
+    commit = enforcement_update.Commit('', b't <t@t> 0 +0000', b't <t@t> 0 +0000', b'm\n')
+    sha = fast.commit('refs/heads/candidate', commit, parent, [('M', 'a.txt', b'a\n')])
+    fast.close()
+    fast.close()
+    assert fast.process.returncode == 0
+    assert git(repo, 'rev-parse', 'refs/heads/candidate').strip() == sha
