@@ -131,3 +131,35 @@ def test_staged_deletion_is_committed_as_before(tmp_path):
     git(repo, "rm", "-q", "a.md")
     assert git_engine.commit_with_historical_date(repo, [Path("a.md")], "delete", "2026-01-01") is True
     assert git(repo, "ls-files") == ""
+
+
+@pytest.mark.parametrize("pattern", ['*" ls-files --error-unmatch "*', '*" status --porcelain "*'])
+def test_folder_without_its_own_git_makes_no_index_call(tmp_path, monkeypatch, caplog, pattern):
+    # A subfolder of a repository has no .git of its own. It is "no repository" before any Git call,
+    # so a Git failure cannot be hidden there, and a staged deletion inside it is not committed.
+    repo = new_repo(tmp_path / "repo")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "gone.md").write_text("본문")
+    git(repo, "add", "sub/gone.md")
+    git(repo, "commit", "-q", "-m", "add")
+    git(repo, "rm", "-q", "sub/gone.md")
+    (repo / "sub").mkdir(exist_ok=True)
+    head = git(repo, "rev-parse", "HEAD")
+    wrap_git(tmp_path, monkeypatch, pattern, "kill -KILL $$")
+    assert git_engine.commit_with_historical_date(repo / "sub", [Path("gone.md")], "delete", "2026-01-01") is False
+    assert "File not found" in caplog.text
+    assert git(repo, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("action,status", FAILURES)
+def test_failed_status_read_of_a_staged_deletion_is_an_error(tmp_path, monkeypatch, action, status):
+    repo = new_repo(tmp_path / "repo")
+    (repo / "a.md").write_text("본문")
+    git(repo, "add", "a.md")
+    git(repo, "commit", "-q", "-m", "add")
+    git(repo, "rm", "-q", "a.md")
+    head = git(repo, "rev-parse", "HEAD")
+    wrap_git(tmp_path, monkeypatch, '*" status --porcelain "*', action)
+    with pytest.raises(RuntimeError, match=rf"^git status --porcelain -- a\.md failed {status}: "):
+        git_engine.commit_with_historical_date(repo, [Path("a.md")], "delete", "2026-01-01")
+    assert git(repo, "rev-parse", "HEAD") == head

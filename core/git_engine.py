@@ -39,34 +39,19 @@ def file_is_tracked(repo_dir: Path, file_path: Path) -> bool:
     """Check whether a path is already tracked by Git.
 
     ``ls-files --error-unmatch`` returns 1 only for a path that is not in the index. A damaged or
-    unreadable index returns 128, so any other failure is an error, not "not tracked". A folder
-    without its own .git has no publication repository, so it tracks nothing.
+    unreadable index returns 128, so any other failure is an error, not "not tracked".
     """
     result = subprocess.run(
         ["git", "ls-files", "--error-unmatch", str(file_path)],
         cwd=repo_dir,
         capture_output=True,
     )
-    if result.returncode == 1 or (result.returncode and not (Path(repo_dir) / ".git").exists()):
+    if result.returncode == 1:
         return False
     if result.returncode:
         from .publication import PublicationReadError
         raise PublicationReadError(f"Cannot read the Git index: git ls-files{exit_status(result.returncode)}")
     return True
-
-
-def _staged(repo_dir: Path, path: Path) -> bool:
-    """Check for a staged change of a path that is gone and not in the index, such as a staged deletion.
-
-    ``status --porcelain`` returns 0 with no output for "no change", so a failure is an error. A
-    folder without its own .git has no publication repository, so it stages nothing.
-    """
-    try:
-        return file_has_changes(repo_dir, [path])
-    except RuntimeError:
-        if (Path(repo_dir) / ".git").exists():
-            raise
-        return False
 
 
 def commit_exists(repo_dir: Path, grep_key: str) -> bool:
@@ -152,12 +137,16 @@ def commit_with_historical_date(
     existing_paths: list[Path] = []
     tracked_deletions: list[Path] = []
     missing: list[str] = []
+    # A folder without its own .git has no publication repository, so it tracks and stages nothing.
+    # Decide this before any Git call, so that every Git failure below is an error (#85).
+    repository = (repo_dir / ".git").exists()
     for path in rel_paths:
         if (repo_dir / path).exists():
             existing_paths.append(path)
-        elif file_is_tracked(repo_dir, path):
+        elif repository and file_is_tracked(repo_dir, path):
             tracked_deletions.append(path)
-        elif not _staged(repo_dir, path):
+        elif not repository or not file_has_changes(repo_dir, [path]):
+            # status --porcelain returns 0 with no output for "no change", so its failure is an error.
             missing.append(str(repo_dir / path))
     if missing:
         logger.error("File not found: %s", ", ".join(missing))
