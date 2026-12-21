@@ -84,6 +84,19 @@ python -m precedents.fetch_cache --skip-list  # precedent_ids.json 재사용
 3. 이미 캐시된 항목은 자동으로 건너뜀
 4. 수집된 ID 목록을 `precedent_ids.json`에 저장 (수집일시 포함, 이후 `--skip-list` 재사용)
 
+### 캐시 → Markdown 변환 (`import_precedents`)
+
+```bash
+python -m precedents.import_precedents                      # 병렬 쓰기만
+python -m precedents.import_precedents --git --output-dir PATH  # 선고일자 순 커밋
+```
+
+- 파싱 실패, Markdown 쓰기 실패, `git add`/`commit` 실패는 항목 오류입니다. 세고 다음 항목으로 진행합니다.
+- 실행이 끝나면 `total= converted= skipped_errors= skipped_empty=` 줄을 출력합니다. `skipped_errors`가 0이 아니면 `Precedent import incomplete` 메시지와 종료 코드 1로 끝납니다. `--dry-run`도 같습니다. 일련번호가 없는 XML(`skipped_empty`)은 오류가 아닙니다.
+- `--git`에서 게시 근거 읽기가 실패하면(`PublicationReadError`, 예: 중복 확인의 `git log`가 신호로 끝남) 그 자리에서 실행을 멈추고 종료 코드 1로 끝납니다. 통계 줄은 출력하지 않습니다. 그 항목의 Markdown 파일은 커밋되지 않은 채 작업 트리에 남고, 이미 만든 커밋도 남습니다. 원인을 해소한 뒤 같은 명령을 다시 실행하면 중복 확인으로 이어서 처리합니다.
+- 그 밖의 Git 명령 실패(`git add`, `git status`, `git commit`, `git rev-parse`)는 위의 항목 오류로 셉니다. 실패한 항목의 파일은 스테이지에 남을 수 있습니다.
+- 루트가 `PrecService`가 아닌 캐시 XML(이전 무결과 응답 잔여)은 파일 이름을 ERROR로 기록하고 파싱 오류로 셉니다. `python -m precedents.cleanup_no_result`로 정리합니다.
+
 ## 캐시 구조
 
 ```

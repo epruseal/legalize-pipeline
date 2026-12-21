@@ -14,6 +14,7 @@ from pathlib import Path
 
 from core.atomic_io import atomic_write_text
 from core.counter import Counter
+from core.publication import PublicationReadError
 
 from .config import CONCURRENT_WORKERS, PREC_CACHE_DIR, PRECEDENT_KR_DIR
 from .converter import (
@@ -65,6 +66,9 @@ def run(
     Args:
         git: If True, commit each file with 선고일자 as commit date (sequential).
         skip_dedup: Skip git commit dedup check (for rebuild).
+
+    Raises:
+        PublicationReadError: A Git lookup failed in the ``git`` phase. The run stops there.
     """
     reset_path_registry()
 
@@ -85,7 +89,7 @@ def run(
             raw = xml_file.read_bytes()
             parsed = parse_precedent_xml(raw)
             if parsed is None:
-                logger.debug(f"Skipping error XML: {xml_file.name}")
+                logger.error(f"Skipping error XML: {xml_file.name}")
                 parse_errors += 1
                 continue
             if not parsed.get("판례정보일련번호"):
@@ -138,6 +142,9 @@ def run(
                         path, parsed, cwd=output_dir, skip_dedup=skip_dedup,
                     )
                     counter.inc("fetched")
+                except PublicationReadError:
+                    # A failed Git lookup is a repository state, not an item error. Stop the run.
+                    raise
                 except Exception as e:
                     logger.error(f"Failed {path}: {e}")
                     counter.inc("errors")
@@ -206,3 +213,5 @@ if __name__ == "__main__":
         f"total={stats['total']} converted={stats['converted']} "
         f"skipped_errors={stats['skipped_errors']} skipped_empty={stats['skipped_empty']}"
     )
+    if stats["skipped_errors"]:
+        raise SystemExit(f"Precedent import incomplete: skipped_errors={stats['skipped_errors']}")
