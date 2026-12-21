@@ -381,3 +381,14 @@ def test_full_rebuild_keeps_its_fresh_repository_check(tmp_path, monkeypatch, ca
     with pytest.raises(SystemExit):
         _rebuild_main(_committed_repo(tmp_path), monkeypatch)
     assert "full administrative rule rebuild requires a fresh Git repository" in capsys.readouterr().err
+
+
+def test_full_rebuild_refuses_a_broken_head_reference(tmp_path, monkeypatch, capsys):
+    from tests.test_admrules.test_update import _break_head_ref, _committed_repo
+
+    repo = _committed_repo(tmp_path)
+    _break_head_ref(repo)
+    with pytest.raises(SystemExit) as exit_:
+        _rebuild_main(repo, monkeypatch)
+    assert exit_.value.code == 2
+    assert "cannot read the HEAD of the rebuild repository: " in capsys.readouterr().err

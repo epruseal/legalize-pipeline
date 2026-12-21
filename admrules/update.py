@@ -67,8 +67,8 @@ def _require_published_details(cache, evidence) -> set[str]:
 
 
 def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False) -> dict[str, int]:
-    def git(*args, check=True):
-        return subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True)
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
     if git("status", "--porcelain=v1", "--untracked-files=all").stdout:
         raise RuntimeError("Administrative rule update requires a clean worktree")

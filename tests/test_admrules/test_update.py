@@ -515,3 +515,20 @@ def test_publish_still_asks_for_a_rebuild_without_head(tmp_path):
     init_repo(repo)
     with pytest.raises(RebuildRequired, match="daily updates require an existing HEAD$"):
         update._publish_incremental(repo, [], {"rules": {}, "required_body_ids": []})
+
+
+def _break_head_ref(repo):
+    """Make the branch that HEAD names unreadable for Git: ``rev-parse --verify --quiet HEAD`` exits with 1."""
+    (repo / ".git" / "refs" / "heads" / "main").write_text("not an object name\n")
+
+
+def test_publish_refuses_a_broken_head_reference(tmp_path):
+    # Exit code 1 of ``rev-parse --quiet`` alone does not mean an unborn HEAD.
+    from admrules.snapshot import RebuildRequired
+    from core.publication import PublicationReadError
+
+    repo = _committed_repo(tmp_path)
+    _break_head_ref(repo)
+    with pytest.raises(PublicationReadError) as error:
+        update._publish_incremental(repo, [], {"rules": {}, "required_body_ids": []})
+    assert not isinstance(error.value, RebuildRequired)

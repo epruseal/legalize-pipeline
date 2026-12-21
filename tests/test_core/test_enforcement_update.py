@@ -1378,6 +1378,17 @@ def test_failed_git_command_shows_its_standard_error(tmp_path):
 
 # Reference lookups (#80). Only exit code 2 of ``show-ref --exists`` means a missing reference.
 
+@pytest.mark.parametrize('script, status', [
+    # A broken packed-refs file gives 128, and Git before 2.43 does not know --exists and gives 129.
+    ('printf "fatal: bad packed-refs\\n" >&2\nexit 128\n', r' \(exit code 128\): fatal: bad packed-refs\n$'),
+    ('printf "error: unknown option exists\\n" >&2\nexit 129\n', r' \(exit code 129\): error: unknown option exists\n$'),
+])
+def test_reference_lookup_with_another_exit_code_is_not_a_missing_reference(tmp_path, monkeypatch, script, status):
+    git = enforcement_update.Git(fake_git(tmp_path, monkeypatch, script))
+    with pytest.raises(EnforcementUpdateError, match=r'^Git command failed: git show-ref' + status):
+        git.ref(enforcement_update.MAIN)
+
+
 @pytest.mark.parametrize('name', ['SIGTERM', 'SIGKILL'])
 def test_reference_lookup_that_a_signal_ends_is_not_a_missing_reference(tmp_path, monkeypatch, name):
     git = enforcement_update.Git(fake_git(tmp_path, monkeypatch, f'kill -{name[3:]} $$\n'))
@@ -1445,7 +1456,8 @@ def git_that_kills(tmp_path, monkeypatch, reference):
 
 @pytest.mark.parametrize('reference', [enforcement_update.MAIN, enforcement_update.STATE_REF])
 def test_update_refuses_with_the_signal_of_a_reference_lookup(root, monkeypatch, reference):
-    # Before #80 these runs refused with "has no main branch" and "requires --compiler-manifest".
+    # Before #80, a killed main lookup refused with "has no main branch", and a killed state lookup
+    # read as no state, so this run adopted the baseline.
     repo, manifest, cache = baseline(root, 'laws', LAWS)
     git_that_kills(root, monkeypatch, reference)
     refused(root, 'laws', repo, cache, r'^Git command failed: git show-ref \(signal SIGKILL\): $', manifest)

@@ -149,6 +149,7 @@ The pipeline records a corrected selection as `older_current_list_revision` in `
 Full rebuilds preserve publication history, then materialize this selection.
 If the final tree differs from the history tip, the rebuild records the complete adjustment in one commit dated on the observation day.
 A full Python rebuild with `--commit` requires a fresh Git repository.
+Only a `HEAD` that Git reports as unborn counts as fresh. When Git cannot read `HEAD` for another reason, the rebuild stops with an error. The daily update uses the same rule before it asks for a rebuild.
 A repeal whose predecessor is absent still creates a publication commit, with no file changes.
 
 The daily cache refresh reads the published branch history and requests missing XML for previously published serials absent from the list. Recovered XML moves to `retired/` during pruning. Keep the previous Git tip under an archive ref to preserve historical revisions whose detail endpoint returns no result.

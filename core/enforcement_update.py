@@ -193,8 +193,8 @@ class Git:
 
         Only exit code 2 of ``git show-ref --exists`` means that the reference is missing. Any other
         failure, such as a signal or a reference file that Git cannot read, raises the ``run`` error.
-        Without ``--quiet``, ``show-ref --verify`` exits with 128 for a missing reference and for other
-        errors alike, and with ``--quiet`` it exits with 1 for both, so it cannot tell them apart.
+        ``show-ref --verify`` cannot tell the two cases apart. It exits with 128 for both, or with 1 for
+        both when ``--quiet`` is given.
         """
         found = self._call(("show-ref", "--exists", name))
         if found.returncode == 2:
