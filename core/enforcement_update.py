@@ -1220,8 +1220,9 @@ class FastImport:
     def __init__(self, git: Git):
         """Start the process.
 
-        When the start fails, for example because ``git`` cannot run or Ctrl-C comes, both ends of the
-        response stream close and the original exception goes on. The caller has no object to close (#92).
+        If ``Popen`` raises, both ends of the response stream close. The original exception then
+        continues. Examples are a ``git`` that cannot run and Ctrl-C while ``Popen`` runs. The caller
+        has no object to close (#92).
         """
         read, write = os.pipe()
         self.reader = os.fdopen(read, "rb")
