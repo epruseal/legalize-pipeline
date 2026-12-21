@@ -6,7 +6,8 @@ import pytest
 from admrules import cache, snapshot
 from admrules.converter import xml_to_markdown
 from admrules.import_admrules import build_commit_msg, import_from_cache, metadata_from_raw
-from core.publication import publication_state
+from core.publication import PublicationReadError, publication_state
+from tests.git_fault import FAILURES, wrap_git
 from tests.test_admrules.test_snapshot import detail, init_repo
 from tests.test_core.test_compiler_integration import git
 
@@ -38,3 +39,42 @@ def test_ambiguous_original_cannot_choose_one_matching_blob(tmp_path, monkeypatc
     with pytest.raises(snapshot.RebuildRequired, match='ambiguous'):
         snapshot.reconcile_published_selection(repo, selection)
     assert git(repo, 'rev-parse', 'HEAD') == before
+
+
+def _single_original(tmp_path, monkeypatch, *, body=None):
+    """Publish rule 123 once and store a selection that names it, with ``body`` as the cached detail."""
+    monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
+    first = detail('1')
+    cache.put_detail('1', first)
+    repo = tmp_path / 'repo'
+    init_repo(repo)
+    assert import_from_cache(repo, serials=['1'], commit=True)['committed'] == 1
+    if body is not None:
+        cache.put_detail('1', body)
+    selection = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': {'123': '1'}, 'required_body_ids': ['123'], 'refreshed_details': 0}
+    (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).write_text(json.dumps(selection))
+    return repo, selection
+
+
+@pytest.mark.parametrize('action,status', FAILURES)
+def test_failed_original_read_is_not_a_different_body(tmp_path, monkeypatch, action, status):
+    # #85: before, a failed cat-file read as "selected body differs" and asked for a rebuild.
+    repo, selection = _single_original(tmp_path, monkeypatch)
+    before = git(repo, 'rev-parse', 'HEAD')
+    wrap_git(tmp_path, monkeypatch, '*" cat-file blob "*', action)
+    with pytest.raises(PublicationReadError, match=rf'^Cannot read original publication: git cat-file {status}$') as error:
+        snapshot.reconcile_published_selection(repo, selection)
+    assert not isinstance(error.value, snapshot.RebuildRequired)
+    assert git(repo, 'rev-parse', 'HEAD') == before
+
+
+def test_different_original_body_still_asks_for_a_rebuild(tmp_path, monkeypatch):
+    changed = detail('1').replace('본문 1'.encode(), '다른 원 게시 본문'.encode())
+    repo, selection = _single_original(tmp_path, monkeypatch, body=changed)
+    with pytest.raises(snapshot.RebuildRequired, match='selected body differs from its original publication$'):
+        snapshot.reconcile_published_selection(repo, selection)
+
+
+def test_same_original_body_reconciles(tmp_path, monkeypatch):
+    repo, selection = _single_original(tmp_path, monkeypatch)
+    snapshot.reconcile_published_selection(repo, selection)

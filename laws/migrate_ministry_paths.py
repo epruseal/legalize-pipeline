@@ -219,12 +219,14 @@ def report_dry_run(report: MigrationReport) -> None:
 
 def apply_ops(report: MigrationReport, force_lossy: bool = False) -> None:
     """Apply migration: rename winners to canonical path, git rm losers."""
-    # Verify no staged/modified tracked files (untracked files are OK)
+    # Verify no staged/modified tracked files (untracked files are OK). A clean tree is exit 0 with
+    # no output, so a failed status is an error, not a clean tree (#85).
     result = subprocess.run(
         ["git", "status", "--porcelain"],
         cwd=LAW_REPO,
         capture_output=True,
         text=True,
+        check=True,
     )
     dirty = [l for l in result.stdout.splitlines() if not l.startswith("??")]
     if dirty:

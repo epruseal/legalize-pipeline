@@ -48,6 +48,10 @@ def head_law_snapshot(file_path: str) -> tuple[tuple[str, str, str], str] | None
         raise PublicationReadError("Cannot read law HEAD") from exc
     if result.returncode != 0:
         from core.publication import PublicationReadError, source_tip
+        if result.returncode != 128:
+            # A missing path and an unborn HEAD both return 128. A signal or any other code is a failed read.
+            from core.process_status import exit_status
+            raise PublicationReadError(f"Cannot read law HEAD: git show{exit_status(result.returncode)}")
         if not source_tip(LAW_REPO):
             return None
         try:

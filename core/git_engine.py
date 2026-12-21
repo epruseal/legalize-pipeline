@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from .config import BOT_AUTHOR
+from .process_status import exit_status
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +25,7 @@ def _run_git(*args: str, cwd: Path, env: dict | None = None) -> str:
         env=merged_env,
     )
     if result.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+        raise RuntimeError(f"git {' '.join(args)} failed{exit_status(result.returncode)}: {result.stderr.strip()}")
     return result.stdout.strip()
 
 
@@ -35,30 +36,44 @@ def file_has_changes(repo_dir: Path, file_paths: list[Path]) -> bool:
 
 
 def file_is_tracked(repo_dir: Path, file_path: Path) -> bool:
-    """Check whether a path is already tracked by Git."""
-    try:
-        _run_git("ls-files", "--error-unmatch", str(file_path), cwd=repo_dir)
-        return True
-    except RuntimeError:
+    """Check whether a path is already tracked by Git.
+
+    ``ls-files --error-unmatch`` returns 1 only for a path that is not in the index. A damaged or
+    unreadable index returns 128, so any other failure is an error, not "not tracked".
+    """
+    result = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", str(file_path)],
+        cwd=repo_dir,
+        capture_output=True,
+    )
+    if result.returncode == 1:
         return False
+    if result.returncode:
+        from .publication import PublicationReadError
+        raise PublicationReadError(f"Cannot read the Git index: git ls-files{exit_status(result.returncode)}")
+    return True
 
 
 def commit_exists(repo_dir: Path, grep_key: str) -> bool:
-    """Check for an exact grep_key line in the current branch history."""
-    try:
-        pattern = f"^{re.escape(grep_key)}$"
-        return bool(
-            _run_git(
-                "log",
-                "--oneline",
-                "HEAD",
-                "--extended-regexp",
-                f"--grep={pattern}",
-                cwd=repo_dir,
-            )
-        )
-    except RuntimeError:
+    """Check for an exact grep_key line in the current branch history.
+
+    ``git log HEAD`` returns 128 for an unborn HEAD and for a damaged or unreadable HEAD reference
+    alike. After 128, ``source_tip`` tells the two apart: no HEAD means no commit. A signal, any
+    other exit code and a HEAD that ``source_tip`` cannot confirm absent are errors.
+    """
+    pattern = f"^{re.escape(grep_key)}$"
+    result = subprocess.run(
+        # "--" keeps a file named HEAD in the work tree from making the revision ambiguous (128).
+        ["git", "log", "--oneline", "HEAD", "--extended-regexp", f"--grep={pattern}", "--"],
+        cwd=repo_dir,
+        capture_output=True,
+    )
+    if result.returncode == 0:
+        return bool(result.stdout.strip())
+    from .publication import PublicationReadError, source_tip
+    if result.returncode == 128 and not source_tip(repo_dir):
         return False
+    raise PublicationReadError(f"Cannot read publication history: git log{exit_status(result.returncode)}")
 
 
 def _coerce_date(value: dt.datetime | dt.date | str) -> str:
@@ -123,18 +138,17 @@ def commit_with_historical_date(
     existing_paths: list[Path] = []
     tracked_deletions: list[Path] = []
     missing: list[str] = []
+    # A folder without its own .git has no publication repository, so it tracks and stages nothing.
+    # Decide this before any Git call, so that every Git failure below is an error (#85).
+    repository = (repo_dir / ".git").exists()
     for path in rel_paths:
         if (repo_dir / path).exists():
             existing_paths.append(path)
-        elif file_is_tracked(repo_dir, path):
+        elif repository and file_is_tracked(repo_dir, path):
             tracked_deletions.append(path)
-        else:
-            try:
-                already_staged = file_has_changes(repo_dir, [path])
-            except RuntimeError:
-                already_staged = False
-            if not already_staged:
-                missing.append(str(repo_dir / path))
+        elif not repository or not file_has_changes(repo_dir, [path]):
+            # status --porcelain returns 0 with no output for "no change", so its failure is an error.
+            missing.append(str(repo_dir / path))
     if missing:
         logger.error("File not found: %s", ", ".join(missing))
         return False
