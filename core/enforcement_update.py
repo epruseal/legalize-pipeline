@@ -41,7 +41,7 @@ from .atomic_io import atomic_write_bytes
 from .attachments import key_dir as attachment_key_dir
 from .compiler_handoff import CompilerHandoffError
 from . import config
-from .http import OC_VALUE, _key_pattern
+from .http import OC_VALUE, _hide_spans, _key_pattern
 
 MAIN = "refs/heads/main"
 STATE_REF = "refs/legalize/enforcement-state"
@@ -110,17 +110,8 @@ def _redact(text: str) -> str:
     key = _key_pattern(config.LAW_API_KEY)
     if key is not None:
         spans += [match.span() for match in key.finditer(text)]
-    joined: list[list[int]] = []
-    for start, end in sorted(span for span in spans if span[1] > span[0]):
-        if joined and start <= joined[-1][1]:
-            joined[-1][1] = max(joined[-1][1], end)
-        else:
-            joined.append([start, end])
-    pieces, at = [], 0
-    for start, end in joined:
-        pieces += [text[at:start], "***"]
-        at = end
-    return "".join(pieces) + text[at:]
+    # An empty ``OC=`` value has no secret, so the text keeps ``OC=`` as it is (#71).
+    return _hide_spans(text, [span for span in spans if span[1] > span[0]])
 
 
 def _edge_line(text: str, start: bool) -> str:

@@ -92,6 +92,7 @@ def _hide_spans(text: str, spans: list[tuple[int, int]]) -> str:
     """Replace each span with ``***``. Overlapping or touching spans become one.
 
     An empty span inserts ``***``, so an empty ``OC=`` value shows as ``OC=***`` as before.
+    ``core.enforcement_update`` removes empty spans before the call and keeps ``OC=`` (#71).
     """
     joined: list[list[int]] = []
     for start, end in sorted(spans):

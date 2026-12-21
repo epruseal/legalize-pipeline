@@ -471,11 +471,15 @@ def test_key_that_overlaps_an_oc_name(monkeypatch, caplog):
 
 
 def test_empty_oc_value_shows_a_mask(monkeypatch, caplog):
+    # The HTTP path keeps the old ``OC=***`` for an empty value. Git error text keeps ``OC=`` (#71).
     error = ConnectionError("run ?OC=&target=law")
     monkeypatch.setattr("core.http.requests.get", MagicMock(side_effect=error))
-    with pytest.raises(ConnectionError):
+    with pytest.raises(ConnectionError) as caught:
         make_request(TEST_URL, {}, throttle=_throttle(), api_key="other-key", max_retries=1, backoff_base=0)
     assert "run ?OC=***&target=law" in caplog.text
+    assert "run ?OC=***&target=law" in str(caught.value)
+    # An empty value that touches another hidden part adds no second mask.
+    assert _redact_key("run ?OC=&a=1", "C=") == "run ?O***&a=1"
 
 
 # A value in quotes can hold a space or ``&``. It runs to the same quote or to the line end, and a
