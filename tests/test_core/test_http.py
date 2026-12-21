@@ -490,6 +490,9 @@ OC_QUOTED = [
     ('run OC="a\\" synthetic value"&a=1', "run OC=***&a=1"),
     ('run OC=first%2526OC="synthetic value"&a=1', "run OC=***&a=1"),
     ("run OC=first\\u0026OC='synthetic value'&a=1", "run OC=***&a=1"),
+    ("run OC='a\\' synthetic value'&a=1", "run OC=***&a=1"),
+    ("run OC='synthetic value&a=1", "run OC=***"),
+    ('run OC=first%2526oc="synthetic value"&a=1', "run OC=***&a=1"),
     ('run DOC="synthetic value" next', 'run DOC="synthetic value" next'),
     ('run u%44OC="synthetic value" next', 'run u%44OC="synthetic value" next'),
 ]

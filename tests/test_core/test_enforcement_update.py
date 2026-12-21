@@ -1041,6 +1041,9 @@ def test_oc_name_boundary_in_standard_error(monkeypatch, name, hidden):
     ('fatal: OC="a\\" synthetic value"&a=1', 'fatal: OC=***&a=1'),
     ('fatal: OC=first%2526OC="synthetic value"&a=1', 'fatal: OC=***&a=1'),
     ("fatal: OC=first\\u0026OC='synthetic value'&a=1", 'fatal: OC=***&a=1'),
+    ("fatal: OC='a\\' synthetic value'&a=1", 'fatal: OC=***&a=1'),
+    ("fatal: OC='synthetic value&a=1", 'fatal: OC=***'),
+    ('fatal: OC=first%2526oc="synthetic value"&a=1', 'fatal: OC=***&a=1'),
     ('fatal: DOC="synthetic value" next', 'fatal: DOC="synthetic value" next'),
     ('fatal: u%44OC="synthetic value" next', 'fatal: u%44OC="synthetic value" next')])
 def test_quoted_oc_value_in_standard_error(monkeypatch, text, expected):
