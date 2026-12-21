@@ -1463,6 +1463,61 @@ def test_update_refuses_with_the_signal_of_a_reference_lookup(root, monkeypatch,
     refused(root, 'laws', repo, cache, r'^Git command failed: git show-ref \(signal SIGKILL\): $', manifest)
 
 
+# The candidate repository (#78). Its ``git init`` failure refuses like any other Git command.
+
+def git_that_fails_init(tmp_path, monkeypatch, script):
+    """Put a ``git`` first on PATH that runs ``script`` for the ``git init`` of the candidate; other commands run Git."""
+    real = shutil.which('git')
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    fake = bin_dir / 'git'
+    fake.write_text(f'#!/bin/sh\ncase "$1 $*" in "init "*/candidate.git)\n{script};;\nesac\nexec "{real}" "$@"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+
+
+INIT_FAILS = f"printf 'fatal: secret {KEY} OC=other-key\\n' >&2\n" + LONG.replace('exit 1', 'exit 128')
+
+
+def test_update_refuses_when_the_candidate_init_fails(root, monkeypatch, api_key):
+    # Before #78, CalledProcessError left the run with a traceback that showed no standard error.
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    git_that_fails_init(root, monkeypatch, INIT_FAILS)
+    before = repository_state(repo)
+    with pytest.raises(EnforcementUpdateError) as error:
+        update(options(root, 'laws', repo, cache, manifest))
+    text = str(error.value)
+    assert text.startswith('Git command failed: git init (exit code 128): fatal: secret *** OC=***\n'
+                           'fatal: first cause https://***@example.com/r.git\n')
+    assert text.endswith('last line\n') and len(text) < 100 + BOUND
+    assert not any(secret in text for secret in ('k3y', 'other-key', 't0ken'))
+    assert 'candidate.git' not in text
+    assert repository_state(repo) == before
+    assert not list((root / 'work').glob('run-*'))
+
+
+def test_update_refuses_when_a_signal_ends_the_candidate_init(root, monkeypatch):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    git_that_fails_init(root, monkeypatch, 'kill -KILL $$\n')
+    refused(root, 'laws', repo, cache, r'^Git command failed: git init \(signal SIGKILL\): $', manifest)
+
+
+def test_main_ends_a_failed_candidate_init_with_the_refusal(root, monkeypatch, api_key):
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    git_that_fails_init(root, monkeypatch, INIT_FAILS)
+    binary, digest = compiler('laws')
+    with pytest.raises(SystemExit) as error:
+        enforcement_update.main(['--corpus', 'laws', '--repo', str(repo), '--cache', str(cache),
+                                 '--compiler', str(binary), '--compiler-sha256', digest,
+                                 '--compiler-attachments', 'off', '--work-dir', str(root / 'work'),
+                                 '--compiler-manifest', str(manifest)])
+    text = error.value.code
+    assert isinstance(text, str)
+    assert text.startswith('Effective-date update refused: Git command failed: git init (exit code 128): '
+                           'fatal: secret *** OC=***\n')
+    assert str(root) not in text and not any(secret in text for secret in ('k3y', 'other-key', 't0ken'))
+
+
 def test_compiler_subset_build_without_main_refuses(tmp_path):
     options = fake_compiler(tmp_path, 'git init -q --bare "$3"\n')
     (tmp_path / 'run').mkdir()
