@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import time
 
 import pytest
@@ -1037,16 +1039,21 @@ def test_file_that_grows_is_read_only_to_its_size(api_key, size):
     assert len(text) <= BOUND and max(handle.reads) <= max(size, 4 * 300 + enforcement_update.STDERR_MARGIN)
 
 
-def fake_fast_import(tmp_path, monkeypatch, script):
-    """Put a ``git`` first on PATH that writes a long standard error instead of running fast-import."""
+def fake_git(tmp_path, monkeypatch, script, shell='/bin/sh'):
+    """Put a ``git`` first on PATH that runs ``script`` for any command, and return a repository folder."""
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     fake = bin_dir / 'git'
-    fake.write_text('#!/bin/sh\n' + script)
+    fake.write_text(f'#!{shell}\n' + script)
     fake.chmod(0o755)
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
     (tmp_path / 'repo').mkdir()
-    return enforcement_update.FastImport(enforcement_update.Git(tmp_path / 'repo'))
+    return tmp_path / 'repo'
+
+
+def fake_fast_import(tmp_path, monkeypatch, script, shell='/bin/sh'):
+    """Start a fake fast-import that runs ``script``, for example to write a long standard error."""
+    return enforcement_update.FastImport(enforcement_update.Git(fake_git(tmp_path, monkeypatch, script, shell)))
 
 
 # The fake writes much less than any pipe holds before anyone reads its standard error.
@@ -1057,7 +1064,8 @@ LONG = ('printf "fatal: first cause https://user:t0ken@example.com/r.git\\n" >&2
 def test_fast_import_that_returns_no_commit_keeps_both_ends(tmp_path, monkeypatch, api_key):
     fast = fake_fast_import(tmp_path, monkeypatch, LONG)
     commit = enforcement_update.Commit('', b'a <a@b> 0 +0000', b'a <a@b> 0 +0000', b'm')
-    with pytest.raises(EnforcementUpdateError, match='^git fast-import did not return a commit: fatal') as error:
+    with pytest.raises(EnforcementUpdateError,
+                       match=r'^git fast-import did not return a commit \(exit code 1\): fatal') as error:
         fast.commit('refs/heads/main', commit, '0' * 40, [])
     text = str(error.value)
     assert 'fatal: first cause https://***@example.com' in text and text.endswith('last line\n')
@@ -1067,7 +1075,7 @@ def test_fast_import_that_returns_no_commit_keeps_both_ends(tmp_path, monkeypatc
 
 def test_fast_import_failure_keeps_both_ends(tmp_path, monkeypatch, api_key):
     fast = fake_fast_import(tmp_path, monkeypatch, 'cat >/dev/null\n' + LONG)
-    with pytest.raises(EnforcementUpdateError, match='^git fast-import failed: fatal') as error:
+    with pytest.raises(EnforcementUpdateError, match=r'^git fast-import failed \(exit code 1\): fatal') as error:
         fast.close()
     text = str(error.value)
     assert 'fatal: first cause https://***@example.com' in text and text.endswith('last line\n')
@@ -1078,7 +1086,7 @@ def test_fast_import_that_failed_before_close_keeps_both_ends(tmp_path, monkeypa
     # The process ends with exit code 1 before ``close`` (#66).
     fast = fake_fast_import(tmp_path, monkeypatch, LONG)
     assert fast.process.wait() == 1
-    with pytest.raises(EnforcementUpdateError, match='^git fast-import failed: fatal') as error:
+    with pytest.raises(EnforcementUpdateError, match=r'^git fast-import failed \(exit code 1\): fatal') as error:
         fast.close()
     text = str(error.value)
     assert 'fatal: first cause https://***@example.com' in text and text.endswith('last line\n')
@@ -1105,7 +1113,8 @@ def test_fast_import_killed_before_close_raises(tmp_path):
     sha = fast.commit('refs/heads/candidate', commit, parent, [('M', 'a.txt', b'a\n')])
     fast.process.kill()
     fast.process.wait()
-    with pytest.raises(EnforcementUpdateError, match='^git fast-import failed: '):
+    # Git writes no standard error when a signal ends it, so the status is the only cause (#68).
+    with pytest.raises(EnforcementUpdateError, match=r'^git fast-import failed \(signal SIGKILL\): $'):
         fast.close()
     assert subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', sha]).returncode != 0
 
@@ -1149,7 +1158,7 @@ def test_dry_run_fails_when_fast_import_is_killed_before_close(root, monkeypatch
     dry = options(root, 'laws', repo, cache, manifest)
     dry.dry_run = True
     before = repository_state(repo)
-    with pytest.raises(EnforcementUpdateError, match='^git fast-import failed: '):
+    with pytest.raises(EnforcementUpdateError, match=r'^git fast-import failed \(signal SIGKILL\): '):
         update(dry)
     assert repository_state(repo) == before
 
@@ -1169,3 +1178,106 @@ def test_replay_error_stays_when_fast_import_also_fails(root, monkeypatch):
     with pytest.raises(EnforcementUpdateError, match='^A date-index body has no committed source$'):
         update(options(root, 'laws', repo, cache, manifest))
     assert writers[-1].process.returncode
+
+
+def test_exit_status_names_the_code_or_the_signal():
+    status = enforcement_update._exit_status
+    assert status(0) == '' and status(None) == ''
+    assert status(128) == ' (exit code 128)'
+    assert status(-signal.SIGKILL) == ' (signal SIGKILL)' and status(-signal.SIGINT) == ' (signal SIGINT)'
+    assert status(-200) == ' (signal 200)'  # no signal has this number
+
+
+# The fake reads the response descriptor from its ``--cat-blob-fd`` argument. That number can be above 9,
+# which only some shells take in a redirection, so these fakes run in Bash.
+RESPONSE_FD = 'for a in "$@"; do case "$a" in --cat-blob-fd=*) fd=${a#*=};; esac; done\n'
+COMMIT = enforcement_update.Commit('', b'a <a@b> 0 +0000', b'a <a@b> 0 +0000', b'm')
+
+
+def test_fast_import_that_a_signal_ends_before_its_answer_shows_the_signal(tmp_path, monkeypatch):
+    fast = fake_fast_import(tmp_path, monkeypatch, 'kill -KILL $$\n')
+    with pytest.raises(EnforcementUpdateError, match=r'^git fast-import did not return a commit \(signal SIGKILL\): $'):
+        fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+
+
+def test_fast_import_that_closes_its_answer_before_its_exit_shows_the_signal(tmp_path, monkeypatch):
+    # The end of the response stream comes before Git can report the exit status, so a check of
+    # the status at once would take this exit for a kill of this run.
+    fast = fake_fast_import(tmp_path, monkeypatch, RESPONSE_FD + 'eval "exec $fd>&-"\nsleep 0.5\nkill -KILL $$\n',
+                            '/bin/bash')
+    with pytest.raises(EnforcementUpdateError, match=r'^git fast-import did not return a commit \(signal SIGKILL\): $'):
+        fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+
+
+def test_fast_import_that_this_run_kills_shows_no_status(tmp_path, monkeypatch):
+    # A wrong answer makes this run kill the process. That kill is not the cause, so no status shows.
+    fast = fake_fast_import(tmp_path, monkeypatch, RESPONSE_FD + 'printf "not a commit\\n" >&"$fd"\nexec sleep 30\n',
+                            '/bin/bash')
+    with pytest.raises(EnforcementUpdateError, match='^git fast-import did not return a commit: $'):
+        fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+    assert fast.process.returncode == -signal.SIGKILL
+
+
+@pytest.mark.parametrize('script, expected', [
+    ('kill -KILL $$\n', ' (signal SIGKILL): '),
+    ('printf "fatal: cannot lock ref\\n" >&2\nexit 128\n', ' (exit code 128): fatal: cannot lock ref\n'),
+])
+def test_reference_transaction_failure_shows_the_exit_status(tmp_path, monkeypatch, script, expected):
+    target = enforcement_update.Git(fake_git(tmp_path, monkeypatch, script))
+    command = f'update refs/heads/main {"1" * 40} {"0" * 40}'
+    assert enforcement_update._transaction(target, [command]) == (False, False, expected)
+
+
+# The child takes the default Python handler, as a terminal run has. A run that starts with SIGINT
+# ignored, for example from a shell without job control, would ignore it in Git too.
+INTERRUPTED_RUN = r'''
+import signal, sys, time
+signal.signal(signal.SIGINT, signal.default_int_handler)
+from core import enforcement_update as eu
+original = eu.FastImport.commit
+
+def commit(self, *args):
+    sha = original(self, *args)
+    print("committed", flush=True)
+    time.sleep(60)  # the parent sends SIGINT here
+    return sha
+
+eu.FastImport.commit = commit
+eu.main(sys.argv[1:])
+'''
+
+
+def test_ctrl_c_during_replay_ends_the_run_as_an_interrupt(root):
+    # Decision of #68: a SIGINT to the process group, as a terminal Ctrl-C sends, stops the run with
+    # KeyboardInterrupt. The fast-import failure that the same signal causes does not replace it.
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    binary, digest = compiler('laws')
+    before = repository_state(repo)
+    process = subprocess.Popen(
+        [sys.executable, '-c', INTERRUPTED_RUN, '--corpus', 'laws', '--repo', str(repo), '--cache', str(cache),
+         '--compiler', str(binary), '--compiler-sha256', digest, '--compiler-attachments', 'off',
+         '--work-dir', str(root / 'work'), '--compiler-manifest', str(manifest)],
+        cwd=Path(__file__).resolve().parents[2], start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert process.stdout.readline() == b'committed\n'
+        os.killpg(process.pid, signal.SIGINT)
+        _, err = process.communicate(timeout=60)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+    text = err.decode(errors='replace')
+    assert process.returncode == -signal.SIGINT, text
+    assert text.rstrip().endswith('KeyboardInterrupt') and 'refused' not in text
+    assert repository_state(repo) == before
+    # No process of the run, fast-import included, stays.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            break
+        assert time.monotonic() < deadline, 'a process of the interrupted run stays'
+        time.sleep(0.05)
