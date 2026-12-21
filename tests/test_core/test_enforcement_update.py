@@ -1495,6 +1495,7 @@ def test_fast_import_that_cannot_start_closes_both_ends(tmp_path, monkeypatch, c
     gc.collect()  # objects of earlier tests do not count
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always', ResourceWarning)
+        interrupt = None  # the exception holds its traceback and so the object
         del error
         gc.collect()
     assert [str(warning.message) for warning in caught if warning.category is ResourceWarning] == []
