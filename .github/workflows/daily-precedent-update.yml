@@ -102,9 +102,16 @@ jobs:
         run: |
           changed=0
           for f in metadata.json stats.json; do
-            if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
+            # Exit status 1 means "not tracked". Any other failure stops the step.
+            status=0
+            err=$(git ls-files --error-unmatch "$f" 2>&1 >/dev/null) || status=$?
+            if [ "$status" = 0 ]; then
               git rm -f "$f"
               changed=1
+            elif [ "$status" != 1 ]; then
+              echo "::error::Cannot read the Git index for $f: git ls-files exited with status $status"
+              printf '%s\n' "$err"
+              exit 1
             fi
             if ! grep -qxF "$f" .gitignore 2>/dev/null; then
               echo "$f" >> .gitignore
@@ -122,7 +129,13 @@ jobs:
       - name: Push changes
         working-directory: ${{ env.PRECEDENT_KR_REPO }}
         run: |
-          if [ -n "$(git log origin/main..HEAD --oneline)" ]; then
+          # A failed git log prints nothing. Do not read that as "no new commits".
+          commits=$(git log origin/main..HEAD --oneline) || {
+            status=$?
+            echo "::error::Cannot list the commits to push: git log exited with status $status"
+            exit 1
+          }
+          if [ -n "$commits" ]; then
             for attempt in 1 2 3; do
               git push && exit 0
               if [ "$attempt" = 3 ]; then
