@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -501,8 +502,8 @@ def test_admrules_unparsable_new_active_source_is_refused(root):
     full = subprocess.run([str(binary), str(cache), '-o', str(root / 'full.git'), '--manifest', str(root / 'full.json'),
                            '--commit-date-basis', 'enforcement'], capture_output=True)
     assert full.returncode != 0
-    refused(root, 'admrules', repo, cache, 'Compiler subset build failed')
-    refused(root, 'admrules', repo, cache, 'Compiler subset build failed')
+    refused(root, 'admrules', repo, cache, r'^Compiler subset build failed \(exit code \d+\): ')
+    refused(root, 'admrules', repo, cache, r'^Compiler subset build failed \(exit code \d+\): ')
 
 
 UNRESOLVED_BASE = {**LAWS, '611': law('000002', '나법', '611', '20230101', '', '나 미정')}
@@ -631,14 +632,16 @@ def test_laws_history_that_the_compiler_refuses_is_refused(root, case):
     full = subprocess.run([str(binary), str(cache), '-o', str(root / 'full.git'), '--manifest', str(root / 'full.json'),
                            '--commit-date-basis', 'enforcement'], capture_output=True)
     assert full.returncode != 0
-    refused(root, 'laws', repo, cache, 'compiler refuses the law history')
+    refused(root, 'laws', repo, cache,
+            r'^The compiler refuses the law history cache: Compiler subset build failed \(exit code \d+\): ')
 
 
 def test_laws_history_duplicate_field_is_refused(root):
     repo, manifest, cache = baseline(root, 'laws', LAWS, history=[{'법령일련번호': '601', '제개정구분명': '일부개정'}])
     update(options(root, 'laws', repo, cache, manifest))
     (cache / 'history' / 'new.json').write_text('[{"법령일련번호": "999", "법령일련번호": "998"}]')
-    refused(root, 'laws', repo, cache, 'compiler refuses the law history')
+    refused(root, 'laws', repo, cache,
+            r'^The compiler refuses the law history cache: Compiler subset build failed \(exit code \d+\): ')
 
 
 def test_laws_valid_history_change_is_accepted_once_checked(root, monkeypatch):
@@ -771,7 +774,7 @@ def test_laws_refuses_a_new_source_that_makes_the_compiler_panic_outside_the_sub
                              '--commit-date-basis', 'enforcement'], capture_output=True)
     assert result.returncode == 101
     (cache / 'detail' / '999.xml').write_bytes(new)
-    refused(root, 'laws', repo, cache, 'Compiler subset build failed')
+    refused(root, 'laws', repo, cache, r'^Compiler subset build failed \(exit code 101\): ')
 
 
 def test_cache_path_is_resolved_before_the_compiler_and_the_update_read_it(root):
@@ -1358,6 +1361,51 @@ def test_failed_git_command_shows_its_standard_error(tmp_path):
     with pytest.raises(EnforcementUpdateError,
                        match=r'^Git command failed: git rev-parse \(exit code 128\): fatal: '):
         enforcement_update.Git(repo).run('rev-parse', '--verify', 'refs/heads/absent')
+
+
+def fake_compiler(tmp_path, script, corpus='admrules'):
+    """Return options for ``compile_subset`` whose compiler is a shell script that runs ``script``."""
+    compiler = tmp_path / 'compiler'
+    compiler.write_text('#!/bin/sh\n' + script)
+    compiler.chmod(0o755)
+    (tmp_path / 'cache').mkdir()
+    source = tmp_path / 'cache' / '1.xml'
+    source.write_bytes(b'<x/>')
+    return SimpleNamespace(corpus=corpus, cache=tmp_path / 'cache', compiler=compiler, llm_ledger=None,
+                           attachments_dir=None, sources={'1.xml': source})
+
+
+@pytest.mark.parametrize('name', ['SIGTERM', 'SIGKILL'])
+def test_compiler_subset_build_that_a_signal_ends_shows_the_signal(tmp_path, name):
+    options = fake_compiler(tmp_path, f'kill -{name[3:]} $$\n')
+    (tmp_path / 'run').mkdir()
+    with pytest.raises(EnforcementUpdateError, match=rf'^Compiler subset build failed \(signal {name}\): $'):
+        enforcement_update.compile_subset(options, {}, tmp_path / 'run')
+
+
+def test_compiler_subset_build_failure_shows_the_exit_code_and_hides_secrets(tmp_path, api_key):
+    script = f"printf 'panic: secret {KEY} OC=other-key\\n' >&2\n" + LONG.replace('exit 1', 'exit 101')
+    options = fake_compiler(tmp_path, script)
+    (tmp_path / 'run').mkdir()
+    with pytest.raises(EnforcementUpdateError) as error:
+        enforcement_update.compile_subset(options, {}, tmp_path / 'run')
+    text = str(error.value)
+    assert text.startswith('Compiler subset build failed (exit code 101): panic: secret *** OC=***\n'
+                           'fatal: first cause https://***@example.com/r.git\n')
+    assert text.endswith('last line\n') and len(text) < 100 + BOUND
+    assert not any(secret in text for secret in ('k3y', 'other-key', 't0ken'))
+    # The file keeps the raw standard error until the run folder goes.
+    assert KEY.encode() in (tmp_path / 'run' / 'compiler.stderr').read_bytes()
+
+
+def test_law_history_check_shows_the_cause_of_the_compiler_failure(tmp_path):
+    # The excerpt shows after a signal too, and the wrapper keeps it.
+    options = fake_compiler(tmp_path, "printf 'cause\\n' >&2\nkill -KILL $$\n", 'laws')
+    (tmp_path / 'run').mkdir()
+    base = SimpleNamespace(sources={'1.xml': None})
+    with pytest.raises(EnforcementUpdateError, match=r'^The compiler refuses the law history cache: '
+                                                     r'Compiler subset build failed \(signal SIGKILL\): cause\n$'):
+        enforcement_update._check_history(options, base, tmp_path / 'run')
 
 
 def test_reference_transaction_that_cannot_start_git_keeps_the_separator(tmp_path, monkeypatch):
