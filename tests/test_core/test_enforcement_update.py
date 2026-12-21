@@ -1011,6 +1011,18 @@ def test_rules_do_not_break_each_other(monkeypatch):
     assert excerpt(b'https://alice:sample-OC=demo@example.com/r') == 'https://***'
 
 
+def test_empty_oc_value_stays_in_standard_error(monkeypatch):
+    # An empty value has no secret, so Git error text keeps ``OC=``. The HTTP path shows ``OC=***`` (#71).
+    monkeypatch.setattr(config, 'LAW_API_KEY', 'other-key')
+    line = 'fatal: ?OC=&a=1 OC= LAW_OC=other-value\n'
+    expected = 'fatal: ?OC=&a=1 OC= LAW_OC=***\n'
+    assert excerpt(line.encode()) == expected
+    assert excerpt(filler(400_000) + line.encode()).endswith(expected)
+    # An empty value that touches another hidden part adds no second mask.
+    monkeypatch.setattr(config, 'LAW_API_KEY', 'C=')
+    assert excerpt(b'fatal: ?OC=&a=1') == 'fatal: ?O***&a=1'
+
+
 # The OC rule of ``core.http`` decides where an OC name starts (#67, #70, #74).
 @pytest.mark.parametrize('name, hidden', [
     ('?OC=', True), ('LAW_OC=', True), ('law_oc=', True), ('_OC=', True), ('1OC=', True),
