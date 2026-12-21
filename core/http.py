@@ -37,20 +37,33 @@ class _BudgetAdapter(requests.adapters.HTTPAdapter):
 # The name also starts after an escape of more layers (``%253F``, which ends in ``25`` and two hex
 # digits) and after a JS escape (``\u003F``, ``\x3f``). These forms hide also when they encode an
 # ASCII letter. Before #70 only the forms that end in a digit, such as ``%2544``, were hidden.
-# A value that starts with a quote runs to the same quote or to the line end, and a backslash in the
-# quotes escapes the next character. A value that starts with an escaped quote (``\"``) runs to the
-# next escaped quote, and a run of two or more backslashes before a quote stays in the value. The
-# same applies to a quote right after an ``OC=`` in the value. Other value characters, also after
-# a closing quote, stop at ``&``, whitespace, ``"``, ``<`` and ``>``. The possessive repeat keeps
-# no backtracking state for each character of a long value (#70).
-_OC_QUOTED = (r'"(?:[^"\\\r\n]|\\[^\r\n])*"?'
-              r"|'(?:[^'\\\r\n]|\\[^\r\n])*'?"
-              r'|\\"(?:[^\\\r\n]|\\{2,}"|\\+[^\\"\r\n])*(?:\\")?'
-              r"|\\'(?:[^\\\r\n]|\\{2,}'|\\+[^\\'\r\n])*(?:\\')?")
+# A JS escape with a percent-encoded backslash (``%5Cu003F``, ``%5Cx3f``) also starts a name, also
+# without the ``%`` (#74). The name can end in an encoded ``=`` (``OC%3D``, ``OC%253D``), as in a
+# URL inside a URL (#74).
+# A value that starts with a quote runs to the same quote or to the line end, and a backslash in
+# double quotes escapes the next character. In single quotes a backslash escapes the next
+# character, but ``\'`` can also end shell quotes (``'a\'\''``), so a value with ``\'`` in single
+# quotes runs to the line end (#74). A value that starts with an escaped quote (``\"``) runs to the
+# next escaped quote, and a run of two or more backslashes before a quote stays in the value. A
+# value that starts with two or more backslashes and a quote (``\\\"``, JSON in JSON) runs to the
+# line end (#74). The same applies to a quote right after an ``OC=`` or an encoded ``=`` in the
+# value, and to a quote right after a quote, so shell quotes joined together (``'a'"'"'b'``,
+# ``'a'\''b'``) stay one value. A quote right after an ``OC=`` in quotes opens new quotes and does
+# not close the quotes. A ``$`` before the opening quote (``$'a b'``) is part of the quotes (#74).
+# Outside quotes, a backslash keeps the next character in the value (``a\ b``, #74). Other value
+# characters, also after a closing quote, stop at ``&``, whitespace, ``"``, ``<`` and ``>``.
+# Possessive repeats keep no backtracking state for each character of a long value (#70, #74).
+_OC_QUOTED = (r'\$?"(?:[^"\\\r\n]|\\[^\r\n])*+(?:(?<!OC=)")?'
+              r"|\$?'(?:[^'\\\r\n]|\\[^'\r\n])*+(?:(?<!OC=)'|\\'[^\r\n]*+)?"
+              r'|\\"(?:[^\\\r\n]|\\{2,}"|\\+[^\\"\r\n])*+(?:(?<!OC=)\\")?'
+              r"|\\'(?:[^\\\r\n]|\\{2,}'|\\+[^\\'\r\n])*+(?:(?<!OC=)\\')?"
+              r"|\\{2,}[\"'][^\r\n]*+")
 OC_VALUE = re.compile(r"(?i)((?<!%4[1-9A-F]|%5[0-9A]|%6[1-9A-F]|%7[0-9A])"
                       r"(?:(?<=%[0-9A-F]{2})|(?<=25[0-9A-F]{2})|(?<=\\u[0-9A-F]{4})|(?<=\\x[0-9A-F]{2})"
-                      r"|(?<!(?-i:[A-Za-z])))OC=)"
-                      r"((?:(?<=OC=)(?:" + _OC_QUOTED + r")|[^&\s\"<>])*+)")
+                      r"|(?<=5Cu[0-9A-F]{4})|(?<=5Cx[0-9A-F]{2})"
+                      r"|(?<!(?-i:[A-Za-z])))OC(?:=|%(?:25)*+3D))"
+                      r"((?:(?:(?<=OC=)|(?<=%3D)|(?<=253D)|(?<=[\"']))(?:" + _OC_QUOTED + r")"
+                      r"|\\[^\r\n]|[^&\s\"<>])*+)")
 
 
 def _key_pattern(api_key: str) -> re.Pattern | None:
