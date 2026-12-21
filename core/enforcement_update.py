@@ -1342,8 +1342,14 @@ def replay(options, target: Git, head: str, base: Index, plan: Plan, candidate: 
                 changes.append(("M", path, _rewrite(raw, ranks, bodies)))
             template = snapshots.get(date) or build.snapshots[date]
             parent = writer.commit(ref, template, parent, changes)
-    finally:
-        writer.close()
+    except BaseException:
+        # The first error is the cause. A fast-import failure that ``close`` finds now does not replace it.
+        try:
+            writer.close()
+        except EnforcementUpdateError:
+            pass
+        raise
+    writer.close()
     return parent
 
 

@@ -1118,3 +1118,54 @@ def test_fast_import_normal_close_writes_the_reference(tmp_path):
     fast.close()
     assert fast.process.returncode == 0
     assert git(repo, 'rev-parse', 'refs/heads/candidate').strip() == sha
+
+
+def track_fast_imports(monkeypatch):
+    """Record each ``FastImport`` that a run makes."""
+    writers = []
+    original = enforcement_update.FastImport.__init__
+
+    def init(self, git):
+        original(self, git)
+        writers.append(self)
+
+    monkeypatch.setattr(enforcement_update.FastImport, '__init__', init)
+    return writers
+
+
+def test_dry_run_fails_when_fast_import_is_killed_before_close(root, monkeypatch):
+    # Before #66 the dry run reported a new head that no repository holds.
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    track_fast_imports(monkeypatch)
+    original = enforcement_update.FastImport.close
+
+    def killed_close(self):
+        self.process.kill()
+        self.process.wait()
+        original(self)
+
+    monkeypatch.setattr(enforcement_update.FastImport, 'close', killed_close)
+    dry = options(root, 'laws', repo, cache, manifest)
+    dry.dry_run = True
+    before = repository_state(repo)
+    with pytest.raises(EnforcementUpdateError, match='^git fast-import failed: '):
+        update(dry)
+    assert repository_state(repo) == before
+
+
+def test_replay_error_stays_when_fast_import_also_fails(root, monkeypatch):
+    # The failure that ``close`` finds after another error does not replace that error (#66).
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
+    writers = track_fast_imports(monkeypatch)
+
+    def failing_rewrite(*args, **kwargs):
+        writers[-1].process.kill()
+        writers[-1].process.wait()
+        raise EnforcementUpdateError('A date-index body has no committed source')
+
+    monkeypatch.setattr(enforcement_update, '_rewrite', failing_rewrite)
+    with pytest.raises(EnforcementUpdateError, match='^A date-index body has no committed source$'):
+        update(options(root, 'laws', repo, cache, manifest))
+    assert writers[-1].process.returncode
