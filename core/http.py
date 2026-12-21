@@ -46,23 +46,28 @@ class _BudgetAdapter(requests.adapters.HTTPAdapter):
 # quotes runs to the line end (#74). A value that starts with an escaped quote (``\"``) runs to the
 # next escaped quote, and a run of two or more backslashes before a quote stays in the value. A
 # value that starts with two or more backslashes and a quote (``\\\"``, JSON in JSON) runs to the
-# line end (#74). The same applies to a quote right after an ``OC=`` or an encoded ``=`` in the
-# value, and to a quote right after a quote, so shell quotes joined together (``'a'"'"'b'``,
-# ``'a'\''b'``) stay one value. A quote right after an ``OC=`` in quotes opens new quotes and does
-# not close the quotes. A ``$`` before the opening quote (``$'a b'``) is part of the quotes (#74).
-# Outside quotes, a backslash keeps the next character in the value (``a\ b``, #74). Other value
-# characters, also after a closing quote, stop at ``&``, whitespace, ``"``, ``<`` and ``>``.
-# Possessive repeats keep no backtracking state for each character of a long value (#70, #74).
-_OC_QUOTED = (r'\$?"(?:[^"\\\r\n]|\\[^\r\n])*+(?:(?<!OC=)")?'
-              r"|\$?'(?:[^'\\\r\n]|\\[^'\r\n])*+(?:(?<!OC=)'|\\'[^\r\n]*+)?"
-              r'|\\"(?:[^\\\r\n]|\\{2,}"|\\+[^\\"\r\n])*+(?:(?<!OC=)\\")?'
-              r"|\\'(?:[^\\\r\n]|\\{2,}'|\\+[^\\'\r\n])*+(?:(?<!OC=)\\')?"
-              r"|\\{2,}[\"'][^\r\n]*+")
+# line end (#74). The same applies to a quote right after an ``OC=`` or an encoded ``OC%3D`` or
+# ``%253D`` in the value, and to a quote right after a quote, so shell quotes joined together
+# (``'a'"'"'b'``, ``'a'\''b'``) stay one value. In quotes, a quote or a backslash right after such
+# a name can close the quotes or open the inner value, so the value runs to the line end (#74). A ``$``
+# before the opening quote (``$'a b'``) is part of the quotes (#74). Outside quotes, a backslash
+# keeps the next character in the value (``a\ b``, #74). Other value characters, also after a
+# closing quote, stop at ``&``, whitespace, ``"``, ``<`` and ``>``. Possessive repeats keep no
+# backtracking state for each character of a long value (#70, #74).
+_NAME_BEFORE = r"(?:(?<=OC=)|(?<=OC%3D)|(?<=%253D))"
+_UNCLEAR = _NAME_BEFORE + r"(?=[\"'\\])[^\r\n]*+"
+_OC_QUOTED = "|".join([
+    r'\$?"(?:' + _UNCLEAR + r'|[^"\\\r\n]|\\[^\r\n])*+"?',
+    r"\$?'(?:" + _UNCLEAR + r"|[^'\\\r\n]|\\[^'\r\n])*+(?:'|\\'[^\r\n]*+)?",
+    r'\\"(?:' + _UNCLEAR + r'|[^\\\r\n]|\\{2,}"|\\+[^\\"\r\n])*+(?:\\")?',
+    r"\\'(?:" + _UNCLEAR + r"|[^\\\r\n]|\\{2,}'|\\+[^\\'\r\n])*+(?:\\')?",
+    r"\\{2,}[\"'][^\r\n]*+",
+])
 OC_VALUE = re.compile(r"(?i)((?<!%4[1-9A-F]|%5[0-9A]|%6[1-9A-F]|%7[0-9A])"
                       r"(?:(?<=%[0-9A-F]{2})|(?<=25[0-9A-F]{2})|(?<=\\u[0-9A-F]{4})|(?<=\\x[0-9A-F]{2})"
                       r"|(?<=5Cu[0-9A-F]{4})|(?<=5Cx[0-9A-F]{2})"
                       r"|(?<!(?-i:[A-Za-z])))OC(?:=|%(?:25)*+3D))"
-                      r"((?:(?:(?<=OC=)|(?<=%3D)|(?<=253D)|(?<=[\"']))(?:" + _OC_QUOTED + r")"
+                      r"((?:(?:" + _NAME_BEFORE + r"|(?<=[\"']))(?:" + _OC_QUOTED + r")"
                       r"|\\[^\r\n]|[^&\s\"<>])*+)")
 
 

@@ -1062,8 +1062,16 @@ def test_oc_name_boundary_in_standard_error(monkeypatch, name, hidden):
     ("fatal: LAW_OC='a\\'\\'' synthetic' next", "fatal: LAW_OC=***"),
     ("fatal: LAW_OC='a\\'\"'\"''\"'\"' synthetic' next", "fatal: LAW_OC=***"),
     ('fatal: OC%3D"synthetic value"&a=1', "fatal: OC%3D***&a=1"),
-    ("fatal: OC='x'\"oc=\"synthetic value\" next", "fatal: OC=*** next"),
-    ('fatal: OC="x oc="synthetic value" next', "fatal: OC=*** next"),
+    ("fatal: OC='x'\"oc=\"synthetic value\" next", "fatal: OC=***"),
+    ('fatal: OC="x oc="synthetic value" next', "fatal: OC=***"),
+    ("fatal: OC='abc OC='&OC=\"a' synthetic\"&a=1", "fatal: OC=***"),
+    ("fatal: LAW_OC='OC='\"'\"'\" synthetic' next", "fatal: LAW_OC=***"),
+    ('fatal: OC="x OC%3D"synthetic value" next', "fatal: OC=***"),
+    ('fatal: OC="x OC%253D"synthetic value" next', "fatal: OC=***"),
+    ('fatal: OC%253D"synthetic value"&a=1', "fatal: OC%253D***&a=1"),
+    ('fatal: OC=\\"x OC=\\"synthetic value\\" next', "fatal: OC=***"),
+    ("fatal: OC=\\'x OC=\\'synthetic value\\' next", "fatal: OC=***"),
+    ('fatal: u=\"https://x/?OC=abc253D\": reason', 'fatal: u=\"https://x/?OC=***\": reason'),
     ('fatal: DOC="synthetic value" next', 'fatal: DOC="synthetic value" next'),
     ('fatal: u%44OC="synthetic value" next', 'fatal: u%44OC="synthetic value" next')])
 def test_quoted_oc_value_in_standard_error(monkeypatch, text, expected):

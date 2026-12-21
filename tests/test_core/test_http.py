@@ -482,8 +482,8 @@ def test_empty_oc_value_shows_a_mask(monkeypatch, caplog):
 # to the next escaped quote. A quote right after a second ``OC=`` in the value also starts quotes
 # (#70). Shell quotes joined together, ``$'...'``, a backslash before a space and JSON in JSON come
 # from shell and JSON encoders, and requests encodes a URL inside a URL with ``%3D``. ``\'`` in
-# single quotes can end shell quotes, so that value runs to the line end. A quote right after an
-# ``OC=`` in quotes opens new quotes (#74).
+# single quotes can end shell quotes, so that value runs to the line end. In quotes, a quote right
+# after ``OC=``, ``OC%3D`` or ``%253D`` is not clear, so that value also runs to the line end (#74).
 OC_QUOTED = [
     ('run LAW_OC="synthetic value" next', "run LAW_OC=*** next"),
     ("run ?OC='synthetic value' next", "run ?OC=*** next"),
@@ -514,8 +514,16 @@ OC_QUOTED = [
     ("run LAW_OC='a\\'\\'' synthetic' next", "run LAW_OC=***"),
     ("run LAW_OC='a\\'\"'\"''\"'\"' synthetic' next", "run LAW_OC=***"),
     ('run OC%3D"synthetic value"&a=1', "run OC%3D***&a=1"),
-    ("run OC='x'\"oc=\"synthetic value\" next", "run OC=*** next"),
-    ('run OC="x oc="synthetic value" next', "run OC=*** next"),
+    ("run OC='x'\"oc=\"synthetic value\" next", "run OC=***"),
+    ('run OC="x oc="synthetic value" next', "run OC=***"),
+    ("run OC='abc OC='&OC=\"a' synthetic\"&a=1", "run OC=***"),
+    ("run LAW_OC='OC='\"'\"'\" synthetic' next", "run LAW_OC=***"),
+    ('run OC="x OC%3D"synthetic value" next', "run OC=***"),
+    ('run OC="x OC%253D"synthetic value" next', "run OC=***"),
+    ('run OC%253D"synthetic value"&a=1', "run OC%253D***&a=1"),
+    ('run OC=\\"x OC=\\"synthetic value\\" next', "run OC=***"),
+    ("run OC=\\'x OC=\\'synthetic value\\' next", "run OC=***"),
+    ('run u=\"https://x/?OC=abc253D\": reason', 'run u=\"https://x/?OC=***\": reason'),
     ('run DOC="synthetic value" next', 'run DOC="synthetic value" next'),
     ('run u%44OC="synthetic value" next', 'run u%44OC="synthetic value" next'),
 ]
