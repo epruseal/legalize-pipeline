@@ -1286,21 +1286,23 @@ class FastImport:
         """End the stream and raise when fast-import fails.
 
         A process that ended before this call, for example after a kill, still has its exit code
-        checked. After ``abort`` or an earlier ``close``, only the reader is closed, so the error of
-        ``commit`` is not replaced.
+        checked. After ``abort`` or an earlier ``close``, only the pipes that are still open are closed,
+        so the error of ``commit`` is not replaced. Every pipe is closed when this returns or raises (#90).
         """
         if self.ended:
-            self.reader.close()
+            self._close_pipes()
             return
         self.ended = True
         try:
-            if self.process.poll() is None:
-                self.process.stdin.write(b"done\n")
-        except BrokenPipeError:
-            pass
-        self._close_input()
-        error = self.process.stderr.read()
-        self.reader.close()
+            try:
+                if self.process.poll() is None:
+                    self.process.stdin.write(b"done\n")
+            except BrokenPipeError:
+                pass
+            self._close_input()
+            error = self.process.stderr.read()
+        finally:
+            self._close_pipes()  # also when Ctrl-C ends the write or the read
         returncode = self.process.wait()
         if returncode:
             raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: "
@@ -1312,6 +1314,18 @@ class FastImport:
             self.process.stdin.close()
         except BrokenPipeError:
             pass
+
+    def _close_pipes(self) -> None:
+        """Close the standard error, the response stream and the input. A closed file stays closed.
+
+        The input closes last because its flush can block on a full pipe while the process runs.
+
+        ``abort`` leaves the standard error and the response stream open. A second interrupt during its
+        kill can also leave the input open. This step closes them.
+        """
+        self.process.stderr.close()
+        self.reader.close()
+        self._close_input()
 
 
 def _rewrite(raw: bytes, ranks: dict, bodies: dict) -> bytes:

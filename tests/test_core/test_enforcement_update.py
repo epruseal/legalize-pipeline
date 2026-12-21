@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+import warnings
 from types import SimpleNamespace
 
 import pytest
@@ -1195,7 +1196,7 @@ def test_fast_import_that_failed_before_close_keeps_both_ends(tmp_path, monkeypa
     text = str(error.value)
     assert 'fatal: first cause https://***@example.com' in text and text.endswith('last line\n')
     assert 't0ken' not in text and len(text) < 100 + BOUND
-    fast.close()  # a second close only closes the reader
+    fast.close()  # a second close only closes the pipes that are still open
 
 
 def real_fast_import(tmp_path):
@@ -1246,11 +1247,16 @@ def track_fast_imports(monkeypatch):
     return writers
 
 
+def pipes_closed(fast):
+    """Return whether the input, the standard error and the response stream of ``fast`` are closed."""
+    return fast.reader.closed and fast.process.stdin.closed and fast.process.stderr.closed
+
+
 def test_dry_run_fails_when_fast_import_is_killed_before_close(root, monkeypatch):
     # Before #66 the dry run reported a new head that no repository holds.
     repo, manifest, cache = baseline(root, 'laws', LAWS)
     add(cache, 'laws', LAW_CASES['insert_before_future_commit'])
-    track_fast_imports(monkeypatch)
+    writers = track_fast_imports(monkeypatch)
     original = enforcement_update.FastImport.close
 
     def killed_close(self):
@@ -1265,6 +1271,7 @@ def test_dry_run_fails_when_fast_import_is_killed_before_close(root, monkeypatch
     with pytest.raises(EnforcementUpdateError, match=r'^git fast-import failed \(signal SIGKILL\): '):
         update(dry)
     assert repository_state(repo) == before
+    assert all(pipes_closed(writer) for writer in writers)
 
 
 def test_replay_error_stays_when_fast_import_also_fails(root, monkeypatch):
@@ -1282,6 +1289,7 @@ def test_replay_error_stays_when_fast_import_also_fails(root, monkeypatch):
     with pytest.raises(EnforcementUpdateError, match='^A date-index body has no committed source$'):
         update(options(root, 'laws', repo, cache, manifest))
     assert writers[-1].process.returncode
+    assert pipes_closed(writers[-1])  # the ``close`` after the error still ends every pipe (#90)
 
 
 def test_exit_status_names_the_code_or_the_signal():
@@ -1302,6 +1310,7 @@ def test_fast_import_that_a_signal_ends_before_its_answer_shows_the_signal(tmp_p
     fast = fake_fast_import(tmp_path, monkeypatch, 'kill -KILL $$\n')
     with pytest.raises(EnforcementUpdateError, match=r'^git fast-import did not return a commit \(signal SIGKILL\): $'):
         fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+    fast.close()
 
 
 def test_fast_import_that_closes_its_answer_before_its_exit_shows_the_signal(tmp_path, monkeypatch):
@@ -1311,6 +1320,7 @@ def test_fast_import_that_closes_its_answer_before_its_exit_shows_the_signal(tmp
                             '/bin/bash')
     with pytest.raises(EnforcementUpdateError, match=r'^git fast-import did not return a commit \(signal SIGKILL\): $'):
         fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+    fast.close()
 
 
 def test_fast_import_that_this_run_kills_shows_no_status(tmp_path, monkeypatch):
@@ -1320,6 +1330,7 @@ def test_fast_import_that_this_run_kills_shows_no_status(tmp_path, monkeypatch):
     with pytest.raises(EnforcementUpdateError, match='^git fast-import did not return a commit: $'):
         fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
     assert fast.process.returncode == -signal.SIGKILL
+    fast.close()
 
 
 def test_interrupt_during_the_exit_wait_kills_and_reaps_the_process(tmp_path, monkeypatch):
@@ -1336,6 +1347,7 @@ def test_interrupt_during_the_exit_wait_kills_and_reaps_the_process(tmp_path, mo
     with pytest.raises(KeyboardInterrupt):
         fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
     assert fast.process.returncode == -signal.SIGKILL  # killed and reaped, so no zombie stays
+    fast.close()
 
 
 @pytest.mark.parametrize('interrupt', [False, True])
@@ -1385,6 +1397,80 @@ def test_fast_import_close_closes_the_input_when_the_last_write_fails(tmp_path, 
     with pytest.raises(EnforcementUpdateError, match=r'^git fast-import failed \(exit code 1\): $'):
         fast.close()
     assert stdin.closed
+
+
+def interrupt_exit_wait(fast, patch, again=False):
+    """Make the exit wait of ``abort`` raise ``KeyboardInterrupt``, as Ctrl-C does (#68).
+
+    With ``again``, the wait after the kill is interrupted too, as a second Ctrl-C does.
+    """
+    original = fast.process.wait
+
+    def interrupted_wait(timeout=None):
+        if timeout or again:
+            raise KeyboardInterrupt
+        return original(timeout)
+
+    patch.setattr(fast.process, 'wait', interrupted_wait)
+
+
+@pytest.mark.parametrize('case', ['normal', 'failed_close', 'no_commit', 'interrupt', 'second_interrupt'])
+def test_fast_import_close_leaves_no_open_pipe(tmp_path, monkeypatch, case):
+    # ``close`` ends every pipe of the process on each path, so the cleanup of the object does not
+    # warn about an unclosed file in development mode (#90).
+    if case == 'normal':
+        _, fast, parent = real_fast_import(tmp_path)
+        fast.commit('refs/heads/candidate', COMMIT, parent, [('M', 'a.txt', b'a\n')])
+        fast.close()
+    elif case == 'failed_close':
+        fast = fake_fast_import(tmp_path, monkeypatch, 'cat >/dev/null\n' + LONG)
+        with pytest.raises(EnforcementUpdateError, match=r'^git fast-import failed \(exit code 1\): fatal'):
+            fast.close()
+    else:
+        fast = fake_fast_import(tmp_path, monkeypatch, LONG if case == 'no_commit' else 'exit 1\n')
+        with monkeypatch.context() as patch:
+            if case != 'no_commit':
+                assert fast.process.wait() == 1
+                # A second interrupt ends ``abort`` before it closes the input, so ``close`` closes it.
+                interrupt_exit_wait(fast, patch, again=case == 'second_interrupt')
+                with pytest.raises(KeyboardInterrupt):
+                    fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+            else:
+                with pytest.raises(EnforcementUpdateError, match=r'^git fast-import did not return a commit \('):
+                    fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+        fast.close()
+    process = fast.process
+    assert pipes_closed(fast)
+    fast.close()  # a later close changes nothing
+    gc.collect()  # objects of earlier tests do not count
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always', ResourceWarning)
+        del fast, process
+        gc.collect()
+    assert [str(warning.message) for warning in caught if warning.category is ResourceWarning] == []
+
+
+@pytest.mark.parametrize('step', ['write', 'read'])
+def test_interrupt_inside_close_still_closes_the_pipes(tmp_path, monkeypatch, step):
+    # Ctrl-C can come while ``close`` writes the end of the stream or waits for the standard error of a
+    # running process. The interrupt goes on as before, and the pipes still close.
+    fast = fake_fast_import(tmp_path, monkeypatch, 'exec sleep 30\n')
+    name = 'stdin' if step == 'write' else 'stderr'
+    real = getattr(fast.process, name)
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    stand_in = SimpleNamespace(write=interrupt, read=interrupt, close=real.close)
+    monkeypatch.setattr(fast.process, name, stand_in)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            fast.close()
+        monkeypatch.setattr(fast.process, name, real)
+        assert pipes_closed(fast)
+    finally:
+        fast.process.kill()
+        fast.process.wait()
 
 
 @pytest.mark.parametrize('script, expected', [
