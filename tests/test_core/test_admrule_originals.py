@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -500,6 +501,55 @@ def test_lost_prepare_report_sends_no_commit(root, corpus, monkeypatch):
     assert refs(repo) == references
     assert pack_files(repo) == files_before
     monkeypatch.undo()
+    retry_and_compare(root, corpus, repo, cache, sources)
+
+
+@pytest.mark.parametrize('corpus', ['laws', CORPUS])
+def test_git_start_failure_removes_the_pack_files(root, corpus, monkeypatch):
+    repo, cache, sources = corpus_case(root, corpus)
+    references, files_before = refs(repo), pack_files(repo)
+    popen = subprocess.Popen
+
+    def missing(args, *rest, **kwargs):
+        if list(args) == ['git', 'update-ref', '--stdin']:
+            raise FileNotFoundError('injected')
+        return popen(args, *rest, **kwargs)
+
+    monkeypatch.setattr(enforcement_update.subprocess, 'Popen', missing)
+    with pytest.raises(EnforcementUpdateError, match='(?s)cannot start git.*pack files of this run are removed'):
+        update(options(root, corpus, repo, cache))
+    assert refs(repo) == references
+    assert pack_files(repo) == files_before
+    monkeypatch.undo()
+    retry_and_compare(root, corpus, repo, cache, sources)
+
+
+@pytest.mark.parametrize('corpus', ['laws', CORPUS])
+def test_long_hook_message_does_not_stop_the_transaction(root, corpus):
+    # A reference-transaction hook writes 1 MiB to standard error and refuses the prepare stage.
+    # Git must not wait on a full pipe: the run ends, keeps every reference and removes its files.
+    repo, cache, sources = corpus_case(root, corpus)
+    hook = repo / 'hooks' / 'reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text('#!/bin/sh\nif [ "$1" = prepared ]; then\n'
+                    '  head -c 1048576 /dev/zero | tr "\\000" x >&2\n  exit 1\nfi\nexit 0\n')
+    hook.chmod(0o755)
+    references, files_before = refs(repo), pack_files(repo)
+
+    def stuck(*args):
+        raise TimeoutError('the reference transaction waits')
+
+    previous = signal.signal(signal.SIGALRM, stuck)
+    signal.alarm(120)
+    try:
+        with pytest.raises(EnforcementUpdateError, match='(?s)xxxx.*pack files of this run are removed'):
+            update(options(root, corpus, repo, cache))
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    assert refs(repo) == references
+    assert pack_files(repo) == files_before
+    hook.unlink()
     retry_and_compare(root, corpus, repo, cache, sources)
 
 

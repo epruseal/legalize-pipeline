@@ -1432,26 +1432,37 @@ def _transaction(target: Git, commands: list[str]) -> tuple[bool, bool, str]:
     The commit goes to Git only after Git reports "prepare: ok". When this run never sends the
     commit, Git aborts the transaction at the end of its input, so no reference changes, even when
     a report is lost. After the commit is sent, a failure is ambiguous: the commit can have changed
-    some or all references.
+    some or all references. Git 2.33.1 or later flushes each report; an older Git can wait here.
     """
+    # Standard error goes to a file, so a long hook message cannot fill a pipe and stop Git.
     # Unbuffered pipes: ``readline`` takes no byte past its line, so ``communicate`` reads the rest.
-    process = subprocess.Popen(["git", "update-ref", "--stdin"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, env=target.env, cwd=target.git_dir, bufsize=0)
-    assert process.stdin is not None and process.stdout is not None
-    commit_sent = False
+    errors = None
     try:
-        _write_all(process.stdin, ("start\n" + "\n".join(commands) + "\nprepare\n").encode())
-        for line in iter(process.stdout.readline, b""):
-            if line == b"prepare: ok\n":
-                commit_sent = True
-                _write_all(process.stdin, b"commit\n")
-                break
-    except BrokenPipeError:
-        pass
-    # The end of the input aborts a transaction that did not get the commit.
-    out, error = process.communicate()
+        errors = tempfile.TemporaryFile()
+        process = subprocess.Popen(["git", "update-ref", "--stdin"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=errors, env=target.env, cwd=target.git_dir, bufsize=0)
+    except OSError as exc:
+        if errors is not None:
+            errors.close()
+        return False, False, f"cannot start git: {exc}"
+    with errors:
+        assert process.stdin is not None and process.stdout is not None
+        commit_sent = False
+        try:
+            _write_all(process.stdin, ("start\n" + "\n".join(commands) + "\nprepare\n").encode())
+            for line in iter(process.stdout.readline, b""):
+                if line == b"prepare: ok\n":
+                    commit_sent = True
+                    _write_all(process.stdin, b"commit\n")
+                    break
+        except BrokenPipeError:
+            pass
+        # The end of the input aborts a transaction that did not get the commit.
+        out, _ = process.communicate()
+        errors.seek(max(0, errors.seek(0, os.SEEK_END) - 300))
+        error = errors.read().decode(errors="replace")
     committed = commit_sent and process.returncode == 0 and b"commit: ok" in out.splitlines()
-    return committed, commit_sent, error.decode(errors="replace")[-300:]
+    return committed, commit_sent, error
 
 
 def _publish(target: Git, candidate: Git, old_head: str, new_head: str, old_state: str | None, state: dict) -> None:
