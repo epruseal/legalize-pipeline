@@ -1843,7 +1843,9 @@ def _update_in(options, run_dir: Path, target: Git, head: str, state_sha: str | 
         stats["checked_attachment_identities"] = len(signatures)
         attached.verified.update(signatures)
     candidate_dir = run_dir / "candidate.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(candidate_dir)], check=True, capture_output=True)
+    # A failure refuses with the exit status and the standard error excerpt of ``Git.run`` (#78).
+    # Git runs in ``run_dir``, so the path is absolute: Python 3.11 ``mkdtemp`` keeps a relative work folder relative.
+    Git(run_dir).run("init", "-q", "--bare", str(candidate_dir.absolute()))
     (candidate_dir / "objects" / "info" / "alternates").write_text(
         str((target.git_dir / "objects").resolve()) + "\n")
     candidate = Git(candidate_dir)
