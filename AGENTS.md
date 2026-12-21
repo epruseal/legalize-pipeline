@@ -4,7 +4,9 @@
 
 - **GitHub**: `legalize-kr/legalize-pipeline`
 - **기본 브랜치**: `main`
-- **Python**: 3.12+ (type hints: `str | None`, `list[str]`)
+- **Python**: 3.11+ (type hints: `str | None`, `list[str]`)
+  - 하한은 3.11입니다. `core/http.py`가 정규식 possessive 반복(`*+`)과 `BaseExceptionGroup`을 씁니다.
+  - `.github/workflows/ci.yml`의 `python-version`, `pyrightconfig.json`의 `pythonVersion`, `README.md`도 같은 값을 적습니다. `tests/test_python_version.py`가 이 일치를 확인합니다.
 - **의존성**: `requests`, `pyyaml`, `python-dotenv`
 
 ### 관련 저장소
