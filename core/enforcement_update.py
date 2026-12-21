@@ -1218,13 +1218,23 @@ class FastImport:
     """Write commits with git fast-import and read their object names."""
 
     def __init__(self, git: Git):
+        """Start the process.
+
+        When the start fails, for example because ``git`` cannot run or Ctrl-C comes, both ends of the
+        response stream close and the original exception goes on. The caller has no object to close (#92).
+        """
         read, write = os.pipe()
         self.reader = os.fdopen(read, "rb")
-        self.process = subprocess.Popen(
-            ["git", "fast-import", "--quiet", "--done", f"--cat-blob-fd={write}"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            env=git.env, cwd=git.git_dir, pass_fds=(write,))
-        os.close(write)
+        try:
+            self.process = subprocess.Popen(
+                ["git", "fast-import", "--quiet", "--done", f"--cat-blob-fd={write}"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                env=git.env, cwd=git.git_dir, pass_fds=(write,))
+        except BaseException:
+            self.reader.close()
+            raise
+        finally:
+            os.close(write)  # only the process uses this end
         self.mark = 0
         self.error = ""  # set by ``abort``: the exit status when the process ended by itself, and the excerpt
         self.ended = False  # ``abort`` or ``close`` already ended the process
