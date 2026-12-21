@@ -529,14 +529,18 @@ def test_git_start_failure_removes_the_pack_files(root, corpus, monkeypatch):
 
 
 @pytest.mark.parametrize('corpus', ['laws', CORPUS])
-def test_long_hook_message_does_not_stop_the_transaction(root, corpus):
+def test_long_hook_message_does_not_stop_the_transaction(root, corpus, monkeypatch):
     # A reference-transaction hook writes 1 MiB to standard error and refuses the prepare stage.
     # Git must not wait on a full pipe: the run ends, keeps every reference and removes its files.
+    # The message keeps the first cause and the last line, and hides the URL credentials (#63).
+    # No API key from the environment may change the expected text.
+    monkeypatch.setattr(enforcement_update.config, 'LAW_API_KEY', '')
     repo, cache, sources = corpus_case(root, corpus)
     hook = repo / 'hooks' / 'reference-transaction'
     hook.parent.mkdir(exist_ok=True)
     hook.write_text('#!/bin/sh\nif [ "$1" = prepared ]; then\n'
-                    '  head -c 1048576 /dev/zero | tr "\\000" x >&2\n  exit 1\nfi\nexit 0\n')
+                    '  echo "first cause: https://user:t0ken@example.com/r.git refused" >&2\n'
+                    '  head -c 1048576 /dev/zero | tr "\\000" x >&2\n  printf "\\nlast line\\n" >&2\n  exit 1\nfi\nexit 0\n')
     hook.chmod(0o755)
     references, files_before = refs(repo), pack_files(repo)
 
@@ -546,11 +550,14 @@ def test_long_hook_message_does_not_stop_the_transaction(root, corpus):
     previous = signal.signal(signal.SIGALRM, stuck)
     signal.alarm(120)
     try:
-        with pytest.raises(EnforcementUpdateError, match='(?s)xxxx.*pack files of this run are removed'):
+        with pytest.raises(EnforcementUpdateError, match='(?s)reference transaction failed.*pack files of this run are removed') as error:
             update(options(root, corpus, repo, cache))
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+    text = str(error.value)
+    assert 'first cause: https://***@example.com/r.git refused' in text and 'last line' in text
+    assert 't0ken' not in text and len(text) < 1000
     assert refs(repo) == references
     assert pack_files(repo) == files_before
     hook.unlink()
