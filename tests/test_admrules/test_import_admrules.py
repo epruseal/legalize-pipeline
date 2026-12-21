@@ -315,9 +315,35 @@ def test_import_from_cache_commits_repeal_deletion(tmp_path, monkeypatch):
     assert deleted == [("행정안전부/소방청/고시/소방 고시/본문.md", "222")]
 
 
+# The measured import runs in a new interpreter. In the pytest process, earlier tests leave entries in
+# process-wide tables, such as the front matter parse cache and the interned strings. When this import
+# adds entries across a table growth, the new table (about 1.9 MB) falls inside the measured window (#86).
+_MEASURED_IMPORT = """
+import json, sys, tracemalloc
+from pathlib import Path
+# The parent's import path, so -I keeps dependencies from PYTHONPATH or the user site.
+sys.path[:0] = json.loads(sys.argv[1])
+from admrules import cache, import_admrules
+# The first detail read imports this module. Load it before the measured window.
+from admrules import source_run
+cache.CACHE_DIR = Path(sys.argv[2])
+serials = json.loads(sys.argv[4])
+tracemalloc.start()
+try:
+    stats = import_admrules.import_from_cache(Path(sys.argv[3]), serials=serials)
+    _, peak = tracemalloc.get_traced_memory()
+finally:
+    tracemalloc.stop()
+print(json.dumps({"stats": stats, "peak": peak}))
+"""
+
+
 def test_import_from_cache_holds_one_detail_body_at_a_time(tmp_path, monkeypatch):
     """A daily update reads every published serial. Its memory must not grow with their bodies."""
-    import tracemalloc
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
 
     from admrules import cache
     from tests.test_admrules.test_snapshot import detail
@@ -328,15 +354,17 @@ def test_import_from_cache_holds_one_detail_body_at_a_time(tmp_path, monkeypatch
     for serial in serials:
         cache.put_detail(serial, detail(serial, issue=f"202401{int(serial):02d}").replace(
             f"제1조 본문 {serial}".encode(), body))
-    tracemalloc.start()
-    try:
-        stats = import_admrules.import_from_cache(tmp_path / "out", serials=serials)
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", _MEASURED_IMPORT, json.dumps([str(root), *sys.path]), str(cache.CACHE_DIR),
+         str(tmp_path / "out"), json.dumps(serials)],
+        capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stderr
+    measured = json.loads(result.stdout.splitlines()[-1])
+    stats, peak = measured["stats"], measured["peak"]
     assert stats["written"] == len(serials) and stats["errors"] == 0
     # All bodies together take more than 40 x 300 KB. A few bodies at a time stay far below it.
-    assert peak < 10 * len(body)
+    assert peak < 10 * len(body), peak
     assert not list(tmp_path.glob(".admrule-import-*"))
 
 
