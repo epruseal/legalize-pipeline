@@ -137,7 +137,9 @@ def _edge_line(text: str, start: bool) -> str:
 
 
 def _stderr_excerpt(handle) -> str:
-    """Return the start and the end of Git standard error in ``handle``, a binary file, with secrets hidden.
+    """Return the start and the end of a standard error in ``handle``, a binary file, with secrets hidden.
+
+    The standard error comes from Git or from the compiler.
 
     The text is redacted before it is cut. A long file is read only in a window at each end, and each
     window has a margin past the kept part, so the length of the result and the memory that this
@@ -502,7 +504,7 @@ def _anchor(options, base: "Index") -> dict:
 
     ``_update_in`` checks every published source against its ``copy_id`` before any compiler
     run. The compiler parsed this file in the baseline build, so the run succeeds unless another
-    input fails. Thus the exit code alone decides, and no diagnostic text is read. A published
+    input fails. Thus the exit code alone decides. The diagnostic text only goes into the message. A published
     source parses alone too, so a same-name copy of the anchor is not needed.
     """
     for name in sorted(base.sources):
@@ -519,7 +521,7 @@ def _check_history(options, base: "Index", root: Path) -> None:
     try:
         compile_subset(options, _anchor(options, base), root)
     except EnforcementUpdateError as exc:
-        raise EnforcementUpdateError("The compiler refuses the law history cache") from exc
+        raise EnforcementUpdateError(f"The compiler refuses the law history cache: {exc}") from exc
 
 
 def _check_published(options, base: "Index", history: set, attached: set, changed: set, root: Path) -> None:
@@ -817,7 +819,11 @@ def _subset_cache(corpus: str, cache: Path, sources: dict, root: Path) -> Path:
 
 
 def compile_subset(options, sources: dict, root: Path) -> Build:
-    """Run the compiler on a subset cache. Any nonzero exit code refuses the update."""
+    """Run the compiler on a subset cache. Any nonzero exit code refuses the update.
+
+    The refusal names the exit status and an excerpt of the compiler standard error with secrets
+    hidden, because the run folder with ``compiler.stderr`` is removed after a refusal.
+    """
     subset = _subset_cache(options.corpus, options.cache, sources, root)
     output, manifest = root / "out.git", root / "manifest.json"
     command = [str(options.compiler), str(subset), "-o", str(output), "--manifest", str(manifest),
@@ -829,7 +835,8 @@ def compile_subset(options, sources: dict, root: Path) -> Build:
     result = subprocess.run(command, capture_output=True)
     (root / "compiler.stderr").write_bytes(result.stderr)
     if result.returncode:
-        raise EnforcementUpdateError("Compiler subset build failed")
+        raise EnforcementUpdateError(f"Compiler subset build failed{_exit_status(result.returncode)}: "
+                                     + _stderr_excerpt(io.BytesIO(result.stderr)))
     git = Git(output)
     head = git.ref(MAIN)
     if head is None:

@@ -363,7 +363,7 @@ def compare(root, repo, cache, corpus, case):
     assert entry['repository_unchanged']
     assert full.returncode != 0 or entry['policy_refusal']
     # Inside the domain, a refusal comes from a compiler run or a policy, never from the domain check.
-    assert (message in COMPILER_REFUSALS or message in (ORDER_POLICY, NESTING_POLICY, SINGLE_COPY_POLICY, *EVENT_POLICY)
+    assert (message.startswith(COMPILER_REFUSALS) or message in (ORDER_POLICY, NESTING_POLICY, SINGLE_COPY_POLICY, *EVENT_POLICY)
             or any(text in message for text in POLICY) or any(message.startswith(text) for text in INVARIANT))
     assert not list((root / 'work').glob('run-*'))
     return entry
