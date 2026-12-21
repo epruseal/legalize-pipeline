@@ -4,7 +4,10 @@
 
 - **GitHub**: `legalize-kr/legalize-pipeline`
 - **기본 브랜치**: `main`
-- **Python**: 3.12+ (type hints: `str | None`, `list[str]`)
+- **Python**: 3.11.5+ (type hints: `str | None`, `list[str]`)
+  - 하한은 3.11입니다. `core/http.py`가 정규식 possessive 반복(`*+`)과 `BaseExceptionGroup`을 씁니다.
+  - 패치 하한은 3.11.5입니다. 3.11.4 이하는 possessive 반복 결함(CPython gh-100061, gh-106052, 3.11.5에서 수정) 때문에 `tests/test_core/test_http.py`가 실패하고 멈춥니다.
+  - `README.md`도 같은 최소 버전을 적습니다. `.github/workflows/ci.yml`의 `python-version`과 `pyrightconfig.json`의 `pythonVersion`은 마이너 버전 `3.11`을 적습니다. CI는 3.11의 최신 패치판을 씁니다. `tests/test_python_version.py`가 이 일치를 확인합니다.
 - **의존성**: `requests`, `pyyaml`, `python-dotenv`
 
 ### 관련 저장소
