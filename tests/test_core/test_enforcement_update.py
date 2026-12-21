@@ -1011,6 +1011,9 @@ def test_rules_do_not_break_each_other(monkeypatch):
     ('\u00b2OC=', True), ('\ud55cOC=', True), ('\u017fOC=', True),
     ('u%26OC=', True), ('u%3FOC=', True), ('u%3fOC=', True), ('u%5FOC=', True),
     ('u%40OC=', True), ('u%5BOC=', True), ('u%60OC=', True), ('u%7bOC=', True),
+    ('u%253FOC=', True), ('u%25253fOC=', True), ('u\\u003FOC=', True), ('u\\\\u003fOC=', True),
+    ('u\\x3fOC=', True), ('u\\uD55COC=', True), ('u%2544OC=', True), ('u\\u0044OC=', True),
+    ('u%254AOC=', True), ('u\\x4aOC=', True),
     ('DOC=', False), ('xOC=', False), ('kordoc=', False),
     ('u%44OC=', False), ('u%4cOC=', False), ('u%64OC=', False),
     ('u%41OC=', False), ('u%5AOC=', False), ('u%61OC=', False), ('u%7aOC=', False)])
@@ -1022,6 +1025,33 @@ def test_oc_name_boundary_in_standard_error(monkeypatch, name, hidden):
     # The same line after a long run takes the path that reads two windows.
     text = excerpt(filler(400_000) + line.encode())
     assert text.endswith(expected) and ('synthetic-value' in text) is not hidden
+
+
+# Quoted OC values use the rule of ``core.http`` (#70). See ``OC_QUOTED`` in ``test_http.py``.
+@pytest.mark.parametrize('text, expected', [
+    ('fatal: LAW_OC="synthetic value" next', 'fatal: LAW_OC=*** next'),
+    ("fatal: ?OC='synthetic value' next", 'fatal: ?OC=*** next'),
+    ("fatal: ?OC='synthetic value'tail&a=1", 'fatal: ?OC=***&a=1'),
+    ('fatal: OC=\\"synthetic value\\" next', 'fatal: OC=*** next'),
+    ("fatal: OC=\\'synthetic value\\' next", 'fatal: OC=*** next'),
+    ('fatal: OC=\\"a\\\\\\"synthetic value\\" next', 'fatal: OC=*** next'),
+    ('fatal: OC=\\"first\\"&OC="synthetic value"&a=1', 'fatal: OC=***&OC=***&a=1'),
+    ("fatal: OC=\\'first\\' OC='synthetic value'&a=1", 'fatal: OC=*** OC=***&a=1'),
+    ('fatal: OC="synthetic value&a=1', 'fatal: OC=***'),
+    ('fatal: OC="a\\" synthetic value"&a=1', 'fatal: OC=***&a=1'),
+    ('fatal: OC=first%2526OC="synthetic value"&a=1', 'fatal: OC=***&a=1'),
+    ("fatal: OC=first\\u0026OC='synthetic value'&a=1", 'fatal: OC=***&a=1'),
+    ("fatal: OC='a\\' synthetic value'&a=1", 'fatal: OC=***&a=1'),
+    ("fatal: OC='synthetic value&a=1", 'fatal: OC=***'),
+    ('fatal: OC=first%2526oc="synthetic value"&a=1', 'fatal: OC=***&a=1'),
+    ('fatal: DOC="synthetic value" next', 'fatal: DOC="synthetic value" next'),
+    ('fatal: u%44OC="synthetic value" next', 'fatal: u%44OC="synthetic value" next')])
+def test_quoted_oc_value_in_standard_error(monkeypatch, text, expected):
+    monkeypatch.setattr(config, 'LAW_API_KEY', 'other-key')
+    assert excerpt(f'{text}\n'.encode()) == f'{expected}\n'
+    # The same line after a long run takes the path that reads two windows.
+    result = excerpt(filler(400_000) + f'{text}\n'.encode())
+    assert result.endswith(f'{expected}\n') and ('synthetic' in result) is (expected == text)
 
 
 def test_redaction_failure_withholds_standard_error(monkeypatch):
