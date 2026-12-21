@@ -1263,7 +1263,8 @@ class FastImport:
         """Stop the process. Its exit status goes into ``error`` only when it ended by itself.
 
         A process that is still running after ``grace`` seconds is killed and reaped, also when an
-        interrupt ends the wait. That kill is not a cause, so the message does not show it.
+        interrupt ends the wait. That kill is not a cause, so the message does not show it. The input
+        is closed on both paths, so bytes that a failed write left do not go out at object cleanup.
         """
         self.ended = True
         ended_by_itself = False
@@ -1276,6 +1277,7 @@ class FastImport:
             if not ended_by_itself:
                 self.process.kill()
                 self.process.wait()  # an interrupt must not leave the killed process unreaped
+            self._close_input()
         returncode = self.process.wait()
         status = _exit_status(returncode) if ended_by_itself else ""
         self.error = status + ": " + _stderr_excerpt(io.BytesIO(self.process.stderr.read()))
@@ -1294,15 +1296,22 @@ class FastImport:
         try:
             if self.process.poll() is None:
                 self.process.stdin.write(b"done\n")
-            self.process.stdin.close()
         except BrokenPipeError:
             pass
+        self._close_input()
         error = self.process.stderr.read()
         self.reader.close()
         returncode = self.process.wait()
         if returncode:
             raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: "
                                          + _stderr_excerpt(io.BytesIO(error)))
+
+    def _close_input(self) -> None:
+        """Close the input. A flush to an ended process fails, but the descriptor still closes (#79)."""
+        try:
+            self.process.stdin.close()
+        except BrokenPipeError:
+            pass
 
 
 def _rewrite(raw: bytes, ranks: dict, bodies: dict) -> bytes:
