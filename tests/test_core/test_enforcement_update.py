@@ -5,9 +5,9 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import socket
 import subprocess
+import time
 
 import pytest
 
@@ -988,18 +988,12 @@ def test_url_after_a_word_character_is_hidden(monkeypatch):
 
 
 def test_long_run_of_scheme_characters_takes_linear_time(api_key):
-    # ``\b`` before the scheme made this input take minutes; the hook test allows the same time.
-    def stuck(*args):
-        raise TimeoutError('redaction takes too long')
-
-    previous = signal.signal(signal.SIGALRM, stuck)
-    signal.alarm(20)
-    try:
-        for data in (b'a.' * 66_000, b'a.' * 400_000, b'x-' * 66_000 + b'https://user:t0ken@h'):
-            assert 't0ken' not in excerpt(data)
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
+    # ``\b`` before the scheme made each input take many seconds. The helper catches every error,
+    # so an alarm cannot stop it; the test measures the time instead.
+    for data in (b'a.' * 66_000, b'a.' * 400_000, b'x-' * 66_000 + b' https://user:t0ken@h'):
+        started = time.monotonic()
+        text = excerpt(data)
+        assert time.monotonic() - started < 5 and 'withheld' not in text and 't0ken' not in text
 
 
 def test_rules_do_not_break_each_other(monkeypatch):
