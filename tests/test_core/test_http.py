@@ -436,7 +436,8 @@ OC_HIDDEN = ["?OC=", "&oC=", "LAW_OC=", "law_oc=", "_OC=", "1OC=", "\u00b2OC=", 
              "u%7bOC=", "u%253FOC=", "u%25253fOC=", "u\\u003FOC=", "u\\\\u003fOC=", "u\\x3fOC=",
              "u\\uD55COC=", "u%2544OC=", "u\\u0044OC=", "u%254AOC=", "u\\x4aOC=",
              "u%5Cu003FOC=", "u%255cu003fOC=", "u%5Cx3fOC=", "u%5Cu0044OC=", "OC%3D", "oc%3d", "?OC%253D",
-             "u%3FOC%3D", "u%253FOC%253D", "LAW_OC%3D", "u%5Cu003FOC%3D", "u5Cx3FOC="]
+             "u%3FOC%3D", "u%253FOC%253D", "LAW_OC%3D", "u%5Cu003FOC%3D", "u5Cx3FOC=",
+             "u=OC%25253D"]
 OC_SHOWN = ["DOC=", "xOC=", "kordoc=", "u%44OC=", "u%4cOC=", "u%64OC=", "u%41OC=", "u%5AOC=",
             "u%61OC=", "u%7aOC=", "DOC%3D", "kordoc%3D", "u%44OC%3D"]
 
@@ -515,6 +516,15 @@ OC_QUOTED = [
     ("run LAW_OC='a\\'\"'\"''\"'\"' synthetic' next", "run LAW_OC=***"),
     ('run OC%3D"synthetic value"&a=1', "run OC%3D***&a=1"),
     ("run OC='x'\"oc=\"synthetic value\" next", "run OC=***"),
+    ('run OC%3D\'x OC="a \' synthetic" d', 'run OC%3D***'),
+    ('run OC=\'a\'\'x OC="\' synthetic" end', 'run OC=***'),
+    ('run OC=$\'x OC="\' synthetic" end', 'run OC=***'),
+    ('run OC=$"x OC=\'" synthetic\' end', 'run OC=***'),
+    ('run u%5Cu003FOC=\'x OC="\' synthetic" end', 'run u%5Cu003FOC=***'),
+    ('run OC=\'a\'\\"x OC="\\" synthetic" end', 'run OC=***'),
+    ("run OC='x''oc='&a synthetic' next", 'run OC=***'),
+    ('run OC=\'x\'\\"oc=\\"&a synthetic\\" next', 'run OC=***'),
+    ("run OC='x'\\'oc=\\'&a synthetic\\' next", 'run OC=***'),
     ('run OC="x oc="synthetic value" next', "run OC=***"),
     ("run OC='abc OC='&OC=\"a' synthetic\"&a=1", "run OC=***"),
     ("run LAW_OC='OC='\"'\"'\" synthetic' next", "run LAW_OC=***"),
@@ -549,7 +559,24 @@ def test_repeated_quotes_and_escapes_take_linear_time():
                  "%" + "25" * 200_000, 'OC=OC="' * 60_000, "OC=" + "\\u003F" * 60_000,
                  'OC=\\"' + "\\" * 400_000, ('OC=\\"' + "\\") * 100_000, "OC=\\'" * 100_000,
                  "OC='a'" * 100_000, "OC=$'" * 100_000, "OC%25" * 100_000 + "3D", "%5Cu003F" * 60_000 + "OC=",
-                 'OC=\\\\\\"' * 60_000, "'" * 400_000, "OC=" + "'\"" * 200_000, "OC=" + "\\'" * 200_000):
+                 'OC=\\\\\\"' * 60_000, "'" * 400_000, "OC=" + "'\"" * 200_000, "OC=" + "\\'" * 200_000,
+                 'OC="a OC=' * 100_000, "'OC=" * 100_000, '"OC%3D' * 100_000, "OC=%253D\\" * 100_000):
         started = time.monotonic()
         _redact_key(text, "other-key")
         assert time.monotonic() - started < 5
+
+
+def test_long_quoted_values_keep_memory_flat():
+    # A greedy repeat inside quotes keeps backtracking state for each character, which took tens of
+    # megabytes for these inputs. The possessive repeats keep the peak below the input size (#74).
+    import tracemalloc
+
+    for text in ('OC="' + "a" * 400_000, "OC='" + "a" * 400_000, 'OC=\\"' + "a" * 400_000,
+                 'OC=\\\\"' + "a" * 400_000, "OC='" + "\\a" * 200_000):
+        tracemalloc.start()
+        try:
+            _redact_key(text, "other-key")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < len(text)
