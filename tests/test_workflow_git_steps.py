@@ -240,15 +240,18 @@ def test_manifest_records_the_law_checkout_head(tmp_path, monkeypatch, law_repo)
     (workspace_root / ".cache").symlink_to(persistent)
     (github_workspace / "staging").mkdir()
     (github_workspace / "staging" / "cache-x.tar.zst.part000").write_text("part")
-    # The workflow venv: its activate script puts the folder of this Python first on PATH.
-    # A link to sys.executable would not keep the venv of this Python.
+    # The workflow venv: its `python` runs this Python. A wrapper keeps the venv of this
+    # Python. A symbolic link would run the base interpreter without the venv packages.
     bin_dir = workspace_root / ".venv" / "bin"
     bin_dir.mkdir(parents=True)
-    (bin_dir / "activate").write_text(f'PATH="{Path(sys.executable).parent}:$PATH"\n')
+    (bin_dir / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    (bin_dir / "python").chmod(0o755)
+    (bin_dir / "activate").write_text(f'PATH="{bin_dir}:$PATH"\n')
     pipeline = Path(__file__).resolve().parents[1]
     assert step["working-directory"] == "${{ env.PIPELINE_REPO }}"
     environment = {k: v for k, v in os.environ.items() if k != "LEGALIZE_KR_REPO"}
     # The workflow checkout has no .env. A local .env must not set LEGALIZE_KR_REPO here.
+    # python-dotenv reads PYTHON_DOTENV_DISABLED from version 1.2.0.
     environment.update(values, GITHUB_WORKSPACE=str(github_workspace), PYTHON_DOTENV_DISABLED="1")
     result = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=pipeline, env=environment,
                             capture_output=True, text=True)
