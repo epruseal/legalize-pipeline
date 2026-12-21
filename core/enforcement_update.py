@@ -1397,8 +1397,9 @@ def _remove_packs(paths: list[Path]) -> str:
 
     Call this only when no reference can point to their objects: the copy failed, or this run never
     sent the commit of the reference transaction. The index of a pack goes first, so Git never sees
-    an index without its pack. When the index stays, its pack and reverse index stay too. A file
-    that stays is unreachable, and ``git gc`` removes it later.
+    an index without its pack. When the index stays, its pack and reverse index stay too, and
+    ``git gc`` removes them later. A pack or reverse index that stays after its index is gone is
+    garbage that ``git gc`` keeps; the error message names it.
     """
     if not paths:
         return ""

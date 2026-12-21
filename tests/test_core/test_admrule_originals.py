@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -419,6 +420,8 @@ def spy_copies(monkeypatch, before=None):
 FILTER = """
 import os, subprocess, sys
 real, mode = sys.argv[1:3]
+if mode == 'exit-early':
+    sys.exit(128)
 process = subprocess.Popen([real, 'update-ref', '--stdin'], stdout=subprocess.PIPE)
 for line in iter(process.stdout.readline, b''):
     if mode == 'lose-prepare' and line == b'prepare: ok\\n':
@@ -437,7 +440,8 @@ def lose_reports(root, monkeypatch, mode):
 
     ``lose-commit``: Git commits, the "commit: ok" report is lost, and the wrapper fails.
     ``lose-prepare``: the "prepare: ok" report is lost and the output closes, so the run never
-    sends the commit. Every other git command runs unchanged.
+    sends the commit. ``exit-early``: the wrapper ends before it reads any input. Every other git
+    command runs unchanged.
     """
     folder = root / 'wrapper'
     folder.mkdir()
@@ -554,6 +558,33 @@ def test_long_hook_message_does_not_stop_the_transaction(root, corpus):
 
 
 @pytest.mark.parametrize('corpus', ['laws', CORPUS])
+def test_git_that_ends_before_the_input_removes_the_pack_files(root, corpus, monkeypatch):
+    # The first write finds a closed pipe. The broken pipe is a definite failure: no commit was sent.
+    repo, cache, sources = corpus_case(root, corpus)
+    references, files_before = refs(repo), pack_files(repo)
+    lose_reports(root, monkeypatch, 'exit-early')
+    write, broken = enforcement_update._write_all, []
+
+    def late_write(pipe, data):
+        if not broken:
+            time.sleep(1)  # the wrapper ends first
+        try:
+            write(pipe, data)
+        except BrokenPipeError:
+            broken.append(data)
+            raise
+
+    monkeypatch.setattr(enforcement_update, '_write_all', late_write)
+    with pytest.raises(EnforcementUpdateError, match='(?s)reference transaction failed.*pack files of this run are removed'):
+        update(options(root, corpus, repo, cache))
+    assert broken
+    assert refs(repo) == references
+    assert pack_files(repo) == files_before
+    monkeypatch.undo()
+    retry_and_compare(root, corpus, repo, cache, sources)
+
+
+@pytest.mark.parametrize('corpus', ['laws', CORPUS])
 def test_definite_failure_keeps_pack_files_that_were_already_there(root, corpus, monkeypatch):
     repo, cache, sources = corpus_case(root, corpus)
     references = refs(repo)
@@ -594,6 +625,28 @@ def test_index_that_cannot_be_removed_keeps_its_pack(tmp_path, monkeypatch):
     note = enforcement_update._remove_packs(names)
     assert sorted(path.name for path in tmp_path.iterdir()) == ['pack-a.idx', 'pack-a.pack', 'pack-a.rev']
     assert 'pack-a.idx' in note and 'pack-a.pack' in note and 'pack-a.rev' in note
+
+
+@pytest.mark.parametrize('corpus', ['laws', CORPUS])
+def test_pack_folder_sync_failure_removes_the_linked_pack_files(root, corpus, monkeypatch):
+    # An OSError of the copy other than the hard link also removes every file that the run linked.
+    repo, cache, sources = corpus_case(root, corpus)
+    before = repository_state(repo)
+    fsync, folder, failed = enforcement_update.os.fsync, (repo / 'objects' / 'pack').stat().st_ino, []
+
+    def fail_folder(fd):
+        if os.fstat(fd).st_ino == folder:
+            failed.append(fd)
+            raise OSError('injected')
+        return fsync(fd)
+
+    monkeypatch.setattr(enforcement_update.os, 'fsync', fail_folder)
+    with pytest.raises(EnforcementUpdateError, match='(?s)Cannot copy the pack files.*pack files of this run are removed'):
+        update(options(root, corpus, repo, cache))
+    assert failed
+    assert repository_state(repo) == before
+    monkeypatch.undo()
+    retry_and_compare(root, corpus, repo, cache, sources)
 
 
 @pytest.mark.parametrize('corpus', ['laws', CORPUS])
