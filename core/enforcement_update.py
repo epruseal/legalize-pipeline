@@ -1232,6 +1232,9 @@ class FastImport:
         at a later ``Popen``. After a Ctrl-C between the return of ``Popen`` and the store, the standard
         library keeps the lost ``Popen`` object and its open input. Git then waits for input until this
         interpreter ends.
+
+        The standard error goes to a file. A read of a pipe waits until every process that holds the pipe
+        ends, also a child of a ``git`` wrapper. A full pipe also stops Git before its answer (#113).
         """
         self.mark = 0
         self.error = ""  # set by ``abort``: the exit status when the process ended by itself, and the excerpt
@@ -1240,9 +1243,10 @@ class FastImport:
         self.reader = os.fdopen(read, "rb")
         try:
             try:
+                self.errors = tempfile.TemporaryFile()
                 self.process = subprocess.Popen(
                     ["git", "fast-import", "--quiet", "--done", f"--cat-blob-fd={write}"],
-                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.errors,
                     env=git.env, cwd=git.git_dir, pass_fds=(write,))
             finally:
                 os.close(write)  # only the process uses this end
@@ -1254,6 +1258,9 @@ class FastImport:
                     self._close_pipes()
             else:
                 self.reader.close()
+                if hasattr(self, "errors"):
+                    with contextlib.suppress(OSError):  # a close error does not replace the exception
+                        self.errors.close()
             raise
 
     def commit(self, ref: str, commit: Commit, parent: str | None, changes: list) -> str:
@@ -1316,7 +1323,7 @@ class FastImport:
         else:
             self._close_input()
             status = _exit_status(returncode)
-        self.error = status + ": " + _stderr_excerpt(io.BytesIO(self.process.stderr.read()))
+        self.error = status + ": " + self._excerpt()
 
     def close(self) -> None:
         """End the stream and raise when fast-import fails.
@@ -1340,16 +1347,24 @@ class FastImport:
             except BrokenPipeError:
                 pass
             self._close_input()
-            error = self.process.stderr.read()
             returncode = self.process.wait()
+            error = self._excerpt() if returncode else ""
         except BaseException:
             self._stop()
             raise
         finally:
             self._close_pipes()  # also when Ctrl-C ends a step (#90)
         if returncode:
-            raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: "
-                                         + _stderr_excerpt(io.BytesIO(error)))
+            raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: {error}")
+
+    def _excerpt(self) -> str:
+        """Return the excerpt of the standard error that is in the file now.
+
+        Another process can still hold the file, and it shares the file offset. ``pread`` does not use
+        that offset, so a write of that process at the same time does not change the bytes read (#113).
+        """
+        fd = self.errors.fileno()
+        return _stderr_excerpt(io.BytesIO(os.pread(fd, os.fstat(fd).st_size, 0)))
 
     def _stop(self) -> None:
         """Drop the unread input, then kill and reap the process (#96, #109).
@@ -1388,7 +1403,7 @@ class FastImport:
         ``abort`` leaves the standard error and the response stream open. A second interrupt during its
         cleanup can also leave the input open. This step closes them.
         """
-        self.process.stderr.close()
+        self.errors.close()
         self.reader.close()
         self._close_input()
 
