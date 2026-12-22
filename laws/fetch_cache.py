@@ -13,7 +13,7 @@ Usage (from legalize-pipeline root):
     python -m laws.fetch_cache                   # Fetch history + all historical details
     python -m laws.fetch_cache --skip-history    # Only cache current detail (old behavior)
     python -m laws.fetch_cache --limit 10        # Limit for testing
-    python -m laws.fetch_cache --workers 3       # Override concurrent workers (default: 5)
+    python -m laws.fetch_cache --workers 3       # Override concurrent workers (default: CONCURRENT_WORKERS in core/config.py)
 """
 
 import argparse

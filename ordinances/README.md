@@ -32,7 +32,9 @@ LAW_OC=<api_key> python -m ordinances.fetch_cache --history --skip-quota-check -
 LAW_OC=<api_key> python -m ordinances.fetch_cache --skip-quota-check
 ```
 
-### 일별 증분 수집
+### 증분 수집 (수동 실행)
+
+정기 실행의 명령과 시각은 상위 `AGENTS.md`의 "정기 워크플로" 절에 있습니다.
 
 ```bash
 LAW_OC=<api_key> python -m ordinances.update
