@@ -150,7 +150,7 @@ def run(
     if initial is None:
         return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial)
     from core.publication import publication_state
-    run = source_run.SourceRun(publication_state(repo))
+    run = source_run.SourceRun(publication_state(repo), repo)
     token = source_run.active.set(run)
     try:
         return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial)
