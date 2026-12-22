@@ -1937,6 +1937,34 @@ def test_write_of_another_holder_does_not_change_the_excerpt(tmp_path, monkeypat
     assert reads == ([(window, 0), (window, len(data) - window)] if size else [(len(data), 0)])
 
 
+@pytest.mark.parametrize('size', [0, 400_000])
+def test_read_that_returns_less_does_not_cut_a_secret(api_key, monkeypatch, size):
+    # ``pread`` can return less than the count. A part of the key would pass the redaction (#131).
+    data = b'fatal: key ' + KEY.encode() + b' refused\n' + filler(size)
+    real_pread = os.pread
+    with tempfile.TemporaryFile() as file:
+        file.write(data)
+        file.flush()
+        monkeypatch.setattr(enforcement_update.os, 'pread', lambda fd, count, at: real_pread(fd, min(count, 14), at))
+        assert enforcement_update._stderr_excerpt(file) == excerpt(data)
+        assert excerpt(data).startswith('fatal: key *** refused\n')
+
+
+def test_file_that_becomes_shorter_during_the_read_is_withheld(api_key, monkeypatch):
+    # A hook can empty the file through ``>/dev/stderr`` after its size was taken (#131).
+    real_pread = os.pread
+    with tempfile.TemporaryFile() as file:
+        file.write(b'fatal: key ' + KEY.encode() + b' refused\n')
+        file.flush()
+
+        def pread(fd, count, at):
+            os.ftruncate(fd, 14)  # the file ends inside the key
+            return real_pread(fd, count, at)
+
+        monkeypatch.setattr(enforcement_update.os, 'pread', pread)
+        assert enforcement_update._stderr_excerpt(file) == '(standard error withheld: EOFError)'
+
+
 def test_credentials_that_another_holder_still_writes_are_hidden(tmp_path, monkeypatch):
     # Another holder can write the rest of a line after the size of the file was taken. The part in the
     # excerpt has no ``@`` yet, and it must not show the credentials (#113).

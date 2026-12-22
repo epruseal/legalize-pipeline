@@ -136,7 +136,8 @@ def _stderr_excerpt(source) -> str:
 
     The standard error comes from Git or from the compiler. Another process can still hold the file, and
     it shares the file offset. ``pread`` does not use that offset, so a write of that process at the same
-    time does not change the bytes read (#113, #131).
+    time does not change the bytes read (#113, #131). A write through another open of the file that is
+    not in append mode can still change them.
 
     The text is redacted before it is cut. A long file is read only in a window at each end, and each
     window has a margin past the kept part, so the length of the result and the memory that this
@@ -154,7 +155,13 @@ def _stderr_excerpt(source) -> str:
             size = os.fstat(fd).st_size  # the file can still grow, so no read goes past this size
 
             def read(count: int, at: int) -> bytes:
-                return os.pread(fd, count, at)
+                data = b""
+                while len(data) < count:
+                    part = os.pread(fd, count - len(data), at + len(data))
+                    if not part:  # the file became shorter, and a secret that is cut cannot be recognized
+                        raise EOFError
+                    data += part
+                return data
         window = 4 * STDERR_EDGE + STDERR_MARGIN  # one character has at most 4 bytes in UTF-8
         if size <= 2 * window:
             text = _redact(read(size, 0).decode(errors="replace"))
@@ -1256,8 +1263,9 @@ class FastImport:
         try:
             try:
                 self.errors = tempfile.TemporaryFile()
-                # A wrapper can open ``/dev/stderr`` again, which has its own offset. Each write goes to the end,
-                # so it does not cover the start of a secret (#113).
+                # A wrapper can open ``/dev/stderr`` again, which has its own offset. Each write through this
+                # descriptor goes to the end, so it does not cover the start of a secret (#113). An open that
+                # is not in append mode, for example in ``tee /dev/stderr``, can still cover one (#131).
                 fcntl.fcntl(self.errors, fcntl.F_SETFL, os.O_APPEND)
                 self.process = subprocess.Popen(
                     ["git", "fast-import", "--quiet", "--done", f"--cat-blob-fd={write}"],
