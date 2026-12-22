@@ -2194,6 +2194,30 @@ def test_reference_transaction_that_cannot_start_closes_the_error_file(tmp_path,
     assert [file.closed for file in files] == [True]
 
 
+def test_reference_transaction_start_close_error_keeps_the_interrupt(tmp_path, monkeypatch):
+    # An error of the cleanup close does not turn Ctrl-C into the "cannot start git" result (#104).
+    interrupt = KeyboardInterrupt()
+
+    def popen(*args, **kwargs):
+        os.close(kwargs['stderr'].fileno())  # the cleanup close then fails with EBADF
+        raise interrupt
+
+    monkeypatch.setattr(enforcement_update.subprocess, 'Popen', popen)
+    with pytest.raises(KeyboardInterrupt) as error:
+        enforcement_update._transaction(enforcement_update.Git(tmp_path), ['start'])
+    assert error.value is interrupt
+
+
+def test_reference_transaction_without_an_error_file_is_a_start_failure(tmp_path, monkeypatch):
+    # The temporary folder can be full or read-only. The result is the same as for a missing git.
+    def temporary_file():
+        raise OSError(errno.ENOSPC, 'injected')
+
+    monkeypatch.setattr(enforcement_update.tempfile, 'TemporaryFile', temporary_file)
+    result = enforcement_update._transaction(enforcement_update.Git(tmp_path), ['start'])
+    assert result == (False, False, f': cannot start git: [Errno {errno.ENOSPC}] injected')
+
+
 # The child takes the default Python handler, as a terminal run has. A run that starts with SIGINT
 # ignored, for example from a shell without job control, would ignore it in Git too.
 INTERRUPTED_RUN = r'''

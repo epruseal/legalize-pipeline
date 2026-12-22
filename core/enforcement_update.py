@@ -21,6 +21,7 @@ For a baseline built with ``--attachments-dir``, replace ``--compiler-attachment
 
 import argparse
 from collections import Counter, defaultdict
+import contextlib
 from dataclasses import dataclass, field
 import hashlib
 import io
@@ -1667,7 +1668,8 @@ def _transaction(target: Git, commands: list[str]) -> tuple[bool, bool, str]:
                                        stdout=subprocess.PIPE, stderr=errors, env=target.env, cwd=target.git_dir,
                                        bufsize=0)
         except BaseException:  # for example Ctrl-C while ``Popen`` runs (#104)
-            errors.close()
+            with contextlib.suppress(OSError):  # a close error does not replace the exception
+                errors.close()
             raise
     except OSError as exc:
         return False, False, f": cannot start git: {exc}"

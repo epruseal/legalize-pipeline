@@ -761,7 +761,8 @@ class KordocWorker:
             parent.close()
             return False
         except BaseException:  # for example Ctrl-C while ``Popen`` runs (#104)
-            parent.close()
+            with contextlib.suppress(OSError):  # a close error does not replace the exception
+                parent.close()
             raise
         finally:
             child.close()
