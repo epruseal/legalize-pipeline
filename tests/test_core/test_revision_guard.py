@@ -208,6 +208,20 @@ def test_later_revisions_continue_after_a_failed_revision(tmp_path, monkeypatch,
     assert git(repo, "status", "--porcelain") == ""
 
 
+def test_other_identity_takes_the_path_of_a_failed_rename(tmp_path, monkeypatch):
+    """A partial rule import does not reserve the path of a document that is not in its input (#166)."""
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST)
+    other = ("2", "107", "대상", "20200701", "제정")
+    later = ("1", "108", "새이름", "20200701", "일부개정")
+    with monkeypatch.context() as patch:
+        stopped = stop_once(patch, "commit", kill=False)
+        counters = collector.run(repo, RENAME, other, later)
+    assert stopped
+    assert (counters["errors"], counters["committed"]) == (1, 2)
+    assert sorted(collector.documents(repo).values()) == [("1", "108"), ("2", "107")]
+
+
 def test_rule_body_older_than_a_published_repeal_waits_for_recovery(tmp_path, monkeypatch):
     collector = Collector("admrules", monkeypatch)
     repo = seeded(collector, tmp_path / "repo", FIRST, OTHER, REPEAL)
@@ -495,6 +509,17 @@ def test_lost_documents_are_in_head_and_not_in_the_work_tree(tmp_path):
     git(repo, "add", "-u", "b")
     git(repo, "rm", "-q", "--cached", "d/본문.md")  # The index lost it, but the work tree has it.
     assert lost(repo) == {"a": {"a/본문.md": (1,), "b/본문.md": (1,)}}
+
+
+def test_lost_document_with_an_invalid_date_does_not_stop_the_import(tmp_path, monkeypatch):
+    collector = Collector("ordinances", monkeypatch)  # The administrative rule import refuses such a history.
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
+    (repo / "가").mkdir()
+    (repo / "가/본문.md").write_text("---\n공포일자: 2025-02-30\n---\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "invalid date")
+    (repo / "가/본문.md").unlink()
+    assert collector.run(repo, FIRST, OTHER, RENAME)["committed"] == 1
 
 
 @pytest.mark.parametrize("command", ["diff-index", "cat-file blob"])

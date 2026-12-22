@@ -46,7 +46,7 @@ If the commit of a revision fails, the import puts its files and its index entri
 The import counts an error and continues with the next revision.
 Run the same command again in the same checkout to publish the failed revision.
 If a newer revision of that identity is already published, the failed one is not published.
-The next import that selects it reports it: a body waits for recovery, and a repeal makes a commit without a file change.
+The next import that selects it puts it in recovery. Only a repeal that has no newer document makes a commit, without a file change.
 If the process was killed, the next import finds the files that `HEAD` has and the work tree does not.
 It deletes such a file from `HEAD` only with a revision of the same identity.
 It does not delete a newer revision, and it does not commit or restore other missing files.

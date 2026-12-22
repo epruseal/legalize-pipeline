@@ -44,8 +44,11 @@ def lost_documents(repo_dir: Path, tree: str, key_of: Callable[[dict], tuple[str
     for path in _changes(repo_dir, tree, "--diff-filter=D"):
         # The diff also has a file that only the index lost. That file is still in the work tree.
         if os.path.basename(path) == "본문.md" and not os.path.lexists(repo_dir / path):
-            fields = document_fields(_git(repo_dir, "cat-file", "blob", f"{tree}:{path}"), cached=False)
-            identity, version = key_of(fields)
+            raw = _git(repo_dir, "cat-file", "blob", f"{tree}:{path}")
+            try:
+                identity, version = key_of(document_fields(raw, cached=False))
+            except ValueError:
+                continue  # A date such as 2025-02-30 without quotes. No collector writes such a document.
             if identity:
                 lost.setdefault(identity, {})[path] = version
     return lost
@@ -63,6 +66,7 @@ class RevisionGuard:
         self.commit = commit and (self.repo_dir / ".git").exists()
         self._lost: dict[str, dict[str, tuple]] = {}
         self._staged: dict[str, bytes] = {}
+        self._put_back: dict[str, str] = {}
         if self.commit:
             # Git accepts the empty tree without its object. Its name shows the object format (SHA-1 or SHA-256).
             empty = _git(self.repo_dir, "hash-object", "-t", "tree", "--stdin", stdin=b"").strip()
@@ -111,6 +115,7 @@ class RevisionGuard:
             try:
                 if source_tip(self.repo_dir) == tip:
                     self._set_current(identity, previous_path)
+                    self._put_back[previous_path or ""] = identity
                     self._restore(tip, files)
             except Exception:
                 logger.exception("Cannot put back the files of a failed revision: ID=%s", identity)
@@ -119,6 +124,10 @@ class RevisionGuard:
         self._lost[identity] = {path: lost for path, lost in self._lost.get(identity, {}).items() if lost > version}
         for path in paths:
             self._staged.pop(path, None)
+        # A path that a failed rename kept can be the planned path of another identity (#166).
+        owner = self._put_back.pop(new_path or "", identity)
+        if owner != identity and self.current.get(owner) == new_path:
+            self._set_current(owner, None)
 
     def _set_current(self, identity: str, path: str | None) -> None:
         if path:
