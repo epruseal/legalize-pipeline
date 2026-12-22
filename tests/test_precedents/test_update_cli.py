@@ -72,6 +72,8 @@ def _cli(repo: Path, *args: str, serials=("1", "2"), fail=(), no_result=(), merg
     }
     env = os.environ.copy()
     env["PREC_TEST_SPEC"] = json.dumps(spec)
+    # Keep the default pipe buffering, so the order test detects a missing flush.
+    env.pop("PYTHONUNBUFFERED", None)
     return subprocess.run(
         [sys.executable, "-c", _DRIVER],
         cwd=PIPELINE_ROOT, env=env, text=True, timeout=120,
@@ -109,13 +111,14 @@ def test_normal_run_prints_the_stats_line_and_succeeds(tmp_path, cache_root):
     assert _serial_commits(repo) == ["판례일련번호: 2", "판례일련번호: 1"]
 
 
-def test_no_result_only_is_not_an_error(tmp_path, cache_root):
+@pytest.mark.parametrize("no_result", [["2"], ["1", "2"]], ids=["one", "all"])
+def test_no_result_is_not_an_error(tmp_path, cache_root, no_result):
     repo = new_repo(tmp_path / "repo", commit="initial")
-    result = _cli(repo, no_result=["2"])
+    result = _cli(repo, no_result=no_result)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == _stats(committed=1, no_result=1)
+    assert result.stdout.strip() == _stats(committed=2 - len(no_result), no_result=len(no_result))
     # The negative cache is written under the test cache, not the shared cache.
-    assert (cache_root / "precedent" / "_no_result_ids.txt").read_text(encoding="utf-8").split() == ["2"]
+    assert (cache_root / "precedent" / "_no_result_ids.txt").read_text(encoding="utf-8").split() == no_result
 
 
 @pytest.mark.parametrize("pattern", [COMMIT, ADD], ids=["commit", "add"])
