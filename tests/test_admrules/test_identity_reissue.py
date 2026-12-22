@@ -270,6 +270,11 @@ def test_both_ids_have_two_originals(reissued):
     head = git(reissued.repo, 'rev-parse', 'HEAD')
     assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
     assert git(reissued.repo, 'rev-parse', 'HEAD') == head
+    assert list(reissued.repo.rglob('본문.md')) == [reissued.base]
+    assert reissued.base.read_bytes() == xml_to_markdown(reissued.response).encode()
+    receipts = [json.loads(path.read_bytes()) for path in (cache.CACHE_DIR / 'source-evidence').glob('*/1.json')]
+    assert [(item['identity'], item['path']) for item in receipts] == [
+        (NEW, reissued.base.relative_to(reissued.repo).as_posix())]
 
 
 def test_receipt_uses_the_path_of_the_canonical_id(reissued):
