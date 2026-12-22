@@ -25,7 +25,6 @@ import contextlib
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
-import io
 import json
 import logging
 import os
@@ -132,10 +131,12 @@ def _edge_line(text: str, start: bool) -> str:
     return text if at == len(text) else text[:at] + "***"
 
 
-def _stderr_excerpt(handle) -> str:
-    """Return the start and the end of a standard error in ``handle``, a binary file, with secrets hidden.
+def _stderr_excerpt(source) -> str:
+    """Return the start and the end of a standard error in ``source``, bytes or a file, with secrets hidden.
 
-    The standard error comes from Git or from the compiler.
+    The standard error comes from Git or from the compiler. Another process can still hold the file, and
+    it shares the file offset. ``pread`` does not use that offset, so a write of that process at the same
+    time does not change the bytes read (#113, #131).
 
     The text is redacted before it is cut. A long file is read only in a window at each end, and each
     window has a margin past the kept part, so the length of the result and the memory that this
@@ -143,19 +144,26 @@ def _stderr_excerpt(handle) -> str:
     the standard error, so the caller keeps its error type and its cleanup.
     """
     try:
-        size = handle.seek(0, os.SEEK_END)
+        if isinstance(source, bytes):
+            size = len(source)
+
+            def read(count: int, at: int) -> bytes:
+                return source[at:at + count]
+        else:
+            fd = source.fileno()
+            size = os.fstat(fd).st_size  # the file can still grow, so no read goes past this size
+
+            def read(count: int, at: int) -> bytes:
+                return os.pread(fd, count, at)
         window = 4 * STDERR_EDGE + STDERR_MARGIN  # one character has at most 4 bytes in UTF-8
-        handle.seek(0)
-        # A process that inherits the file can still write to it, so no read goes past ``size``.
         if size <= 2 * window:
-            text = _redact(handle.read(size).decode(errors="replace"))
+            text = _redact(read(size, 0).decode(errors="replace"))
             if len(text) <= 2 * STDERR_EDGE + len(STDERR_GAP):
                 return text
             head, tail = text[:STDERR_EDGE], text[-STDERR_EDGE:]
         else:
-            head = _edge_line(_redact(handle.read(window).decode(errors="replace")), False)[:STDERR_EDGE]
-            handle.seek(size - window)
-            tail = _edge_line(_redact(handle.read(window).decode(errors="replace")), True)[-STDERR_EDGE:]
+            head = _edge_line(_redact(read(window, 0).decode(errors="replace")), False)[:STDERR_EDGE]
+            tail = _edge_line(_redact(read(window, size - window).decode(errors="replace")), True)[-STDERR_EDGE:]
         return head + STDERR_GAP + tail
     except Exception as exc:  # noqa: BLE001 - the message must not fail or show the raw text
         return f"(standard error withheld: {type(exc).__name__})"
@@ -188,7 +196,7 @@ class Git:
     @staticmethod
     def _failure(command: str, result: subprocess.CompletedProcess) -> "EnforcementUpdateError":
         return EnforcementUpdateError(f"Git command failed: git {command}{_exit_status(result.returncode)}: "
-                                      + _stderr_excerpt(io.BytesIO(result.stderr)))
+                                      + _stderr_excerpt(result.stderr))
 
     def text(self, *args: str) -> str:
         return self.run(*args).decode().strip()
@@ -832,7 +840,7 @@ def compile_subset(options, sources: dict, root: Path) -> Build:
     (root / "compiler.stderr").write_bytes(result.stderr)
     if result.returncode:
         raise EnforcementUpdateError(f"Compiler subset build failed{_exit_status(result.returncode)}: "
-                                     + _stderr_excerpt(io.BytesIO(result.stderr)))
+                                     + _stderr_excerpt(result.stderr))
     git = Git(output)
     head = git.ref(MAIN)
     if head is None:
@@ -1329,7 +1337,7 @@ class FastImport:
         else:
             self._close_input()
             status = _exit_status(returncode)
-        self.error = status + ": " + self._excerpt()
+        self.error = status + ": " + _stderr_excerpt(self.errors)
 
     def close(self) -> None:
         """End the stream and raise when fast-import fails.
@@ -1354,7 +1362,7 @@ class FastImport:
                 pass
             self._close_input()
             returncode = self.process.wait()
-            error = self._excerpt() if returncode else ""
+            error = _stderr_excerpt(self.errors) if returncode else ""
         except BaseException:
             self._stop()
             raise
@@ -1362,20 +1370,6 @@ class FastImport:
             self._close_pipes()  # also when Ctrl-C ends a step (#90)
         if returncode:
             raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: {error}")
-
-    def _excerpt(self) -> str:
-        """Return the excerpt of the standard error that is in the file now.
-
-        Another process can still hold the file, and it shares the file offset. ``pread`` does not use
-        that offset, so a write of that process at the same time does not change the bytes read (#113).
-        A read error gives the fixed text of ``_stderr_excerpt``, so it does not replace the cause.
-        """
-        try:
-            fd = self.errors.fileno()
-            data = os.pread(fd, os.fstat(fd).st_size, 0)
-        except Exception as exc:  # noqa: BLE001 - the same rule as in ``_stderr_excerpt``
-            return f"(standard error withheld: {type(exc).__name__})"
-        return _stderr_excerpt(io.BytesIO(data))
 
     def _stop(self) -> None:
         """Drop the unread input, then kill and reap the process (#96, #109).
@@ -1695,6 +1689,8 @@ def _transaction(target: Git, commands: list[str]) -> tuple[bool, bool, str]:
     try:
         errors = tempfile.TemporaryFile()
         try:
+            # A hook can open ``/dev/stderr`` again, which has its own offset (see ``FastImport``).
+            fcntl.fcntl(errors, fcntl.F_SETFL, os.O_APPEND)
             process = subprocess.Popen(["git", "update-ref", "--stdin"], stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=errors, env=target.env, cwd=target.git_dir,
                                        bufsize=0)

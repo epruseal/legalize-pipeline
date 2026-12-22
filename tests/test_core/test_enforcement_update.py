@@ -4,7 +4,6 @@ import errno
 import gc
 import hashlib
 import inspect
-import io
 import json
 import os
 from pathlib import Path
@@ -924,7 +923,7 @@ BOUND = 2 * enforcement_update.STDERR_EDGE + len(enforcement_update.STDERR_GAP)
 
 
 def excerpt(data):
-    return enforcement_update._stderr_excerpt(io.BytesIO(data))
+    return enforcement_update._stderr_excerpt(data)
 
 
 def shown(text, secret):
@@ -1120,32 +1119,6 @@ def test_redaction_failure_withholds_standard_error(monkeypatch):
     # An environment value with bytes that are not UTF-8 makes the key encoding fail.
     monkeypatch.setattr(config, 'LAW_API_KEY', 'k\udcff')
     assert excerpt(b'fatal: k\xff') == '(standard error withheld: UnicodeEncodeError)'
-
-
-class GrowingFile(io.BytesIO):
-    """A file that a process still writes to after its size was taken."""
-
-    def __init__(self, data):
-        super().__init__(data)
-        self.reads = []
-
-    def seek(self, *args):
-        at = super().seek(*args)
-        if args[1:] == (os.SEEK_END,):
-            self.write(b'x' * 1_000_000)
-        return at
-
-    def read(self, *args):
-        data = super().read(*args)
-        self.reads.append(len(data))
-        return data
-
-
-@pytest.mark.parametrize('size', [6, 400_000])
-def test_file_that_grows_is_read_only_to_its_size(api_key, size):
-    handle = GrowingFile(b'f' * size)
-    text = enforcement_update._stderr_excerpt(handle)
-    assert len(text) <= BOUND and max(handle.reads) <= max(size, 4 * 300 + enforcement_update.STDERR_MARGIN)
 
 
 def fake_git(tmp_path, monkeypatch, script, shell='/bin/sh'):
@@ -1897,31 +1870,65 @@ def test_another_holder_of_the_standard_error_does_not_delay_the_end(
         os.kill(int(held.read_text()), signal.SIGKILL)
 
 
-def test_write_of_another_holder_does_not_change_the_excerpt(tmp_path, monkeypatch):
-    # Another holder of the standard error file shares its offset. Its write just before the read must not
-    # cover the start of a secret, because the rest would then pass the redaction (#113).
-    fast = fake_fast_import(tmp_path, monkeypatch, 'cat >/dev/null\necho "OC=synthetic-value" >&2\nexit 1\n')
-    errors = fast.errors
-    real_pread = os.pread
+class RacingFile:
+    """A standard error file that another holder writes to after each ``seek``. They share the offset."""
 
-    def pread(*args):
-        os.write(errors.fileno(), b'xyz')  # this descriptor and the one of the holder share the offset
-        return real_pread(*args)
+    def __init__(self, file):
+        self.file = file
 
-    class Errors:
-        def __getattr__(self, name):
-            return getattr(errors, name)
+    def __getattr__(self, name):
+        return getattr(self.file, name)
 
-        def seek(self, *args):
-            at = errors.seek(*args)
-            os.write(errors.fileno(), b'xyz')
-            return at
+    def __enter__(self):
+        return self
 
+    def __exit__(self, *args):
+        self.file.close()
+
+    def seek(self, *args):
+        at = self.file.seek(*args)
+        os.write(self.file.fileno(), b'xyz\n')
+        return at
+
+
+@pytest.fixture(params=['fast_import', 'update_ref'])
+def git_error(request, tmp_path, monkeypatch):
+    """Return a function that runs ``script`` as a Git that fails, and returns the end of the error message."""
+    def run(script):
+        if request.param == 'fast_import':
+            fast = fake_fast_import(tmp_path, monkeypatch, 'cat >/dev/null\n' + script + 'exit 1\n')
+            with pytest.raises(EnforcementUpdateError) as error:
+                fast.close()
+            return str(error.value).removeprefix('git fast-import failed')
+        target = enforcement_update.Git(fake_git(tmp_path, monkeypatch, script + 'exit 1\n'))
+        committed, sent, error = enforcement_update._transaction(target, ['start'])
+        assert (committed, sent) == (False, False)
+        return error
+
+    return run
+
+
+@pytest.mark.parametrize('size', [0, 400_000])
+def test_write_of_another_holder_does_not_change_the_excerpt(tmp_path, monkeypatch, git_error, size):
+    # Another holder of the standard error file shares its offset. Its write just before a read must not
+    # cover the start of a secret, because the rest would then pass the redaction (#113, #131). Each read
+    # stays in the size that the file had at the start, and a long file is read only in its two windows.
+    data = b'OC=synthetic-value\n' + filler(size) + b'last line\n'
+    (tmp_path / 'stderr').write_bytes(data)
+    temporary_file, real_pread, reads = tempfile.TemporaryFile, os.pread, []
+
+    def pread(fd, count, at):
+        os.write(fd, b'xyz\n')  # this descriptor and the one of the holder share the offset
+        reads.append((count, at))
+        return real_pread(fd, count, at)
+
+    monkeypatch.setattr(enforcement_update.tempfile, 'TemporaryFile', lambda: RacingFile(temporary_file()))
     monkeypatch.setattr(enforcement_update.os, 'pread', pread)
-    fast.errors = Errors()
-    with pytest.raises(EnforcementUpdateError) as error:
-        fast.close()
-    assert str(error.value) == 'git fast-import failed (exit code 1): OC=***\n'
+    error = git_error(f'cat "{tmp_path / "stderr"}" >&2\n')
+    assert error == ' (exit code 1): ' + excerpt(data)
+    assert error.startswith(' (exit code 1): OC=***\n') and error.endswith('last line\n')
+    window = 4 * enforcement_update.STDERR_EDGE + enforcement_update.STDERR_MARGIN
+    assert reads == ([(window, 0), (window, len(data) - window)] if size else [(len(data), 0)])
 
 
 def test_credentials_that_another_holder_still_writes_are_hidden(tmp_path, monkeypatch):
@@ -1954,14 +1961,11 @@ def test_only_an_open_url_at_the_end_of_the_text_is_hidden(text, expected):
     assert excerpt(text.encode()) == (expected or text)
 
 
-def test_write_through_a_second_open_does_not_cover_the_excerpt(tmp_path, monkeypatch):
-    # A wrapper can open ``/dev/stderr`` again. On Linux that open has its own offset, so a later write
-    # through the first descriptor would cover the text and the start of a secret (#113).
-    fast = fake_fast_import(tmp_path, monkeypatch, 'cat >/dev/null\necho A >&2\n'
-                            'echo "OC=synthetic-value" >>/dev/stderr\nprintf xyz >&2\nexit 1\n')
-    with pytest.raises(EnforcementUpdateError) as error:
-        fast.close()
-    assert str(error.value) == 'git fast-import failed (exit code 1): A\nOC=***\nxyz'
+def test_write_through_a_second_open_does_not_cover_the_excerpt(git_error):
+    # A wrapper or a hook can open ``/dev/stderr`` again. On Linux that open has its own offset, so a later
+    # write through the first descriptor would cover the text and the start of a secret (#113, #131).
+    error = git_error('echo A >&2\necho "OC=synthetic-value" >>/dev/stderr\nprintf xyz >&2\n')
+    assert error == ' (exit code 1): A\nOC=***\nxyz'
 
 
 @pytest.mark.parametrize('call', ['commit', 'close'])
@@ -1982,6 +1986,18 @@ def test_read_error_of_the_standard_error_file_keeps_the_failure(tmp_path, monke
             fast.close()
     fast.close()
     assert pipes_closed(fast)
+
+
+def test_read_error_of_the_transaction_error_file_keeps_the_result(tmp_path, monkeypatch):
+    # The caller still needs the result of the transaction for its cleanup of the pack files (#131).
+    target = enforcement_update.Git(fake_git(tmp_path, monkeypatch, 'echo cause >&2\nexit 3\n'))
+
+    def pread(*args):
+        raise OSError(errno.EIO, 'injected')
+
+    monkeypatch.setattr(enforcement_update.os, 'pread', pread)
+    assert enforcement_update._transaction(target, ['start']) == \
+        (False, False, ' (exit code 3): (standard error withheld: OSError)')
 
 
 def test_standard_error_above_the_pipe_size_does_not_stop_the_answer(tmp_path, monkeypatch):
