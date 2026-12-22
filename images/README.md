@@ -66,7 +66,7 @@ python -m images download --verify
 
 | 옵션 | 설명 |
 |------|------|
-| `--workers N` | 병렬 다운로드 워커 수 (기본: 5) |
+| `--workers N` | 병렬 다운로드 워커 수 (기본: `core/config.py`의 `CONCURRENT_WORKERS`) |
 | `--verify` | 다운로드 대신 기존 캐시의 SHA256 체크섬 검증 |
 
 - 이미 캐시된 이미지는 자동 건너뜀
