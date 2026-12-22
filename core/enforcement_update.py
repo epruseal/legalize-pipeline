@@ -61,7 +61,7 @@ STDERR_EDGE = 300
 STDERR_MARGIN = 1 << 16
 STDERR_GAP = " [...] "
 # Seconds that ``FastImport`` waits for the exit status of a process that closed its response stream,
-# and the limit of the reap wait after a kill that follows an interrupt (#96).
+# and the limit of the reap wait after each kill of the process (#96, #109).
 EXIT_GRACE = 5
 # URL credentials, as in ``scheme://user:password@host``. Group 2 is the credentials. A scheme starts
 # after any character that cannot be in a scheme; ``\b`` would also skip ``x_https://`` and would try
@@ -1289,23 +1289,32 @@ class FastImport:
         """Stop the process. Its exit status goes into ``error`` only when it ended by itself.
 
         A process that is still running after ``grace`` seconds is killed and reaped, also when an
-        interrupt ends the wait. That kill is not a cause, so the message does not show it. The input
-        is closed on both paths, so bytes that a failed write left do not go out at object cleanup.
+        interrupt or another error ends the wait. That kill is not a cause, so the message does not show
+        it. The input is closed on each path, so bytes that a failed write left do not go out at object
+        cleanup.
+
+        The kill and the reap use ``_stop``, as ``close`` does (#96, #109). The reap wait stops after
+        ``EXIT_GRACE`` seconds, and a cleanup ``OSError`` does not replace an interrupt, which then goes
+        on unchanged (#68). A killed process that does not end in that time, or a process that refuses
+        the kill, stays unreaped. It can still hold its standard error, so the message then has no excerpt.
         """
         self.ended = True
-        ended_by_itself = False
+        returncode = None
         try:
-            self.process.wait(timeout=grace)
-            ended_by_itself = True
+            returncode = self.process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             pass
         finally:
-            if not ended_by_itself:
-                self.process.kill()
-                self.process.wait()  # an interrupt must not leave the killed process unreaped
+            if returncode is None:  # also when an interrupt comes in the handler above
+                self._stop()
+        if returncode is None:
+            if self.process.returncode is None:
+                self.error = ": "
+                return
+            status = ""
+        else:
             self._close_input()
-        returncode = self.process.wait()
-        status = _exit_status(returncode) if ended_by_itself else ""
+            status = _exit_status(returncode)
         self.error = status + ": " + _stderr_excerpt(io.BytesIO(self.process.stderr.read()))
 
     def close(self) -> None:
@@ -1342,7 +1351,7 @@ class FastImport:
                                          + _stderr_excerpt(io.BytesIO(error)))
 
     def _stop(self) -> None:
-        """Drop the unread input, then kill and reap the process (#96).
+        """Drop the unread input, then kill and reap the process (#96, #109).
 
         The input closes without a flush that waits, because the process or another holder of the
         pipe may not read it. The wait stops after ``EXIT_GRACE`` seconds, so the interrupt still ends
@@ -1376,7 +1385,7 @@ class FastImport:
         The input closes last because its flush can block on a full pipe while the process runs.
 
         ``abort`` leaves the standard error and the response stream open. A second interrupt during its
-        kill can also leave the input open. This step closes them.
+        cleanup can also leave the input open. This step closes them.
         """
         self.process.stderr.close()
         self.reader.close()
