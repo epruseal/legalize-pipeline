@@ -30,7 +30,9 @@ def _changes(repo_dir: Path, tree: str, option: str) -> dict[str, bytes]:
     """Return each path that differs from ``tree``, with its new mode and object."""
     output = _git(repo_dir, "diff-index", "-z", "--no-renames", option, tree, "--").split(b"\0")
     # Each record is ":<old mode> <new mode> <old object> <new object> <status>", then the path.
-    return {os.fsdecode(path): b" ".join(record.split()[1:4:2]) for record, path in zip(output[::2], output[1::2])}
+    # A path with a merge conflict (U) has no single entry. Without it here, a restore uses the entry of HEAD.
+    return {os.fsdecode(path): b" ".join(record.split()[1:4:2]) for record, path in zip(output[::2], output[1::2])
+            if not record.endswith(b"U")}
 
 
 def lost_documents(repo_dir: Path, tree: str, key_of: Callable[[dict], tuple[str, tuple]]) -> dict[str, dict[str, tuple]]:

@@ -292,6 +292,24 @@ def test_error_after_the_commit_keeps_the_new_document(tmp_path, monkeypatch, co
     assert git(repo, "status", "--porcelain") == ""
 
 
+def test_failure_in_a_merge_conflict_does_not_stage_a_deletion(tmp_path, collector):
+    """Git refuses each commit of this state. The stages of the conflict are lost, but the document is not."""
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
+    target = document(repo, "대상")
+    text = target.read_text()
+    git(repo, "checkout", "-q", "-b", "side")
+    for branch in ("side", "main"):
+        git(repo, "checkout", "-q", branch)
+        target.write_text(text + f"{branch}\n")
+        git(repo, "commit", "-q", "-a", "-m", branch)
+    with pytest.raises(subprocess.CalledProcessError):
+        git(repo, "merge", "-q", "side")
+    conflict = target.read_text()
+    assert collector.run(repo, FIRST, OTHER, RENAME)["errors"] == 1
+    assert target.read_text() == conflict
+    assert git(repo, "diff", "--cached", "--name-status") == ""
+
+
 def test_failed_restore_is_logged_and_the_first_error_stays(tmp_path, monkeypatch, collector, caplog):
     repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
     with monkeypatch.context() as patch:
