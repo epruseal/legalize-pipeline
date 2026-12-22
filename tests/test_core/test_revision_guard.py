@@ -208,17 +208,18 @@ def test_later_revisions_continue_after_a_failed_revision(tmp_path, monkeypatch,
     assert git(repo, "status", "--porcelain") == ""
 
 
-def test_other_identity_takes_the_path_of_a_failed_rename(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fail", [True, False], ids=["after-a-failed-rename", "without-a-failure"])
+def test_other_identity_takes_the_path_of_a_document(tmp_path, monkeypatch, fail):
     """A partial rule import does not reserve the path of a document that is not in its input (#166)."""
     collector = Collector("admrules", monkeypatch)
     repo = seeded(collector, tmp_path / "repo", FIRST)
     other = ("2", "107", "대상", "20200701", "제정")
     later = ("1", "108", "새이름", "20200701", "일부개정")
     with monkeypatch.context() as patch:
-        stopped = stop_once(patch, "commit", kill=False)
-        counters = collector.run(repo, RENAME, other, later)
-    assert stopped
-    assert (counters["errors"], counters["committed"]) == (1, 2)
+        stopped = stop_once(patch, "commit", kill=False) if fail else None
+        counters = collector.run(repo, *([RENAME] if fail else []), other, later)
+    assert stopped or not fail
+    assert (counters["errors"], counters["committed"]) == (int(fail), 2)
     assert sorted(collector.documents(repo).values()) == [("1", "108"), ("2", "107")]
 
 
@@ -241,6 +242,21 @@ def test_rule_body_older_than_a_lost_document_waits_for_recovery(tmp_path, monke
     counters = collector.run(repo, ("1", "103", "대상", "20200301", "폐지"), BODY)
     assert (counters["committed"], counters["errors"], counters["recovery_pending"]) == (1, 0, 1)
     assert sorted(collector.documents(repo).values()) == [("1", "107"), ("2", "102")]
+
+
+def test_ordinance_body_older_than_a_lost_document_is_an_error(tmp_path, monkeypatch):
+    """The commit messages do not show the newer version here, and the work tree has an older document."""
+    collector = Collector("ordinances", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
+    renamed = ("1", "107", "새이름", "20220101", "일부개정")
+    assert collector.run(repo, FIRST, OTHER, renamed)["committed"] == 1
+    git(repo, "checkout", "-q", "HEAD^", "--", ".")
+    git(repo, "commit", "-q", "-m", "two documents")
+    document(repo, "새이름").unlink()
+    before = git(repo, "rev-parse", "HEAD")
+    counters = collector.run(repo, FIRST, OTHER, BODY, renamed)
+    assert (counters["committed"], counters["errors"]) == (0, 1)
+    assert git(repo, "rev-parse", "HEAD") == before
 
 
 def test_full_rule_update_does_not_use_the_order_check_of_a_direct_import(tmp_path, monkeypatch):

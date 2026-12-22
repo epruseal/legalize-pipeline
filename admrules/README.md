@@ -54,6 +54,7 @@ An import with `--limit` or a partial update does not publish a body that is old
 or older than a published repeal in the same input. The body waits for recovery, and the command fails.
 Commit your own changes to a document before an import. A published revision or a killed import overwrites them.
 After a failed commit, the import does not restore the stages of a merge conflict or a `git add -N` mark.
+The import does not support a checkout that uses `skip-worktree` or `assume-unchanged`, such as a sparse checkout.
 A full rebuild with `--commit` cannot continue in that checkout. Start it again in a fresh Git repository.
 
 ## 발령일 동률 순서

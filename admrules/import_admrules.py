@@ -343,10 +343,14 @@ def import_from_cache(
                 if published(repo_dir, "admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]):
                     counters["skipped"] += 1
                     continue
-                if previous_path:
-                    previous = _frontmatter_from_markdown(repo_dir / previous_path)
-                    if admrule_identity(previous) != entry["identity"]:
+                previous = _frontmatter_from_markdown(repo_dir / previous_path) if previous_path else {}
+                if previous_path and admrule_identity(previous) != entry["identity"]:
+                    if original_publications is not None:
                         raise RebuildRequired("Administrative rule rebuild required: stale path has another owner")
+                    # Another identity took the path in this import (#166). This identity has no document now.
+                    latest_paths.pop(entry["identity"])
+                    previous_path = None
+                if previous_path:
                     if _sort_key({"metadata": previous, "rel_path": previous_path})[:2] > _sort_key(entry)[:2]:
                         if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):
                             defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)

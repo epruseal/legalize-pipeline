@@ -66,7 +66,6 @@ class RevisionGuard:
         self.commit = commit and (self.repo_dir / ".git").exists()
         self._lost: dict[str, dict[str, tuple]] = {}
         self._staged: dict[str, bytes] = {}
-        self._put_back: dict[str, str] = {}
         if self.commit:
             # Git accepts the empty tree without its object. Its name shows the object format (SHA-1 or SHA-256).
             empty = _git(self.repo_dir, "hash-object", "-t", "tree", "--stdin", stdin=b"").strip()
@@ -115,7 +114,6 @@ class RevisionGuard:
             try:
                 if source_tip(self.repo_dir) == tip:
                     self._set_current(identity, previous_path)
-                    self._put_back[previous_path or ""] = identity
                     self._restore(tip, files)
             except Exception:
                 logger.exception("Cannot put back the files of a failed revision: ID=%s", identity)
@@ -124,10 +122,6 @@ class RevisionGuard:
         self._lost[identity] = {path: lost for path, lost in self._lost.get(identity, {}).items() if lost > version}
         for path in paths:
             self._staged.pop(path, None)
-        # A path that a failed rename kept can be the planned path of another identity (#166).
-        owner = self._put_back.pop(new_path or "", identity)
-        if owner != identity and self.current.get(owner) == new_path:
-            self._set_current(owner, None)
 
     def _set_current(self, identity: str, path: str | None) -> None:
         if path:

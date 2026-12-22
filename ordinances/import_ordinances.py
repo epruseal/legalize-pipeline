@@ -233,6 +233,8 @@ def _publish(
             if commit and previous_path:
                 current = _frontmatter_from_markdown(repo_dir / previous_path)
                 published = _sort_key({"metadata": current, "rel_path": previous_path})[:2]
+            if not entry["repeal"]:
+                published = max(published or (), guard.newest_lost(entry["identity"]))
             if published and published > _sort_key(entry)[:2]:
                 raise ValueError(
                     f"Older revision {entry['serial']} would replace a newer ordinance; "
