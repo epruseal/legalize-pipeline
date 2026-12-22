@@ -12,6 +12,7 @@ Scope:
 - `render_spec.md`: path and frontmatter rendering contract mirrored by the Rust compiler.
 - `byls_metadata.py`: attachment metadata helpers.
 - `snapshot.py`: source-current selection and final tree reconciliation.
+- `identity_reissue.py`: rules that accept a rule ID reissued by the source for one serial.
 - `validate.py`: frontmatter, binary files, and current source coverage.
 
 The default fetch omits `knd` and collects all rule types with `nw=2`.
@@ -79,6 +80,27 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 - 예약 검사 중 일일 장부를 읽거나 저장하지 못하면 송신을 중단합니다. 봉인이 무효로 남아 다른 실행도 차단됩니다. 파일 교체 뒤 장애가 나면 일일 차감이 남을 수 있습니다. 자동 환급하지 않습니다.
 
 첨부 렌더링을 켜면 링크 없는 항목, 원문 누락, 원문 크기나 해시 불일치를 거부합니다. 기존 경로를 다른 ID가 소유하면 접미사를 배정합니다. 충돌 판본 상세와 스냅샷은 실행별로 검증한 뒤 게시 직전에 반영합니다. 쓰기 오류나 게시 거부 시 이전 캐시를 복원합니다. 프로세스 강제 종료나 복원 중 저장 장치 장애에는 자동 복구를 보장하지 않습니다.
+
+## 행정규칙ID 재발급
+
+원천은 이미 낸 행정규칙일련번호에 새 행정규칙ID를 붙여 다시 내기도 합니다(#116). 그러면 게시 이력의 한 일련번호에 ID가 둘 이상 남습니다. 증분 게시는 아래 규칙 A나 B를 만족하는 경우만 통과시킵니다(사용자 결정, #116). 이때 원천이 지금 주는 ID가 정본이고, 나머지 ID는 옛 표기입니다. 판정 코드는 `identity_reissue.py`에 있습니다.
+
+두 규칙에 공통인 조건은 다음과 같습니다.
+
+- 그 일련번호의 게시 근거가 모두 본문입니다. 폐지 기록이 하나라도 있으면 대상이 아닙니다.
+- 게시된 ID마다 원 게시가 있습니다.
+- 당회 원천 상세의 행정규칙ID가 게시된 ID 가운데 하나입니다.
+
+규칙별 조건은 다음과 같습니다.
+
+- 규칙 A: 그 일련번호로 게시한 모든 본문의 `행정규칙명`, `기관코드`, `발령번호`, `발령일자`가 서로 같고, 원천 상세의 네 값도 같습니다. 표식 없는 커밋의 본문도 비교합니다. 네 값 중 하나라도 비어 있으면 대상이 아닙니다.
+- 규칙 B: `data/known_identity_reissues.yaml`에 만료되지 않은 사용자 승인 항목이 있고, 항목의 `identities`가 게시된 ID 집합과 정확히 같습니다. 이때는 네 값을 비교하지 않습니다. 원천이 같은 일련번호에 다른 판본을 덮어 쓴 경우에 씁니다.
+
+통과한 일련번호의 본문은 정본 ID의 원 게시와만 대조합니다. 그 밖의 원 게시 검사는 그대로입니다. 정본 ID와 옛 ID는 실행 로그에 `Reissued administrative rule ID serial=... canonical=... previous=...`로 남습니다. 영수증의 `identity`는 원 게시가 여럿인 ID이므로 옛 ID일 수 있습니다. 기존 이력과 옛 ID의 커밋은 바꾸지 않습니다.
+
+그 밖의 ID 충돌은 게시를 중단합니다. 원천이 아직 게시하지 않은 ID를 주는 경우와 원천이 옛 ID로 되돌아간 경우도 중단합니다(#123).
+
+예외 목록에는 사용자 결정이 있는 일련번호만 올립니다. 항목 형식은 YAML 파일의 머리 주석에 있습니다. `expires_on` 날짜부터 그 항목은 무효이며 해당 일련번호는 다시 게시를 중단시킵니다. 만료 전에 원천 상태를 다시 확인하고, 연장하려면 사용자 승인을 다시 받습니다. 형식이 틀린 목록은 `IdentityReissueSchemaError`로 실행을 중단합니다.
 
 ## 자동 첨부 준비
 

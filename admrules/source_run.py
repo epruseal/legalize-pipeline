@@ -121,19 +121,29 @@ def verify_attachments(raw: bytes, content: bytes) -> list:
 
 
 class SourceRun:
-    def __init__(self, state):
+    def __init__(self, state, repo: Path | None = None):
         self.directory = cache.CACHE_DIR / 'source-evidence' / uuid4().hex
         self.originals = {key: frozenset(values) for key, values in state.originals.items() if len(values) > 1}
         self.targets = {serial: identity for identity, serial in self.originals}
         self.snapshot = None
         self.observed = {}
         self.decisions = {}
+        # A serial whose rule ID the source reissued (#116): the source ID becomes canonical in capture.
+        self.reissued = {}
+        self.canonical = {}
         if self.targets:
             evidence = revision_evidence(state)
+            if len(self.targets) != len(self.originals):
+                raise RebuildRequired('Ambiguous source identity or kind: several ambiguous IDs for one serial')
             for identity, serial in self.originals:
-                if (not serial.isascii() or not serial.isdecimal()
-                        or evidence.get(serial) != {('admrules', identity)}):
+                if not serial.isascii() or not serial.isdecimal():
                     raise RebuildRequired(f'Ambiguous source identity or kind: {identity}/{serial}')
+                if evidence.get(serial) == {('admrules', identity)}:
+                    continue
+                from .identity_reissue import reissued_identities
+                if repo is None or reissued_identities(repo, state.originals, state.fields, evidence, serial) is None:
+                    raise RebuildRequired(f'Ambiguous source identity or kind: {identity}/{serial}')
+                self.reissued[serial] = (repo, state.originals, state.fields, evidence)
 
     def capture(self, serial: str, raw: bytes) -> None:
         from .import_admrules import metadata_from_raw
@@ -141,6 +151,12 @@ class SourceRun:
         identity = self.targets[serial]
         root, _ = parse_xml(raw, context='admrule source observation')
         metadata = metadata_from_raw(raw)
+        if serial in self.reissued:
+            from .identity_reissue import accepts_source
+            if not accepts_source(*self.reissued[serial], serial, metadata['행정규칙ID'],
+                                  xml_to_markdown(raw).encode()):
+                raise RebuildRequired(f'Invalid source detail: {identity}/{serial}')
+            identity = self.canonical[serial] = metadata['행정규칙ID']
         ids = {(node.text or '').strip() for node in root.iter('행정규칙ID')}
         if (ids != {identity} or metadata['행정규칙ID'] != identity or not metadata['행정규칙명'].strip()
                 or metadata['행정규칙일련번호'] != serial or metadata['행정규칙종류'] not in VALID_ADMRULE_TYPES
@@ -185,7 +201,7 @@ class SourceRun:
                     registry[next(iter(entries))[0].decode()] = identity
         for serial, identity in sorted(self.targets.items()):
             raw = self.read(serial)
-            selected = selection is not None and selection.get(identity) == serial
+            selected = selection is not None and selection.get(self.canonical.get(serial, identity)) == serial
             path = get_admrule_path(metadata_from_raw(raw), registry=registry if selected else {})
             content = xml_to_markdown(raw).encode()
             hashes = verify_attachments(raw, content)

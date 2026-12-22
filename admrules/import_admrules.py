@@ -199,7 +199,14 @@ def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *,
                [(identity, blobs) for (identity, revision), blobs in originals.items() if revision == serial])
     records = evidence.get(serial, set())
     if records and {identity for _, identity in records} != {entry["identity"]}:
-        raise RebuildRequired("Administrative rule rebuild required: published serial identity changed")
+        from core.publication import publication_state
+        from .identity_reissue import accepts_source
+        # The source reissued the rule ID of this serial (#116). Verify against the canonical ID only.
+        if not accepts_source(repo, originals, publication_state(repo).fields, evidence, serial,
+                              entry["identity"], entry["markdown"].encode()):
+            raise RebuildRequired("Administrative rule rebuild required: published serial identity changed")
+        records = {("admrules", entry["identity"])}
+        matches = [match for match in matches if match[0] == entry["identity"]]
     was_repeal = ("admrules_repeal", entry["identity"]) in records
     if was_repeal != entry["repeal"] and records:
         raise RebuildRequired("Administrative rule rebuild required: published revision kind changed")
