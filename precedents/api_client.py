@@ -104,15 +104,14 @@ class NoResultError(RuntimeError):
         self.message = message
 
 
-def get_precedent_detail(prec_id: str | int, *, refresh: bool = False) -> bytes:
+def get_precedent_detail(prec_id: str | int, *, refresh: bool = False, write_cache: bool = True) -> bytes:
     """Fetch raw precedent detail XML by ID.
 
     Checks cache first unless ``refresh`` is true. Fetches from API if not cached,
-    validates that the
-    response root tag is ``PrecService``, stores to cache, and returns raw
-    XML bytes. Raises :class:`NoResultError` for the "no matching precedent"
-    error response so the caller can record the ID in the negative cache
-    without polluting the positive cache.
+    validates that the response root tag is ``PrecService``, stores to cache unless
+    ``write_cache`` is false, and returns raw XML bytes. Raises :class:`NoResultError`
+    for the "no matching precedent" error response so the caller can record the ID
+    in the negative cache without polluting the positive cache.
     """
     prec_id = str(prec_id)
 
@@ -139,5 +138,6 @@ def get_precedent_detail(prec_id: str | int, *, refresh: bool = False) -> bytes:
         # Treat any non-PrecService root as a no-result response and do not cache.
         raise NoResultError(prec_id, (root.text or "").strip() or f"unexpected root <{root.tag}>")
 
-    cache.put_detail(prec_id, raw)
+    if write_cache:
+        cache.put_detail(prec_id, raw)
     return raw

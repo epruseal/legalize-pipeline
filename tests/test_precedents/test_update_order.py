@@ -129,7 +129,7 @@ def test_run_uses_id_window_without_persisting_probe_no_result(monkeypatch, tmp_
         lambda prec_id: added_no_result.append(prec_id),
     )
 
-    def detail_stub(prec_id, *, refresh=False):
+    def detail_stub(prec_id, *, refresh=False, write_cache=True):
         assert refresh is False
         if prec_id == "101":
             return _valid_prec_xml("101")
@@ -174,7 +174,7 @@ def test_run_records_date_search_no_result(monkeypatch, tmp_path):
         lambda prec_id: added_no_result.append(prec_id),
     )
 
-    def detail_stub(prec_id, *, refresh=False):
+    def detail_stub(prec_id, *, refresh=False, write_cache=True):
         raise update_mod.NoResultError(prec_id, "missing")
 
     monkeypatch.setattr(update_mod, "get_precedent_detail", detail_stub)
@@ -197,7 +197,7 @@ def test_run_refreshes_recent_candidates_and_allows_update_commits(monkeypatch, 
     monkeypatch.setattr(update_mod, "_collect_id_window_ids", lambda *args, **kwargs: [])
     monkeypatch.setattr(update_mod.cache, "load_no_result_ids", lambda: set())
 
-    def detail_stub(prec_id, *, refresh=False):
+    def detail_stub(prec_id, *, refresh=False, write_cache=True):
         calls.append((prec_id, refresh))
         return _valid_prec_xml("101")
 

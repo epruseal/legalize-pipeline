@@ -10,6 +10,9 @@ Usage:
     python -m precedents.update --days 7         # Last 7 days
     python -m precedents.update --dry-run        # Report without writing
 
+``--dry-run`` sends the same requests but writes no file: no Markdown, no commit,
+no detail cache and no no-result list (#121).
+
 The CLI prints one stats line. When ``errors`` is not 0, it then exits with
 status 1 (#103).
 """
@@ -245,6 +248,7 @@ def run(
             raw = get_precedent_detail(
                 prec_id,
                 refresh=refresh_recent and from_date_search,
+                write_cache=not dry_run,
             )
 
             parsed = parse_precedent_xml(raw)
@@ -269,7 +273,10 @@ def run(
                 committed += 1
 
         except NoResultError:
-            if from_date_search:
+            if from_date_search and dry_run:
+                # A recorded ID is never fetched again, so a preview must not record it (#121).
+                logger.info(f"[dry-run] Would record no-result: {prec_id}")
+            elif from_date_search:
                 cache.add_no_result_id(prec_id)
                 no_result_ids.add(prec_id)
                 logger.debug(f"No-result prec_id {prec_id} recorded")
@@ -304,7 +311,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Incremental precedent update")
     parser.add_argument("--days", type=int, default=180, help="Lookback days (default: 180)")
-    parser.add_argument("--dry-run", action="store_true", help="Report without writing")
+    parser.add_argument("--dry-run", action="store_true", help="Report without writing files, caches included. API requests are still sent")
     parser.add_argument("--output-dir", type=Path, default=PRECEDENT_KR_DIR)
     parser.add_argument(
         "--id-overlap",

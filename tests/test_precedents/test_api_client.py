@@ -80,6 +80,14 @@ def test_get_precedent_detail_refresh_bypasses_cache(tmp_path: Path):
 
 
 @responses_lib.activate
+def test_get_precedent_detail_without_cache_write_returns_and_does_not_store():
+    xml = (FIXTURES_DIR / "prec_detail_response.xml").read_bytes()
+    responses_lib.add(responses_lib.GET, f"{LAW_API_BASE}/lawService.do", body=xml, status=200)
+    assert prec_api.get_precedent_detail("123456", write_cache=False) == xml
+    assert prec_cache.get_detail("123456") is None
+
+
+@responses_lib.activate
 def test_get_precedent_detail_no_result_raises_and_does_not_cache():
     """Upstream returns <Law>일치하는 판례가 없습니다...</Law> for some IDs.
 
