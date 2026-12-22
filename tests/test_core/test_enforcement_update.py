@@ -1656,14 +1656,18 @@ def test_interrupt_after_the_start_reaps_the_process(tmp_path, monkeypatch):
 
 def test_ctrl_c_signal_inside_close_reaps_the_process(tmp_path, monkeypatch):
     # The condition of #96: a SIGINT handler raises while ``close`` waits for a process that is still
-    # running. SIGALRM stands in for SIGINT, so only this process gets it.
+    # running. SIGALRM stands in for SIGINT, so only this process gets it. A garbage collection at the signal
+    # can run the handler inside ``Popen.__del__``, which drops the exception, so no collection runs here (#138).
     fast = fake_fast_import(tmp_path, monkeypatch, 'cat >/dev/null\nexec sleep 30\n')
+    collects = gc.isenabled()
 
     def handler(signum, frame):
         raise KeyboardInterrupt
 
     previous = signal.signal(signal.SIGALRM, handler)
     try:
+        gc.disable()
+        gc.collect()  # objects of earlier tests go before the timer starts
         signal.setitimer(signal.ITIMER_REAL, 0.5)
         with pytest.raises(KeyboardInterrupt):
             fast.close()
@@ -1671,6 +1675,8 @@ def test_ctrl_c_signal_inside_close_reaps_the_process(tmp_path, monkeypatch):
         assert pipes_closed(fast)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
+        if collects:
+            gc.enable()
         signal.signal(signal.SIGALRM, previous)
         stop(fast.process)
 
