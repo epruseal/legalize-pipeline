@@ -1,4 +1,4 @@
-"""Run the shell steps of the workflows with real and failed commands (#93, #108).
+"""Run the shell steps of the workflows with real and failed commands (#93, #99, #108).
 
 Each test reads the step script from the workflow YAML and runs it with ``bash -e``.
 GitHub Actions uses that command for a ``run`` step without ``shell`` on Linux.
@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from tests.git_fault import FAILURES, git, new_repo, wrap_git
+from tests.test_python_version import minimum_versions, self_hosted_workflows
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 PUSH_WORKFLOWS = ["daily-admrule-update.yml", "daily-laws-update.yml",
@@ -267,6 +268,66 @@ def test_length_step_fails_on_an_unreadable_directory(tmp_path):
     assert result.returncode == 1
     assert result.stdout == f"{LENGTH_CHECK_ERROR} 1\n"
     assert "locked" in result.stderr  # find's own message
+
+
+# --- venv step --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def venv_step(tmp_path, monkeypatch):
+    """Return a function that runs the venv step with a fake ``python3`` and ``pip``.
+
+    The fake ``python3`` runs the ``-c`` code of the step in this Python with another version.
+    It records the ``-m venv`` call. ``activate`` and ``pip`` record their calls.
+    """
+    calls = tmp_path / "calls"
+    calls.touch()
+    root = tmp_path / "root"
+    bin_dir = tmp_path / "python-bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("WORKSPACE_ROOT", str(root))
+    monkeypatch.setenv("PIPELINE_REPO", "pipeline")
+
+    def write(name: str, body: str) -> None:
+        (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+
+    def run(workflow: str, version: str | None) -> tuple[subprocess.CompletedProcess, list[str]]:
+        info = version and tuple(int(part) for part in version.split("."))
+        write("pip", f'echo "pip $*" >> "{calls}"')
+        write("python3", "echo broken python3 >&2; exit 127" if version is None else f"""case "$1" in
+  -c) shift
+      exec "{sys.executable}" -c 'import sys; sys.version_info = {info}; exec(sys.argv.pop(1))' "$@" ;;
+  -V) echo "Python {version}" ;;
+  -m) echo "python3 $*" >> "{calls}"; mkdir -p "$3/bin"
+      echo 'echo activate >> "{calls}"' > "$3/bin/activate" ;;
+esac""")
+        result = run_step(step_script(workflow.rpartition("/")[2], command="-m venv"), tmp_path)
+        return result, calls.read_text().splitlines()
+
+    return run
+
+
+@pytest.mark.parametrize("version", ["3.9.20", "3.11.4", None])
+@pytest.mark.parametrize("workflow", self_hosted_workflows())
+def test_venv_step_fails_below_the_minimum_python(venv_step, workflow, version):
+    # 3.9 is above 3.11 in a string comparison. None is a python3 that cannot run.
+    result, calls = venv_step(workflow, version)
+    assert result.returncode == 1
+    found = "broken python3" if version is None else f"Python {version}"
+    minimum = minimum_versions()["AGENTS.md"]
+    assert result.stdout == f"::error::Python {minimum} or later is required, but python3 is {found}\n"
+    assert calls == []
+
+
+@pytest.mark.parametrize("version", ["3.11.5", "3.13.0"])
+@pytest.mark.parametrize("workflow", self_hosted_workflows())
+def test_venv_step_accepts_the_minimum_python(venv_step, tmp_path, workflow, version):
+    result, calls = venv_step(workflow, version)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    assert calls == [f"python3 -m venv {tmp_path}/root/.venv", "activate",
+                     "pip install -r pipeline/requirements.txt"]
 
 
 # --- manifest source -------------------------------------------------------------------
