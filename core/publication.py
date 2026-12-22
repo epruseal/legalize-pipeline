@@ -211,7 +211,27 @@ def _markers(message: bytes, key: str) -> list[bytes]:
         ("^" + re.escape(key) + r":([^\n]*)$").encode(), body, re.M)]
 
 
+_EXCLUSION_TITLE = "비현행 제외:".encode()
+_EXCLUSION_KEY = "비현행 제외 행정규칙일련번호"
+
+
+def _non_current_exclusion(message: bytes) -> bool:
+    """Tell whether a message has the form of an old non-current exclusion.
+
+    Upstream 9755036 to b23bf6c deleted a revision with 현행여부 N from HEAD
+    with this message. Such a commit is not a repeal (user decision, #112).
+    Only the message is read. An empty marker value counts as present.
+    """
+    if not message.startswith(_EXCLUSION_TITLE):
+        return False
+    serial = _markers(message, "행정규칙일련번호")
+    return (len(serial) == 1 and _markers(message, _EXCLUSION_KEY) == serial
+            and not _markers(message, "제개정구분") and not _markers(message, "제개정구분코드"))
+
+
 def _repeal(commit: _Commit) -> tuple[str, str, bool] | None:
+    if _non_current_exclusion(commit.message):
+        return None
     values = {}
     for key in ("행정규칙ID", "행정규칙일련번호", "제개정구분", "제개정구분코드"):
         found = _markers(commit.message, key)
