@@ -1,6 +1,8 @@
 """Read document publications and repeal evidence from the current ancestry."""
 from collections import Counter, defaultdict
+from contextlib import suppress
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -17,6 +19,8 @@ _ZERO = b"0" * 40
 _KEYS = {"laws": ("법령ID", "법령MST"), "admrules": ("행정규칙ID", "행정규칙일련번호")}
 # History evidence reads only these fields. Keep no other front matter per blob.
 _EVIDENCE_FIELDS = frozenset(key for keys in _KEYS.values() for key in keys)
+# Limit in seconds of the reap wait after ``_stop`` kills a reader process (#114).
+EXIT_GRACE = 5
 
 
 def document_fields(raw: bytes, *, cached: bool = True) -> dict:
@@ -88,6 +92,26 @@ class _Commit:
     changed: bool = False
 
 
+def _stop(process: subprocess.Popen) -> None:
+    """Close the pipes of a reader process, then kill and reap the process (#114).
+
+    A cleanup calls this function, so it does not replace the error or the Ctrl-C that ended the read. It
+    drops an input that the process did not read, because a flush can wait for the process. The commands
+    only read, so a kill loses nothing. The reap wait stops after ``EXIT_GRACE`` seconds. A process that
+    does not end in that time stays unreaped, for example one that is stuck in the kernel. After a
+    complete read the process is already reaped, and this function only closes the pipes.
+    """
+    with suppress(OSError):
+        process.stdout.close()
+    with suppress(OSError):
+        if process.stdin and not process.stdin.closed:
+            os.set_blocking(process.stdin.fileno(), False)
+            process.stdin.close()  # a flush that fails drops the input, and the descriptor still closes
+    with suppress(OSError, subprocess.TimeoutExpired):
+        process.kill()
+        process.wait(timeout=EXIT_GRACE)
+
+
 def _read_commits(repo: str, tip: str, *, single: bool = False) -> dict[str, _Commit]:
     # First-parent deltas describe each node, but traversal includes all reachable parents.
     command = ["git", "-C", repo, "log", "--root", "--raw", "-z", "--no-renames",
@@ -129,17 +153,12 @@ def _read_commits(repo: str, tip: str, *, single: bool = False) -> dict[str, _Co
         if process.wait():
             raise RuntimeError("Publication history read failed")
     finally:
-        process.stdout.close()
-        if process.poll() is None:
-            process.terminate()
-            process.wait()
+        _stop(process)
     return commits
 
 
 def read_blob(repo: Path, oid: bytes) -> bytes:
     """Read publication content from its blob OID, or reject the read."""
-    import os
-
     try:
         name = oid.decode("ascii")
         if not re.fullmatch(r"[0-9a-f]{40}", name):
@@ -173,12 +192,7 @@ def _read_fields(repo: str, commits: dict, fields: dict) -> None:
         if process.wait():
             raise RuntimeError("Publication object read failed")
     finally:
-        process.stdout.close()
-        if not process.stdin.closed:
-            process.stdin.close()
-        if process.poll() is None:
-            process.terminate()
-            process.wait()
+        _stop(process)
 
 
 def _identity(corpus: str, values: dict) -> str:
