@@ -70,12 +70,15 @@ def build(tmp_path, deletion):
         return f"{title}\n\n행정규칙일련번호: {serial}\n행정규칙ID: 96800\n"
 
     commit(marked("고시: 통계 (2025-199)", OLD), body(OLD, "Y"))
-    publication.publication_state(repo)  # Later commits update this state through remember_commit.
+    held = publication.publication_state(repo)  # Later commits update this state through remember_commit.
     commit(marked("고시: 통계 (2026-778)", NEW), body(NEW, "N"))
     commit(deletion, None)
     commit(marked("현행 스냅샷: 통계", OLD), body(OLD, "Y"))
     commit(marked("현행 스냅샷: 통계", NEW), body(NEW, "Y"))
+    # The same object must reach the final tip. A full reread would make a new state.
+    assert held.tip == publication.source_tip(repo)
     incremental = publication.publication_state(repo)
+    assert incremental is held
     fresh = publication._publications(str(repo.resolve()), publication.source_tip(repo))
     assert incremental.records == fresh.records
     assert incremental.originals == fresh.originals

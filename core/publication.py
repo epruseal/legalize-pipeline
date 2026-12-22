@@ -216,13 +216,12 @@ _EXCLUSION_KEY = "비현행 제외 행정규칙일련번호"
 
 
 def _non_current_exclusion(message: bytes) -> bool:
-    """Tell whether a commit is an old deletion of a non-current revision.
+    """Tell whether a message has the form of an old non-current exclusion.
 
-    Upstream 9755036 to b23bf6c deleted a revision with 현행여부 N from HEAD.
-    Such a commit is not a repeal (user decision, #112). An empty marker
-    value still counts as a present marker.
+    Upstream 9755036 to b23bf6c deleted a revision with 현행여부 N from HEAD
+    with this message. Such a commit is not a repeal (user decision, #112).
+    Only the message is read. An empty marker value counts as present.
     """
-    message = message.replace(b"\r\n", b"\n")
     if not message.startswith(_EXCLUSION_TITLE):
         return False
     serial = _markers(message, "행정규칙일련번호")
