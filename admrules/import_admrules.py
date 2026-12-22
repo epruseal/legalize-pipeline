@@ -325,11 +325,14 @@ def import_from_cache(
         # The work tree does not show a published repeal. An import that changes the repository directly
         # must not publish an older body after it (#161).
         direct = commit and original_publications is None
-        from core.publication import published
-        repealed: dict[str, tuple] = {}
-        for entry in entries if direct else ():
-            if entry["repeal"] and published(repo_dir, "admrules_repeal", entry["identity"], entry["serial"]):
-                repealed[entry["identity"]] = _sort_key(entry)[:2]
+        from core.publication import publication_state, published
+        # The commit has 1970-01-01 for an earlier date. Use the source date of a repeal that is in the input.
+        given = {(entry["identity"], entry["serial"]): _sort_key(entry)[:2] for entry in entries if entry["repeal"]}
+
+        def newest(identity: str, repeals: dict[str, str]) -> tuple:
+            return max((given.get((identity, serial)) or _document_key({"발령일자": date, "행정규칙일련번호": serial})[1]
+                        for serial, date in repeals.items()), default=())
+
         for entry in entries:
             entry["markdown"] = (spool / f"{entry.pop('spool')}.md").read_bytes().decode("utf-8")
             try:
@@ -347,7 +350,11 @@ def import_from_cache(
                     # Preserve earlier recovery records. Only check originals after the first mismatch.
                     if mismatch_count:
                         continue
-                if published(repo_dir, "admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]):
+                state = publication_state(repo_dir)
+                done = ("admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]) in state.records
+                repeals = state.repeals.get(entry["identity"], {})
+                del state  # A later read must not hold two states.
+                if done:
                     counters["skipped"] += 1
                     continue
                 owner, version = _document_key(_frontmatter_from_markdown(repo_dir / previous_path) if previous_path else {})
@@ -362,7 +369,9 @@ def import_from_cache(
                         defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                     continue
                 if direct and not entry["repeal"] and _sort_key(entry)[:2] < max(
-                        repealed.get(entry["identity"], ()), guard.newest_lost(entry["identity"])):
+                        newest(entry["identity"], repeals), guard.newest_lost(entry["identity"])):
+                    logger.warning("Deferred admrule serial=%s: ID=%s has a newer repeal or document in HEAD",
+                                   entry["serial"], entry["identity"])
                     defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                     continue
                 if original_publications is not None and not entry["repeal"]:

@@ -9,7 +9,7 @@ import pytest
 
 from admrules import import_admrules
 from core import git_engine
-from core.publication import PublicationReadError, document_fields
+from core.publication import PublicationReadError, discard_state, document_fields, publication_state
 from core.revision_guard import RevisionGuard, lost_documents
 from ordinances import import_ordinances
 from tests.git_fault import git, new_repo, wrap_git
@@ -231,6 +231,61 @@ def test_rule_body_older_than_a_published_repeal_waits_for_recovery(tmp_path, mo
     assert names(repo) == ["다른문서"]
     assert collector.run(repo, FIRST, OTHER, REPEAL, ("1", "102", "대상", "20200301", "폐지"), AGAIN)["committed"] == 2
     assert names(repo) == ["다른문서", "새이름"]
+
+
+@pytest.mark.parametrize("reread", [False, True], ids=["same-process", "new-process"])
+def test_rule_body_older_than_a_repeal_that_is_not_in_the_input_waits_for_recovery(tmp_path, monkeypatch, caplog, reread):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER, REPEAL)
+    if reread:
+        discard_state(repo)
+    counters = collector.run(repo, BODY)
+    assert (counters["committed"], counters["errors"], counters["recovery_pending"]) == (0, 0, 1)
+    assert "ID=1 has a newer repeal or document in HEAD" in caplog.text
+    assert names(repo) == ["다른문서"]
+    # A newer body of the same identity and an older body of another identity do not wait.
+    assert collector.run(repo, AGAIN, ("3", "104", "셋째", "20200301", "제정"))["committed"] == 2
+    assert names(repo) == ["다른문서", "새이름", "셋째"]
+
+
+def test_two_commits_of_one_repeal_give_the_newer_date(tmp_path):
+    """The order of the commits and the way of the read do not change the date."""
+    for days in (["2021-01-01", "2023-01-01"], ["2023-01-01", "2021-01-01"]):
+        repo = new_repo(tmp_path / days[0], commit="first")
+        state = publication_state(repo)
+        for day in days:
+            git_engine.commit_with_historical_date(repo, [], "고시: 대상 (3)\n\n행정규칙일련번호: 103\n행정규칙ID: 1\n제개정구분: 폐지", day, allow_empty=True)
+        assert publication_state(repo) is state
+        assert state.repeals == {"1": {"103": "2023-01-01"}}
+        discard_state(repo)
+        assert publication_state(repo).repeals == state.repeals
+
+
+def test_failed_rule_body_waits_for_recovery_after_the_next_repeal(tmp_path, monkeypatch):
+    """The body fails and the second repeal is published. The next input has only the body (#161)."""
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER, REPEAL)
+    body, repeal = ("1", "115", "새이름", "20210201", "일부개정"), ("1", "120", "대상", "20210301", "폐지")
+    with monkeypatch.context() as patch:
+        stop_once(patch, "commit", kill=False)
+        counters = collector.run(repo, body, repeal)
+    assert (counters["committed"], counters["errors"]) == (1, 1)
+    counters = collector.run(repo, body)
+    assert (counters["committed"], counters["recovery_pending"]) == (0, 1)
+    assert names(repo) == ["다른문서"]
+
+
+def test_rule_body_after_a_repeal_before_1970(tmp_path, monkeypatch):
+    """The commit of the repeal has 1970-01-01. The input or a later date gives the order."""
+    collector = Collector("admrules", monkeypatch)
+    first, repeal = ("1", "101", "대상", "19600101", "제정"), ("1", "103", "대상", "19650101", "폐지")
+    repo = seeded(collector, tmp_path / "input", first, repeal)
+    assert collector.run(repo, repeal, ("1", "105", "대상", "19680101", "제정"))["committed"] == 1
+    repo = seeded(collector, tmp_path / "later", first, repeal)
+    assert collector.run(repo, ("1", "106", "대상", "19700102", "제정"))["committed"] == 1
+    # Without the source date of the repeal, the body waits. It does not bring back a deleted rule.
+    repo = seeded(collector, tmp_path / "unknown", first, repeal)
+    assert collector.run(repo, ("1", "105", "대상", "19680101", "제정"))["recovery_pending"] == 1
 
 
 def test_rule_body_older_than_a_lost_document_waits_for_recovery(tmp_path, monkeypatch):

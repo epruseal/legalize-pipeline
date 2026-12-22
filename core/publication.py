@@ -90,6 +90,7 @@ class _Commit:
     message: bytes
     changes: list = field(default_factory=list)
     changed: bool = False
+    date: str = ""
 
 
 def _stop(process: subprocess.Popen) -> None:
@@ -115,7 +116,7 @@ def _stop(process: subprocess.Popen) -> None:
 def _read_commits(repo: str, tip: str, *, single: bool = False) -> dict[str, _Commit]:
     # First-parent deltas describe each node, but traversal includes all reachable parents.
     command = ["git", "-C", repo, "log", "--root", "--raw", "-z", "--no-renames",
-               "--no-abbrev", "--diff-merges=first-parent", "--format=%x00%H%x00%P%x00%T%x00%B%x00"]
+               "--no-abbrev", "--diff-merges=first-parent", "--date=short", "--format=%x00%H%x00%P%x00%T%x00%B%x00%ad%x00"]
     if single:
         command.append("-1")
     process = subprocess.Popen([*command, tip], stdout=subprocess.PIPE)
@@ -137,7 +138,8 @@ def _read_commits(repo: str, tip: str, *, single: bool = False) -> dict[str, _Co
                 continue
             if re.fullmatch(rb"[0-9a-f]{40}", token):
                 oid = token.decode()
-                current = _Commit(oid, next(reader).decode().split(), next(reader).decode(), next(reader))
+                current = _Commit(oid, next(reader).decode().split(), next(reader).decode(), next(reader),
+                                  date=next(reader).decode())
                 if oid in commits:
                     raise RuntimeError("Repeated publication commit")
                 commits[oid] = current
@@ -285,7 +287,7 @@ def _apply(commit: _Commit, paths: dict, counts: Counter, fields: dict, *, rever
                 tracked[identity].add(path)
 
 
-def _record(commit, fields, records, result_counts, parent_counts, parent_trees, deleted_identity=None, originals=None, repeal_sources=None):
+def _record(commit, fields, records, result_counts, parent_counts, parent_trees, deleted_identity=None, originals=None, repeal_sources=None, repeals=None):
     for path, _, new in commit.changes:
         if new == _ZERO:
             continue
@@ -319,6 +321,9 @@ def _record(commit, fields, records, result_counts, parent_counts, parent_trees,
         deleted = deleted_identity
     if empty or deleted:
         records.add(("admrules_repeal", identity, serial))
+        if repeals is not None:
+            dates = repeals.setdefault(identity, {})
+            dates[serial] = max(commit.date, dates.get(serial, ""))
         if repeal_sources is not None:
             raw = tuple(tuple(_markers(commit.message, key)) for key in
                         ("행정규칙ID", "제개정구분", "제개정구분코드"))
@@ -337,6 +342,8 @@ class _State:
     tree: str
     originals: dict = field(default_factory=dict)
     repeal_sources: dict = field(default_factory=dict)
+    # The author date of each repeal commit, by identity and serial. It is the issue date, but not before 1970.
+    repeals: dict = field(default_factory=dict)
 
 
 def _publications(repo: str, tip: str) -> _State:
@@ -394,11 +401,12 @@ def _publications(repo: str, tip: str) -> _State:
     empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     originals = {}
     repeal_sources = {}
+    repeals = {}
     for commit in commits.values():
         _record(commit, fields, records, saved_counts[commit.oid],
                 [saved_counts[parent] for parent in commit.parents],
-                [commits[parent].tree for parent in commit.parents] or [empty_tree], deleted.get(commit.oid), originals, repeal_sources)
-    return _State(tip, records, fields, head_paths, head_counts, commits[tip].tree, originals, repeal_sources)
+                [commits[parent].tree for parent in commit.parents] or [empty_tree], deleted.get(commit.oid), originals, repeal_sources, repeals)
+    return _State(tip, records, fields, head_paths, head_counts, commits[tip].tree, originals, repeal_sources, repeals)
 
 
 _SESSION_RECORDS = {}
@@ -419,7 +427,7 @@ def remember_commit(repo: Path, previous: str, paths: list[Path], message: str =
     repeal = _repeal(commit)
     prior = {("admrules", repeal[0]): state.counts[("admrules", repeal[0])]} if repeal else {}
     _apply(commit, state.paths, state.counts, state.fields)
-    _record(commit, state.fields, state.records, state.counts, [prior] if previous else [], [state.tree], originals=state.originals, repeal_sources=state.repeal_sources)
+    _record(commit, state.fields, state.records, state.counts, [prior] if previous else [], [state.tree], originals=state.originals, repeal_sources=state.repeal_sources, repeals=state.repeals)
     state.tip, state.tree = tip, commit.tree
 
 

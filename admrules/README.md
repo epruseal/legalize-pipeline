@@ -52,7 +52,8 @@ If the process was killed, the next import finds the files that `HEAD` has and t
 It deletes such a file from `HEAD` only with a revision of the same identity.
 It does not delete a newer revision, and it does not commit or restore other missing files.
 An import with `--limit` or a partial update does not publish a body that is older than such a file,
-or older than a published repeal in the same input. The body waits for recovery, and the command fails.
+or older than a published repeal. The body waits for recovery, and the command fails.
+If the repeal is not in the input, the import uses the date of its commit. That date is not before 1970, so an earlier body also waits.
 An import with `--limit`, a partial update or an import without `--commit` reserves the path of each current document.
 With `--commit`, it also reserves the paths of the files that `HEAD` has and the work tree does not.
 A new rule with the same name gets a suffix, also when the owner of the path leaves it in the same import.
