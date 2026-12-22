@@ -205,6 +205,16 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 feat|fix|chore|docs|ci: 설명
 ```
 
+## 시험 격리
+
+- 시험은 작업 공간(`WORKSPACE_ROOT`)에 파일이나 폴더를 남기지 않습니다. 쓰는 경로는 모두 `tmp_path` 아래로 돌립니다.
+- `tests/conftest.py`의 세션 가드가 수집 전과 마지막 시험 뒤의 상태를 대조합니다. 다르면 세션이 오류로 끝나고 메시지에 경로가 나옵니다. 가드가 보는 대상은 다음과 같습니다.
+  - 공유 캐시 폴더, checkpoint, 쿼터 원장, 실패 원장, 복구 원장과 잠금 파일의 내용 변경
+  - `CACHE_ROOT` 바로 아래와 이 checkout 전체의 이름, `core/config.py`가 정한 저장소 경로의 존재
+- 가드는 그 밖의 작업 공간 항목과 이미 있던 데이터 저장소의 내부를 보지 않습니다. 시험을 수집만 하는 실행(`--collect-only`)도 대조하지 않습니다. `__pycache__`는 바이트코드 쓰기를 끈 실행(`PYTHONDONTWRITEBYTECODE=1`)에서만 봅니다.
+- `--basetemp`는 이 checkout 밖에 둡니다. 가드가 도는 동안 이 checkout에 다른 파일을 만들면 가드가 실패합니다.
+- hypothesis 저장 폴더는 실행마다 새 임시 폴더입니다. 실패 예제를 다음 실행에서 다시 쓰려면 `HYPOTHESIS_STORAGE_DIRECTORY`에 checkout 밖의 경로를 지정합니다.
+
 ## Key Implementation Details
 
 ### 파일 경로 규칙 (laws/converter.py)

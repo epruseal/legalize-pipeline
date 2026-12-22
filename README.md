@@ -240,7 +240,7 @@ python -m laws.import_laws --from-cache --attachments
 
 기존 판의 첨부 재시도는 이미 게시한 Git 본문을 갱신하지 않습니다. 누락 상태를 반영하려면 새 저장소에서 rebuild가 필요합니다. 시행일 기준본 일일 증분은 게시 판본의 본문을 바꾸는 첨부 변경을 거부합니다("첨부 ON 기준본" 절). 이미 ON 모드로 게시한 판의 파일 교체나 원문 변경도 이 옵션이 자동 허용하지 않습니다.
 
-모의 회귀 검사는 저장소 루트에서 다음 명령으로 실행합니다. `--basetemp`에는 매 실행마다 새 작업 소유 경로를 지정합니다. 시험은 네트워크와 변환기를 모의 구현으로 대체합니다.
+모의 회귀 검사는 저장소 루트에서 다음 명령으로 실행합니다. `--basetemp`에는 매 실행마다 작업 공간 밖의 새 작업 소유 경로를 지정합니다. 시험은 네트워크와 변환기를 모의 구현으로 대체합니다.
 
 ```bash
 python -m pytest tests/test_core/test_attachments.py tests/test_laws tests/test_admrules tests/test_ordinances --basetemp=/path/to/new-owned-test-dir
