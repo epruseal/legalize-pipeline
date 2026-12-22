@@ -12,6 +12,7 @@
 | `fetch_cache.py` | API → 캐시 병렬 수집 |
 | `converter.py` | XML → Markdown + composite filename grammar |
 | `import_precedents.py` | 캐시 → Markdown 일괄 변환 |
+| `update.py` | 최근 판례 정기 갱신 (검색 → 상세 → Markdown → 커밋) |
 | `preflight_filename_audit.py` | 파일명 grammar 사전 측정 (N1/N2/SEP 결정) |
 | `dump_oracle.py` | Python ↔ Rust byte-equality oracle (JSONL) |
 
@@ -96,6 +97,20 @@ python -m precedents.import_precedents --git --output-dir PATH  # 선고일자 �
 - `--git`에서 게시 근거 읽기가 실패하면(`PublicationReadError`, 예: 중복 확인의 `git log`가 신호로 끝남) 그 자리에서 실행을 멈추고 종료 코드 1로 끝납니다. 통계 줄은 출력하지 않습니다. 그 항목의 Markdown 파일은 커밋되지 않은 채 작업 트리에 남고, 이미 만든 커밋도 남습니다. 원인을 해소한 뒤 같은 명령을 다시 실행하면 중복 확인으로 이어서 처리합니다.
 - 그 밖의 Git 명령 실패(`git add`, `git status`, `git commit`, `git rev-parse`)는 위의 항목 오류로 셉니다. 실패한 항목의 파일은 스테이지에 남을 수 있습니다.
 - 루트가 `PrecService`가 아닌 캐시 XML(이전 무결과 응답 잔여)은 파일 이름을 ERROR로 기록하고 파싱 오류로 셉니다. `python -m precedents.cleanup_no_result`로 정리합니다.
+
+### 정기 갱신 (`update`)
+
+```bash
+python -m precedents.update --days 180 --id-overlap 2000 --id-probe-horizon 500 --refresh-recent
+```
+
+`.github/workflows/daily-precedent-update.yml`이 매일 이 명령을 실행합니다.
+
+- 후보마다 상세 조회, Markdown 쓰기, 커밋을 하고 실패한 후보는 `errors`로 센 뒤 다음 후보로 진행합니다. 상세 API 조회 실패(일시적 실패 포함), 상세 캐시 읽기와 쓰기 실패, XML 파싱과 경로 계산과 Markdown 변환의 예외, Markdown 쓰기 실패, `git add`/`status`/`commit`/`rev-parse` 실패가 `errors`에 듭니다. 상세 조회의 무결과(`no_result`)와 변경 없음은 오류가 아닙니다. `git rev-parse`는 커밋 뒤에 실행하므로 이 실패에서는 `committed`가 실제 커밋 수보다 작을 수 있습니다.
+- 실행이 끝나면 `found= date_found= id_window_found= committed= no_result= errors=` 줄을 출력합니다. `errors`가 0이 아니면 그 뒤 `Precedent update incomplete: errors=<n>` 메시지(stderr)와 종료 코드 1로 끝납니다(#103). `--dry-run`도 같습니다. 목록 검색 실패, 무결과 목록(`_no_result_ids.txt`)의 읽기나 기록 실패는 통계 줄 없이 실행을 멈추고 0이 아닌 종료 코드로 끝납니다.
+- 실패한 실행에서 이미 만든 커밋은 로컬 저장소에 남습니다. 워크플로에서는 수집 단계가 실패하면 뒤 단계(파일명 검사, stale 파일 제거, push)를 건너뛰므로 그 실행의 커밋은 push되지 않습니다. 원격의 게시 이력은 바뀌지 않으며 중복 게시도 생기지 않습니다. 다음 실행은 원격 main을 새로 checkout하므로 그 커밋은 버려집니다.
+- 버려진 커밋의 재게시는 조건부입니다. 다음 실행이 같은 후보를 다시 찾아야 하고, `--refresh-recent`로 날짜 검색 후보의 상세를 다시 받으므로 그때의 응답으로 다시 커밋합니다. 후보가 날짜 창(`--days`)과 일련번호 창(`--id-overlap`, `--id-probe-horizon`) 밖으로 밀리거나, 다시 받은 상세가 무결과이면 그 후보는 정기 실행에서 게시되지 않습니다. 같은 후보가 계속 실패하면 원인을 고칠 때까지 정기 게시 전체가 멈추므로 이 위험이 커집니다.
+- 복구: 실패한 실행의 로그(`Failed prec_id`)와 그 기간의 후보를 원격 저장소의 `판례일련번호`와 상세 캐시(`{판례일련번호}.xml`)에 대조해 빠진 일련번호를 찾습니다. 그다음 `workflow_dispatch`에 더 큰 `days`나 `id_overlap`을 주어 다시 실행하거나 별도 복구를 합니다. `import_precedents --git`은 같은 일련번호의 커밋이 이미 있으면 건너뛰므로 기존 일련번호의 수정본은 반영하지 않습니다.
 
 ## 캐시 구조
 
