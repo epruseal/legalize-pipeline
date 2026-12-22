@@ -319,9 +319,12 @@ LEGALIZE-KR-WORKSPACE-ROOT/
 
 ```bash
 # 메타 워크스페이스 루트에서 모든 part 파일을 받은 뒤
-cat cache-YYYYMMDD.tar.zst.part* | zstd -d --long=27 -T0 | tar -xf -
+mkdir -p .cache
+cat cache-YYYYMMDD.tar.zst.part* | zstd -d --long=27 -T0 | tar -xf - -C .cache
 # .cache/detail, .cache/history, .cache/precedent, .cache/admrule, .cache/ordinance, .cache/images가 생성됩니다
 ```
+
+명령에 `-C .cache`가 없는 예전 릴리스 노트가 있습니다. 그 명령은 `.cache/`가 아니라 현재 폴더에 풀고, 파일 이름의 날짜도 실제 파일과 다를 수 있습니다(#146). 묶음 구조는 같으므로 그 릴리스도 위 명령으로 풉니다.
 
 그 후 이 저장소를 체크아웃:
 
