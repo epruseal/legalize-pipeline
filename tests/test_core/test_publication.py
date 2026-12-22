@@ -356,8 +356,14 @@ def test_legacy_message_original_needs_body_identity_and_serial(tmp_path, front,
 LIVES_ON = "trap '' TERM\n{answer}i=0\nwhile [ $i -lt 300 ]; do sleep 0.1 >/dev/null; i=$((i+1)); done\n"
 # The history answer also closes the output, because the buffered read of the history waits for its end.
 WRONG_ANSWER = {'history': "printf 'bad\\0'\nexec >&-\n", 'blobs': "read line\necho 'bad header'\n"}
-WRONG_ANSWER_ERROR = {'history': 'Invalid publication change record', 'blobs': 'Publication object is not a blob'}
-READERS = ['history', 'blobs']
+WRONG_ANSWER['metadata'] = WRONG_ANSWER['blobs']
+WRONG_ANSWER_ERROR = {
+    'history': (RuntimeError, 'Invalid publication change record'),
+    'blobs': (RuntimeError, 'Publication object is not a blob'),
+    'metadata': (subprocess.CalledProcessError, "'git cat-file --batch' returned non-zero exit status 1"),
+}
+BLOB_READERS = ['blobs', 'metadata']  # ``metadata`` reads the HEAD blobs in laws/generate_metadata.py (#125)
+READERS = ['history', *BLOB_READERS]
 
 
 @pytest.fixture
@@ -386,6 +392,9 @@ def reader(tmp_path, monkeypatch):
         monkeypatch.setattr(publication.subprocess, 'Popen', start)
         if kind == 'history':
             return publication._read_commits(str(tmp_path), 'HEAD')
+        if kind == 'metadata':
+            from laws import generate_metadata
+            return list(generate_metadata._head_blobs(tmp_path, ['1' * 40]))
         commit = publication._Commit('c', [], 't', b'', [(b'kr/a.md', b'0' * 40, b'1' * 40)])
         return publication._read_fields(str(tmp_path), {'c': commit}, {})
 
@@ -435,7 +444,8 @@ def pipes_closed(process):
 @pytest.mark.parametrize('kind', READERS)
 def test_read_error_does_not_wait_for_a_process_that_ignores_sigterm(reader, kind):
     start = time.monotonic()
-    with pytest.raises(RuntimeError, match=WRONG_ANSWER_ERROR[kind]):
+    error, message = WRONG_ANSWER_ERROR[kind]
+    with pytest.raises(error, match=message):
         reader(kind, LIVES_ON.format(answer=WRONG_ANSWER[kind]))
     assert time.monotonic() - start < 15  # the process lives for 30 seconds
     [process] = reader.started
@@ -523,7 +533,8 @@ def interrupt_flush(process, interrupt, before):
     process.stdin = Input()
 
 
-def test_unsent_input_to_an_ended_process_keeps_the_interrupt(reader):
+@pytest.mark.parametrize('kind', BLOB_READERS)
+def test_unsent_input_to_an_ended_process_keeps_the_interrupt(reader, kind):
     # A terminal Ctrl-C also ends Git. The unsent request then cannot go out when the input closes (#114).
     interrupt = KeyboardInterrupt()
 
@@ -531,12 +542,13 @@ def test_unsent_input_to_an_ended_process_keeps_the_interrupt(reader):
         interrupt_flush(process, interrupt, lambda stdin: process.wait())
 
     with pytest.raises(KeyboardInterrupt) as error:
-        reader('blobs', 'exit 0\n', setup)
+        reader(kind, 'exit 0\n', setup)
     assert error.value is interrupt
     assert pipes_closed(reader.started[0])
 
 
-def test_full_input_does_not_hold_the_interrupt(reader):
+@pytest.mark.parametrize('kind', BLOB_READERS)
+def test_full_input_does_not_hold_the_interrupt(reader, kind):
     # A flush that waits would block until the process ends, because the process does not read its input.
     interrupt = KeyboardInterrupt()
 
@@ -551,7 +563,7 @@ def test_full_input_does_not_hold_the_interrupt(reader):
 
     start = time.monotonic()
     with pytest.raises(KeyboardInterrupt) as error:
-        reader('blobs', LIVES_ON.format(answer=''), lambda process: interrupt_flush(process, interrupt, fill))
+        reader(kind, LIVES_ON.format(answer=''), lambda process: interrupt_flush(process, interrupt, fill))
     assert error.value is interrupt
     assert time.monotonic() - start < 15
     [process] = reader.started

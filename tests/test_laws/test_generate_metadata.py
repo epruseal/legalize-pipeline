@@ -399,8 +399,9 @@ def test_metadata_source_rejects_work_tree_drift(tmp_path: Path, change):
         oid = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD:kr/법1/법률.md"],
                              check=True, capture_output=True, text=True).stdout.strip()
         (repo / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
-    expected = PublicationReadError if change == "missing" else PathCollision
-    with pytest.raises(expected):
+    expected, message = ((PublicationReadError, "Cannot verify metadata source") if change == "missing"
+                         else (PathCollision, "Metadata document"))
+    with pytest.raises(expected, match=message):
         gen_meta._require_metadata_source(repo)
 
 
