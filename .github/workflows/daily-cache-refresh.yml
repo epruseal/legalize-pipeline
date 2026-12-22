@@ -56,6 +56,11 @@ jobs:
 
       - name: Setup Python venv
         run: |
+          min=3.11.5  # tests/test_python_version.py compares this value with AGENTS.md.
+          python3 -c 'import sys; sys.exit(sys.version_info < tuple(map(int, sys.argv[1].split("."))))' "$min" || {
+            echo "::error::Python $min or later is required, but python3 is $(python3 -V 2>&1)"
+            exit 1
+          }
           python3 -m venv "$WORKSPACE_ROOT/.venv"
           . "$WORKSPACE_ROOT/.venv/bin/activate"
           pip install -r "$PIPELINE_REPO/requirements.txt"
