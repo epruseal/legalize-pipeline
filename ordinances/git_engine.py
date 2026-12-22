@@ -112,7 +112,7 @@ def commit_ordinance_deletion(
     index: SerialIndex | None = None,
     preserve_message: bool = False,
 ) -> bool:
-    """Commit a repeal, with the deletion of its document and of ``lost_paths`` (see ``LostDocuments``)."""
+    """Commit a repeal, with the deletion of its document and of ``lost_paths`` (see ``lost_documents``)."""
     paths = [Path(path) for path in (file_path, *(lost_paths or [])) if path]
     key = None if skip_dedup else f"자치법규일련번호: {serial_no}"
     return commit_with_historical_date(

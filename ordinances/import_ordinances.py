@@ -11,7 +11,7 @@ import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
-from core.git_engine import LostDocuments
+from core.git_engine import lost_documents
 
 from . import cache
 from .config import ORDINANCE_REPO
@@ -217,7 +217,6 @@ def _publish(
     *, commit: bool, skip_dedup: bool,
 ) -> None:
     index = SerialIndex() if commit and not skip_dedup else None
-    lost = LostDocuments(repo_dir, lambda fields: str(fields.get("자치법규ID", "")))
     committed_serials, published_versions = committed_metadata(repo_dir, index=index) if commit else (set(), {})
     for entry in sorted(entries, key=_sort_key):
         if not skip_dedup and entry["serial"] in committed_serials:
@@ -244,7 +243,8 @@ def _publish(
                 previous_path = latest_paths.pop(entry["identity"], None)
                 # Read the lost documents before the next line deletes one more file. The order check above
                 # reads the work tree, so it does not see a lost document that is newer than this repeal.
-                lost_paths = [path for path, fields in (lost.take(entry["identity"]) if commit else {}).items()
+                lost = lost_documents(repo_dir, entry["identity"], lambda fields: str(fields.get("자치법규ID", ""))) if commit else {}
+                lost_paths = [path for path, fields in lost.items()
                               if _sort_key({"metadata": fields, "rel_path": path})[:2] <= _sort_key(entry)[:2]]
                 deleted_path = previous_path if previous_path and _remove_stale_path(repo_dir, previous_path) else None
                 if deleted_path or lost_paths:
@@ -291,7 +291,6 @@ def _publish(
         except Exception:
             logger.exception("Failed importing ordinance ID=%s", entry["ordinance_id"])
             counters["errors"] += 1
-            lost.rescan()
 
 
 def main() -> None:

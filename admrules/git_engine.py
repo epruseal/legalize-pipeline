@@ -36,7 +36,7 @@ def commit_admrule_deletion(
     skip_dedup: bool = False,
     lost_paths: list[str] | None = None,
 ) -> bool:
-    """Commit a repeal, with the deletion of its document and of ``lost_paths`` (see ``LostDocuments``)."""
+    """Commit a repeal, with the deletion of its document and of ``lost_paths`` (see ``lost_documents``)."""
     paths = [Path(path) for path in (file_path, *(lost_paths or [])) if path]
     key = None
     if not skip_dedup:

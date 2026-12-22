@@ -2,11 +2,13 @@
 
 from pathlib import Path
 import shutil
+import subprocess
 
 import pytest
 
 from admrules import import_admrules
-from core.git_engine import LostDocuments
+from core import git_engine
+from core.git_engine import lost_documents
 from core.publication import PublicationReadError
 from ordinances import import_ordinances
 from tests.git_fault import git, new_repo, wrap_git
@@ -102,16 +104,44 @@ def test_second_repeal_makes_its_own_commit(tmp_path, collector):
     assert names(repo, "HEAD^") == names(repo) == ["다른문서"]
 
 
-def test_second_repeal_deletes_the_document_after_the_first_one_fails(tmp_path, monkeypatch, collector):
+SECOND = ("1", "120", "대상", "20210301", "폐지")
+AGAIN = ("1", "140", "대상", "20210501", "제정")
+
+
+@pytest.mark.parametrize("command", ["ls-files", "add -u", "commit"])
+@pytest.mark.parametrize(("same_run", "late", "expected"), [
+    ([SECOND], [], ["다른문서"]),
+    ([SECOND, ("1", "130", "대상", "20210401", "폐지")], [], ["다른문서"]),
+    ([("1", "115", "새이름", "20210201", "제정"), SECOND], [], ["다른문서"]),
+    ([AGAIN], [], ["다른문서", "대상"]),
+    ([], [AGAIN], ["다른문서", "대상"]),
+    ([], [("1", "140", "새이름", "20210501", "제정")], ["다른문서", "새이름"]),
+    ([], [SECOND], ["다른문서"]),
+    ([], [("1", "105", "대상", "20200601", "폐지")], ["다른문서"]),
+    ([], [("1", "105", "대상", "20200601", "일부개정")], ["다른문서"]),
+], ids=["second-repeal", "three-repeals", "new-name-then-repeal", "new-body", "late-new-body", "late-new-name",
+        "late-new-repeal", "late-old-repeal", "late-old-body"])
+def test_head_has_the_last_revision_after_the_first_repeal_fails(tmp_path, monkeypatch, collector, command,
+                                                                 same_run, late, expected):
+    """The first repeal fails one time. The same command then runs again, with the late revisions."""
     repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
-    absent = ("9", "100", "없는문서", "20201231", "폐지")  # The first lookup is before the failure.
-    second = ("1", "105", "대상", "20210201", "폐지")
+    real, failed = subprocess.run, []
+
+    def fail_once(args, *rest, **kwargs):
+        if not failed and args[0] == "git" and all(word in args for word in command.split()):
+            failed.append(args)
+            return subprocess.CompletedProcess(args, 128, *(("", "") if kwargs.get("text") else (b"", b"")))
+        return real(args, *rest, **kwargs)
+
     with monkeypatch.context() as patch:
-        wrap_git(tmp_path, patch, '*" commit "*"일련번호: 103"*', "exit 128")
-        counters = collector.run(repo, FIRST, OTHER, absent, REPEAL, second)
-    assert (counters["committed"], counters["errors"]) == (2, 1)
-    assert names(repo) == ["다른문서"]
-    assert git(repo, "status", "--porcelain") == ""
+        patch.setattr(git_engine.subprocess, "run", fail_once)
+        try:
+            collector.run(repo, FIRST, OTHER, REPEAL, *same_run)
+        except PublicationReadError:
+            pass  # The administrative rule import stops at a failed read.
+    assert failed
+    collector.run(repo, FIRST, OTHER, REPEAL, *same_run, *late)
+    assert names(repo) == expected
 
 
 @pytest.mark.parametrize("staged", [False, True], ids=["work-tree", "index"])
@@ -150,7 +180,7 @@ def test_repeal_does_not_commit_other_deletions(tmp_path, collector):
 
 
 def test_repeal_deletes_all_lost_files_of_one_identity(tmp_path, monkeypatch, collector):
-    monkeypatch.setattr(LostDocuments, "_BATCH", 1)
+    monkeypatch.setattr(git_engine, "_LOST_BATCH", 1)
     repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
     source = document(repo, "대상")
     copy = source.parent.with_name("사본") / "본문.md"
@@ -196,8 +226,8 @@ def test_repeal_keeps_a_newer_lost_revision_and_deletes_the_older_document(tmp_p
     assert names(repo) == ["다른문서", "새이름"]
 
 
-def lost(repo: Path) -> LostDocuments:
-    return LostDocuments(repo, lambda fields: str(fields.get("id", "")))
+def lost(repo: Path, identity: str) -> dict:
+    return lost_documents(repo, identity, lambda fields: str(fields.get("id", "")))
 
 
 def lost_fixture(path: Path) -> Path:
@@ -210,37 +240,36 @@ def lost_fixture(path: Path) -> Path:
     return repo
 
 
-def test_lost_documents_confirm_head_and_the_work_tree(tmp_path):
+def test_lost_documents_are_in_head_and_not_in_the_work_tree(tmp_path):
     repo = lost_fixture(tmp_path / "repo")
-    assert lost(repo).take("a") == {}
+    path = repo / "b" / "본문.md"
+    assert lost(repo, "a") == {}
     for name in ("a", "b"):
         (repo / name / "본문.md").unlink()
-    finder = lost(repo)
-    assert finder.take("a") == {"a/본문.md": {"id": "a"}}
-    assert finder.take("a") == {}
-    # After the scan, HEAD gets another document at the path, and the work tree loses it again.
-    (repo / "b" / "본문.md").write_text("---\nid: c\n---\n")
+    assert lost(repo, "a") == {"a/본문.md": {"id": "a"}}
+    # HEAD gets another document at the path, and the work tree loses it again.
+    path.write_text("---\nid: c\n---\n")
     git(repo, "add", "b")
     git(repo, "commit", "-q", "-m", "another document")
-    (repo / "b" / "본문.md").unlink()
-    assert finder.take("b") == {}
-    finder = lost(repo)
-    finder.take("none")
-    (repo / "b" / "본문.md").write_text("again")
-    assert finder.take("c") == {}
-    (repo / "b" / "본문.md").write_text("---\ntitle: no identity\n---\n")
+    path.unlink()
+    assert (lost(repo, "b"), lost(repo, "c")) == ({}, {"b/본문.md": {"id": "c"}})
+    git(repo, "add", "-u", "b")
+    assert lost(repo, "c") == {"b/본문.md": {"id": "c"}}
+    path.write_text("again")  # The index lost it, but the work tree has it.
+    assert lost(repo, "c") == {}
+    path.write_text("---\ntitle: no identity\n---\n")
     git(repo, "add", "b")
     git(repo, "commit", "-q", "-m", "no identity")
-    (repo / "b" / "본문.md").unlink()
-    assert lost(repo).take("") == {}
-    assert lost(new_repo(tmp_path / "unborn")).take("a") == {}
-    assert lost(tmp_path / "no-repository").take("a") == {}
+    path.unlink()
+    assert lost(repo, "") == {}
+    assert lost(new_repo(tmp_path / "unborn"), "a") == {}
+    assert lost(tmp_path / "no-repository", "a") == {}
 
 
-@pytest.mark.parametrize("command", ["diff-index", "cat-file --batch", "ls-tree"])
+@pytest.mark.parametrize("command", ["diff-index", "cat-file --batch"])
 def test_failed_lookup_is_not_an_empty_list(tmp_path, monkeypatch, command):
     repo = lost_fixture(tmp_path / "repo")
     (repo / "a" / "본문.md").unlink()
     wrap_git(tmp_path, monkeypatch, f'*" {command} "*', "kill -KILL $$")
     with pytest.raises(PublicationReadError, match=rf"^Cannot read publication HEAD: git {command.split()[0]} \(signal SIGKILL\)$"):
-        lost(repo).take("a")
+        lost(repo, "a")
