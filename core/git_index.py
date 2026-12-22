@@ -43,8 +43,10 @@ def verify_index(repo_dir: Path) -> None:
     if not any(stored):
         # Git writes zeros here with index.skipHash. A truncated index can also end in zeros, for example
         # in unset file times, and Git reads past its end. Nothing here can tell the two apart.
-        raise GitIndexError("Cannot read the Git index: it has no checksum. The file is truncated, "
-                            "or Git wrote it with index.skipHash")
+        raise GitIndexError(
+            "Cannot read the Git index: it has no checksum, so it cannot be checked. The file is truncated, or Git "
+            "wrote it with index.skipHash. For the second cause, run `git config index.skipHash false` and "
+            "`git update-index --force-write-index`")
     checksum.update(content)
     if stored != checksum.digest():
         raise GitIndexError("Cannot read the Git index: the file is truncated or damaged")

@@ -59,8 +59,10 @@ def test_index_without_a_checksum_is_an_error(tmp_path):
     git(repo, "config", "index.skipHash", "true")
     git(repo, "update-index", "--force-write-index")
     assert (repo / ".git" / "index").read_bytes()[-20:] == bytes(20)
-    with pytest.raises(PublicationReadError, match=r"^Cannot read the Git index: it has no checksum\. .*index\.skipHash$"):
+    with pytest.raises(PublicationReadError, match="^Cannot read the Git index: it has no checksum, ") as error:
         git_engine.file_is_tracked(repo, "b.md")
+    # These are the two commands that the message gives.
+    assert "`git config index.skipHash false` and `git update-index --force-write-index`" in str(error.value)
     git(repo, "config", "index.skipHash", "false")
     git(repo, "update-index", "--force-write-index")
     assert git_engine.file_is_tracked(repo, "b.md") is True

@@ -210,7 +210,7 @@ def test_stale_step_fails_on_a_damaged_index(tmp_path, identity):
     assert (repo / ".gitignore").read_text() == ignore
 
 
-@pytest.mark.parametrize("cut", ["issue-60-bytes", "inside-the-last-name", "in-zero-file-times"])
+@pytest.mark.parametrize("cut", ["issue-60-bytes", "inside-the-last-name", "in-zero-file-times", "in-untracked-cache"])
 def test_stale_step_fails_on_a_truncated_index(tmp_path, identity, cut):
     # #110: Git reads these indexes with status 0 or 1. Before, the step reported "already absent",
     # or it committed stats.json under the name stats.js.
@@ -219,15 +219,21 @@ def test_stale_step_fails_on_a_truncated_index(tmp_path, identity, cut):
         # read-tree writes zero file times, so the cut index ends in zeros.
         git(repo, "read-tree", "--empty")
         git(repo, "read-tree", "HEAD")
+    if cut == "in-untracked-cache":
+        # The entries stay complete, and the cut index ends in the zeros of this extension.
+        git(repo, "update-index", "--untracked-cache")
+        git(repo, "update-index", "--force-write-index")
     before = git(repo, "rev-parse", "HEAD")
     ignore = (repo / ".gitignore").read_text()
     index = repo / ".git" / "index"
     data = index.read_bytes()
     length = {"issue-60-bytes": 60, "inside-the-last-name": data.index(b"stats.json") + len("stats.js"),
-              "in-zero-file-times": 32}[cut]
+              "in-zero-file-times": 32,
+              "in-untracked-cache": data.find(bytes(20), data.find(b"UNTR")) + 20}[cut]
+    assert length < len(data)
     index.write_bytes(data[:length])
     lookup = subprocess.run(["git", "ls-files", "--error-unmatch", "metadata.json"], cwd=repo, capture_output=True)
-    assert lookup.returncode == (0 if cut == "inside-the-last-name" else 1)
+    assert lookup.returncode == (0 if cut in ("inside-the-last-name", "in-untracked-cache") else 1)
     result = run_stale_step(repo)
     assert result.returncode == 1
     assert "::error::Cannot read the Git index for metadata.json: the index check failed" in result.stdout
