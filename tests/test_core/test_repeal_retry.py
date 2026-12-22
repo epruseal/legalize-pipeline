@@ -102,6 +102,33 @@ def test_second_repeal_makes_its_own_commit(tmp_path, collector):
     assert names(repo, "HEAD^") == names(repo) == ["다른문서"]
 
 
+def test_second_repeal_deletes_the_document_after_the_first_one_fails(tmp_path, monkeypatch, collector):
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
+    absent = ("9", "100", "없는문서", "20201231", "폐지")  # The first lookup is before the failure.
+    second = ("1", "105", "대상", "20210201", "폐지")
+    with monkeypatch.context() as patch:
+        wrap_git(tmp_path, patch, '*" commit "*"일련번호: 103"*', "exit 128")
+        counters = collector.run(repo, FIRST, OTHER, absent, REPEAL, second)
+    assert (counters["committed"], counters["errors"]) == (2, 1)
+    assert names(repo) == ["다른문서"]
+    assert git(repo, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("staged", [False, True], ids=["work-tree", "index"])
+def test_repeal_reads_a_document_name_as_text(tmp_path, collector, staged):
+    pattern, other = ("1", "101", "규정[12]", "20200101", "제정"), ("2", "102", "규정1", "20200102", "제정")
+    repo = seeded(collector, tmp_path / "repo", pattern, other)
+    target = document(repo, "규정[12]")
+    target.unlink()
+    if staged:
+        git(repo, "add", "-A")
+    else:
+        document(repo, "규정1").unlink()
+    counters = collector.run(repo, pattern, other, ("1", "103", "규정[12]", "20210101", "폐지"))
+    assert (counters["committed"], counters["errors"]) == (1, 0)
+    assert names(repo) == ["규정1"]
+
+
 def test_repeal_does_not_commit_other_deletions(tmp_path, collector):
     repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
     unknown = {"README.md": "읽기\n", "가/본문.md": "front matter 없음\n", "나/본문.md": "---\n제목: [\n---\n",
@@ -146,14 +173,27 @@ def test_repeal_keeps_a_document_that_the_index_lost(tmp_path, collector):
     assert names(repo) == ["다른문서", "대상"]
 
 
-def test_repeal_keeps_a_newer_lost_revision(tmp_path, monkeypatch):
-    # The ordinance import refuses an older revision before this step.
-    collector = Collector("admrules", monkeypatch)
+def test_repeal_keeps_a_newer_lost_revision(tmp_path, collector):
     newer = ("1", "107", "대상", "20220101", "일부개정")
     repo = seeded(collector, tmp_path / "repo", newer, OTHER)
     document(repo, "대상").unlink()
     collector.run(repo, newer, OTHER, REPEAL)
     assert names(repo) == ["다른문서", "대상"]
+
+
+def test_repeal_keeps_a_newer_lost_revision_and_deletes_the_older_document(tmp_path, monkeypatch, collector):
+    renamed = ("1", "107", "새이름", "20220101", "일부개정")
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
+    with monkeypatch.context() as patch:
+        wrap_git(tmp_path, patch, '*" commit "*', "exit 128")
+        assert collector.run(repo, FIRST, OTHER, renamed)["errors"] == 1
+    assert collector.run(repo, FIRST, OTHER, renamed)["committed"] == 1
+    assert names(repo) == ["다른문서", "대상", "새이름"]
+    git(repo, "reset", "-q", "--hard")
+    document(repo, "새이름").unlink()
+    counters = collector.run(repo, FIRST, OTHER, REPEAL, renamed)
+    assert (counters["committed"], counters["errors"]) == (1, 0)
+    assert names(repo) == ["다른문서", "새이름"]
 
 
 def lost(repo: Path) -> LostDocuments:

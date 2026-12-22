@@ -16,10 +16,13 @@ from .process_status import exit_status
 
 logger = logging.getLogger(__name__)
 
+# A document name can have "[" or "*". Git must not read it as a pattern that matches another document (#141).
+_LITERAL_PATHS = {"GIT_LITERAL_PATHSPECS": "1"}
+
 
 def _run_git(*args: str, cwd: Path, env: dict | None = None) -> str:
     """Run a git command in cwd and return stdout."""
-    merged_env = {**os.environ, **(env or {})}
+    merged_env = {**os.environ, **_LITERAL_PATHS, **(env or {})}
     result = subprocess.run(
         ["git", *args],
         cwd=cwd,
@@ -49,6 +52,7 @@ def file_is_tracked(repo_dir: Path, file_path: Path) -> bool:
         ["git", "ls-files", "--error-unmatch", str(file_path)],
         cwd=repo_dir,
         capture_output=True,
+        env={**os.environ, **_LITERAL_PATHS},
     )
     from .publication import PublicationReadError
     if result.returncode not in (0, 1):
@@ -86,13 +90,18 @@ class LostDocuments:
     def take(self, identity: str) -> dict[str, dict]:
         """Return the path and the front matter of each lost document of ``identity``, one time.
 
-        The first call reads the repository. Later commits can change a path, so each call confirms that
-        HEAD still has the same document there and that the work tree has no file there.
+        The first call reads the repository, and so does the first call after ``rescan``. Later commits can
+        change a path, so each call confirms that HEAD still has the same document there and that the work
+        tree has no file there.
         """
         if self._documents is None:
             self._documents = self._scan()
         return {path: fields for path, blob, fields in self._documents.pop(identity, [])
                 if not os.path.lexists(self._repo / path) and self._head_blob(path) == blob}
+
+    def rescan(self) -> None:
+        """Read the repository again at the next ``take``. A failed commit can leave one more lost document."""
+        self._documents = None
 
     def _head_blob(self, path: str) -> bytes:
         # The output is "<mode> blob <blob>", a tab and the path. It is empty when HEAD does not have the path.

@@ -242,8 +242,10 @@ def _publish(
                 )
             if entry["repeal"]:
                 previous_path = latest_paths.pop(entry["identity"], None)
-                # Read the lost documents before the next line deletes one more file.
-                lost_paths = list(lost.take(entry["identity"])) if commit else []
+                # Read the lost documents before the next line deletes one more file. The order check above
+                # reads the work tree, so it does not see a lost document that is newer than this repeal.
+                lost_paths = [path for path, fields in (lost.take(entry["identity"]) if commit else {}).items()
+                              if _sort_key({"metadata": fields, "rel_path": path})[:2] <= _sort_key(entry)[:2]]
                 deleted_path = previous_path if previous_path and _remove_stale_path(repo_dir, previous_path) else None
                 if deleted_path or lost_paths:
                     counters["deleted"] += 1
@@ -289,6 +291,7 @@ def _publish(
         except Exception:
             logger.exception("Failed importing ordinance ID=%s", entry["ordinance_id"])
             counters["errors"] += 1
+            lost.rescan()
 
 
 def main() -> None:

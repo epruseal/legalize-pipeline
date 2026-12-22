@@ -401,6 +401,7 @@ def import_from_cache(
             except Exception:
                 logger.exception("Failed importing admrule serial=%s", entry["serial"])
                 counters["errors"] += 1
+                lost.rescan()
             finally:
                 del entry["markdown"]
         if mismatch_count:
