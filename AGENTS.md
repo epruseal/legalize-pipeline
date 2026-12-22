@@ -396,13 +396,13 @@ python -m precedents.fetch_cache --workers 3
 
 ### 초기 baseline 시드
 
-청정 복구 뒤 baseline을 처음부터 다시 만들 때 쓴다. `legalize-pipeline/`에서, 정기 수집이 돌지 않을 때 정기 수집과 같은 캐시와 `legalize-kr`로 진행한다.
+청정 복구 뒤 baseline을 처음부터 다시 만들 때 쓴다. `legalize-pipeline/`에서 정기 수집과 같은 캐시와 `legalize-kr`로 진행한다. 정기 수집이나 import처럼 같은 원장에 쓰는 작업이 돌지 않을 때 한다.
 `--dry-run`은 실패를 원장에 적지 않으므로 쓰지 않는다. 이 절차의 수집은 `legalize-kr`에 커밋하고 checkpoint를 옮기는 실제 수집이다.
 
 1. 시작 시각을 남기고 `daily-laws-update.yml`의 `Run update`와 같은 명령을 실행한다.
 
 ```bash
-SEED_START=$(date +%s)
+SEED_START=$(python -c 'import time; print(time.time())')
 python -m laws.update --days 14 --backfill-missing-from-cache
 ```
 
@@ -424,6 +424,6 @@ Path(".failure-baseline.json").write_text(json.dumps(baseline, ensure_ascii=Fals
 PY
 ```
 
-4. baseline의 실패가 모두 예상 범주인지 분류한다. 아니면 커밋하지 않고 원인을 고친다.
-5. `python -m laws._ci.delta_gate`를 실행한다. 새 실패로 나온 항목은 이전 실행이 원장에 남긴 실패다. 재시도해 해소하거나, 예상 범주로 확인한 항목만 baseline에 더한다. 확인하지 않은 항목을 원장에서 지우지 않는다.
-6. baseline을 pipeline 저장소에 커밋한다. `legalize-kr` 커밋은 정기 수집의 검증 단계를 거쳐 push한다.
+4. baseline의 실패가 모두 예상 범주인지 분류한다. 아니면 커밋하지 않고 원인을 고친 뒤 1번부터 다시 한다. `api_error`는 다시 실행해도 남을 때만 예상 범주로 본다.
+5. `python -m laws._ci.delta_gate`를 실행한다. `::error::`나 `::warning::`에 나온 항목은 이전 실행이 원장에 남긴 실패다. 재시도해 해소하거나, 예상 범주로 확인한 항목만 baseline에 더한다. `search_misses`는 재시도에 성공해도 원장에 남으므로, 게시를 확인한 이름만 원장에서 직접 지운다. 출력은 종류마다 20건까지만 보이므로, 종료 코드 0과 경고 없음이 될 때까지 되풀이한다.
+6. baseline을 pipeline 저장소에 커밋한다. `legalize-kr` 커밋은 `daily-laws-update.yml`의 `Validate`부터 `Report import failures`까지 통과한 뒤 push한다.
