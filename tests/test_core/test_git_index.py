@@ -1,4 +1,4 @@
-"""#110: a truncated index is an error, although ``git ls-files`` reads it with status 0 or 1."""
+"""#110, #137: a truncated or missing index is an error, although ``git ls-files`` reads it with status 0 or 1."""
 
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ import pytest
 from core import git_engine
 from core.git_index import GitIndexError, verify_index
 from core.publication import PublicationReadError
-from tests.git_fault import git, new_repo
+from tests.git_fault import FAILURES, damage_head_ref, git, new_repo, wrap_git
 
 NAMES = ["a/x.md", "a/y.md", "b.md"]
 # The Git commands that give each form of a valid index.
@@ -112,8 +112,54 @@ def test_index_path_from_the_environment(tmp_path, monkeypatch):
         git_engine.file_is_tracked(repo, "b.md")
 
 
-def test_missing_index_is_empty(tmp_path):
-    verify_index(new_repo(tmp_path / "repo"))
+def test_missing_index_is_empty_before_the_first_commit(tmp_path):
+    repo = new_repo(tmp_path / "repo")
+    assert not (repo / ".git" / "index").exists()
+    verify_index(repo)
+    assert git_engine.file_is_tracked(repo, "b.md") is False
+
+
+def test_missing_index_with_a_commit_makes_no_deletion_commit(tmp_path):
+    repo = repo_with_index(tmp_path / "repo")
+    (repo / "b.md").unlink()
+    head = git(repo, "rev-parse", "HEAD")
+    index = repo / ".git" / "index"
+    index.unlink()
+    with pytest.raises(PublicationReadError, match="^Cannot read the Git index: the file is missing, ") as error:
+        git_engine.commit_with_historical_date(repo, [Path("b.md")], "delete", "2026-01-01")
+    assert git(repo, "rev-parse", "HEAD") == head
+    assert not index.exists()
+    # This is the command that the message gives.
+    assert "Run `git reset` " in str(error.value)
+    git(repo, "reset", "-q")
+    assert git_engine.commit_with_historical_date(repo, [Path("b.md")], "delete", "2026-01-01") is True
+    assert git(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines() == ["a/x.md", "a/y.md"]
+
+
+@pytest.mark.parametrize("action,status", FAILURES)
+@pytest.mark.parametrize("command", ["rev-parse --verify", "symbolic-ref"])
+def test_failed_head_lookup_is_not_an_empty_index(tmp_path, monkeypatch, command, action, status):
+    repo = new_repo(tmp_path / "repo")
+    wrap_git(tmp_path, monkeypatch, f'*" {command} "*', action)
+    with pytest.raises(GitIndexError, match=rf"^Cannot read the Git index: the file is missing, and git "
+                                            rf"{command.split()[0]} cannot read HEAD {status}: "):
+        verify_index(repo)
+
+
+@pytest.mark.parametrize("damage", [
+    damage_head_ref,
+    lambda repo: (repo / ".git/refs/heads/main").write_bytes(b""),
+    lambda repo: (repo / ".git/refs/heads/main").write_bytes(bytes(41)),
+    pytest.param(lambda repo: (repo / ".git/refs/heads/main").chmod(0), marks=pytest.mark.skipif(
+        os.geteuid() == 0, reason="root reads a file without permissions")),
+], ids=["garbage", "empty", "zeros", "unreadable"])
+def test_missing_index_with_a_damaged_head_is_an_error(tmp_path, damage):
+    # git rev-parse gives 1 here, as it does before the first commit.
+    repo = repo_with_index(tmp_path / "repo")
+    (repo / ".git" / "index").unlink()
+    damage(repo)
+    with pytest.raises(GitIndexError, match=r"the file is missing, and git symbolic-ref cannot read HEAD \(exit code 128\): "):
+        verify_index(repo)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file without permissions")

@@ -34,7 +34,7 @@ core/                  # 파이프라인 공통 인프라
   counter.py           # 스레드 안전 진행 카운터
   attachments.py       # 별표와 별지 원문 링크 키, 첨부 캐시, 수집, kordoc 변환, 본문 덧붙임
   frontmatter.py       # 작업 트리 반복 스캔용 YAML front matter 파싱 캐시 (결과는 사본으로 반환)
-  git_index.py         # Git index 체크섬 대조, 잘린 index 거부 (python3 -m core.git_index)
+  git_index.py         # Git index 체크섬 대조, 잘린 index와 커밋이 있는데 없는 index 거부 (python3 -m core.git_index)
   compiler_handoff.py  # compiler 공포일 및 발령일 기준본 인수 검사
   enforcement_update.py # compiler 시행일 기준본 일일 증분 (python -m core.enforcement_update)
   admrule_originals.py # 행정규칙 시행일 게시 원본 보관소와 현행여부 단독 변경 판별

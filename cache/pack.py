@@ -159,8 +159,14 @@ def render_markdown(manifest: dict, date_str: str) -> str:
     subdirs = manifest["subdirs"]
     parts = manifest["parts"]
     created_at = manifest["created_at_utc"]
-    date_compact = date_str.replace("-", "")
-    tag = f"cache-{date_compact}"
+    # The part names have the date from before the archive build. The build can pass UTC
+    # midnight, so date_str can be a different day (#146). An interrupted run can leave its
+    # files in the staging folder. The name with the latest date is the archive of this run.
+    names = [p["filename"] for p in parts if ".tar.zst.part" in p["filename"]]
+    if names:
+        archive = max(names).partition(".part")[0]
+    else:
+        archive = f"cache-{date_str.replace('-', '')}.tar.zst"
 
     lines = [
         f"# 캐시 스냅샷 {date_str}",
@@ -178,7 +184,7 @@ def render_markdown(manifest: dict, date_str: str) -> str:
         "",
         "### 1. 파트 파일 다운로드",
         "",
-        "아래 **Release assets** 섹션에서 `" + tag + ".tar.zst.part*` 파일을 모두 받으세요.",
+        "아래 **Release assets** 섹션에서 `" + archive + ".part*` 파일을 모두 받으세요.",
         "sha256 체크섬으로 무결성을 확인하는 것을 권장합니다.",
         "",
         "### 2. 압축 해제",
@@ -186,8 +192,9 @@ def render_markdown(manifest: dict, date_str: str) -> str:
         "`zstd >= 1.4.4` 및 `--long=27` 옵션(128 MB 디코더 윈도우)이 필요합니다.",
         "",
         "```sh",
-        f"# 모든 파트를 한 번에 해제하여 워크스페이스 루트에 풀기",
-        f"cat {tag}.tar.zst.part* | zstd -d --long=27 -T0 | tar -xf -",
+        f"# 워크스페이스 루트에서 모든 파트를 한 번에 해제하여 .cache/ 아래에 풀기",
+        "mkdir -p .cache",
+        f"cat {archive}.part* | zstd -d --long=27 -T0 | tar -xf - -C .cache",
         "# .cache/detail/, .cache/history/, .cache/precedent/, .cache/images/, .cache/admrule/, .cache/ordinance/ 가 생성됩니다",
         "```",
         "",

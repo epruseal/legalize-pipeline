@@ -41,7 +41,7 @@ spec = json.loads(os.environ["PREC_TEST_SPEC"])
 def search_precedents(*, query, page, display, sort, date_range):
     return {"totalCnt": len(spec["serials"]),
             "precedents": [{"판례일련번호": s, "선고일자": "2024010" + s[-1]} for s in spec["serials"]]}
-def get_precedent_detail(prec_id, *, refresh=False):
+def get_precedent_detail(prec_id, *, refresh=False, write_cache=True):
     if prec_id in spec["fail"]:
         raise RuntimeError("detail API unavailable for " + prec_id)
     if prec_id in spec["no_result"]:
