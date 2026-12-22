@@ -591,5 +591,6 @@ def test_long_quoted_values_keep_memory_flat():
 def test_oc_value_adds_no_capturing_group():
     # A capturing group in a possessive repeat can raise SystemError on Python 3.11 (CPython
     # gh-101955, #98). This check counts the groups, name and value, and does not check their
-    # positions. Before you change the count, make sure that no possessive repeat holds a group.
+    # positions. Before you change the count, make sure that no possessive repeat holds a capturing
+    # group.
     assert OC_VALUE.groups == 2
