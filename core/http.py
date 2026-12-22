@@ -54,6 +54,9 @@ class _BudgetAdapter(requests.adapters.HTTPAdapter):
 # keeps the next character in the value (``a\ b``, #74). Other value characters, also after a
 # closing quote, stop at ``&``, whitespace, ``"``, ``<`` and ``>``. Possessive repeats keep no
 # backtracking state for each character of a long value (#70, #74).
+# Do not put a capturing group in a possessive repeat here. Use ``(?:...)``. Python 3.11, 3.12.0 to
+# 3.12.7 and 3.13.0 can raise ``SystemError`` for such a pattern (CPython gh-101955), and the
+# redaction then fails (#98). A group around the full repeat, such as group 2, is safe.
 _NAME_BEFORE = r"(?:(?<=OC=)|(?<=OC%3D)|(?<=%253D))"
 _UNCLEAR = _NAME_BEFORE + r"(?=[\"'\\])[^\r\n]*+"
 _OC_QUOTED = "|".join([
