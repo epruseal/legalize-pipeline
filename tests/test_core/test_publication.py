@@ -1,4 +1,5 @@
 """Check actual publications instead of message-only revision markers."""
+import errno
 import os
 import signal
 import subprocess
@@ -396,16 +397,33 @@ def reader(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def interrupt_soon():
-    """Raise KeyboardInterrupt in a blocked read. SIGALRM stands in for Ctrl-C, so only this process gets it."""
-    interrupt = KeyboardInterrupt()
+def interrupt_read():
+    """Return a setup that raises its ``interrupt`` in the first blocked read of the reader.
+
+    SIGALRM stands in for Ctrl-C, so only this process gets it. The timer starts in the read call. A slow
+    start of the process thus cannot move the interrupt to a point before the read (#114).
+    """
+    def setup(process):
+        stdout = process.stdout
+
+        def armed(read):
+            def call(*args):
+                signal.setitimer(signal.ITIMER_REAL, 0.2)
+                return read(*args)
+            return call
+
+        class Output:
+            closed = property(lambda self: stdout.closed)
+
+        process.stdout = output = Output()
+        output.read, output.readline, output.close = armed(stdout.read), armed(stdout.readline), stdout.close
 
     def handler(signum, frame):
-        raise interrupt
+        raise setup.interrupt
 
+    setup.interrupt = KeyboardInterrupt()
     previous = signal.signal(signal.SIGALRM, handler)
-    signal.setitimer(signal.ITIMER_REAL, 0.5)
-    yield interrupt
+    yield setup
     signal.setitimer(signal.ITIMER_REAL, 0)
     signal.signal(signal.SIGALRM, previous)
 
@@ -425,25 +443,30 @@ def test_read_error_does_not_wait_for_a_process_that_ignores_sigterm(reader, kin
 
 
 @pytest.mark.parametrize('kind', READERS)
-def test_ctrl_c_does_not_wait_for_a_process_that_ignores_sigterm(reader, interrupt_soon, kind):
+def test_ctrl_c_does_not_wait_for_a_process_that_ignores_sigterm(reader, interrupt_read, kind):
     start = time.monotonic()
     with pytest.raises(KeyboardInterrupt) as error:
-        reader(kind, LIVES_ON.format(answer=''))
-    assert error.value is interrupt_soon
+        reader(kind, LIVES_ON.format(answer=''), interrupt_read)
+    assert error.value is interrupt_read.interrupt
     assert time.monotonic() - start < 15
     [process] = reader.started
     assert process.returncode == -signal.SIGKILL and pipes_closed(process)
 
 
 @pytest.mark.parametrize('kind', READERS)
-def test_reap_wait_of_a_reader_has_a_time_limit(reader, interrupt_soon, monkeypatch, kind):
+def test_reap_wait_of_a_reader_has_a_time_limit(reader, interrupt_read, monkeypatch, kind):
     # The kill does not end the process at once, for example because the process is stuck in the kernel.
     from core import publication
     monkeypatch.setattr(publication, 'EXIT_GRACE', 0.2)
+
+    def setup(process):
+        interrupt_read(process)
+        process.kill = lambda: None
+
     start = time.monotonic()
     with pytest.raises(KeyboardInterrupt) as error:
-        reader(kind, LIVES_ON.format(answer=''), lambda process: setattr(process, 'kill', lambda: None))
-    assert error.value is interrupt_soon
+        reader(kind, LIVES_ON.format(answer=''), setup)
+    assert error.value is interrupt_read.interrupt
     assert time.monotonic() - start < 15
     [process] = reader.started
     assert process.returncode is None and pipes_closed(process)
@@ -451,14 +474,38 @@ def test_reap_wait_of_a_reader_has_a_time_limit(reader, interrupt_soon, monkeypa
 
 @pytest.mark.parametrize('step,failure', [('kill', PermissionError), ('wait', ChildProcessError)])
 @pytest.mark.parametrize('kind', READERS)
-def test_cleanup_error_keeps_the_interrupt_of_a_reader(reader, interrupt_soon, kind, step, failure):
+def test_cleanup_error_keeps_the_interrupt_of_a_reader(reader, interrupt_read, kind, step, failure):
     def refuse(*args, **kwargs):
         raise failure
 
+    def setup(process):
+        interrupt_read(process)
+        setattr(process, step, refuse)
+
     with pytest.raises(KeyboardInterrupt) as error:
-        reader(kind, LIVES_ON.format(answer=''), lambda process: setattr(process, step, refuse))
-    assert error.value is interrupt_soon
+        reader(kind, LIVES_ON.format(answer=''), setup)
+    assert error.value is interrupt_read.interrupt
     assert pipes_closed(reader.started[0])
+
+
+@pytest.mark.parametrize('kind', READERS)
+def test_output_close_error_keeps_the_interrupt_and_reaps_the_reader(reader, interrupt_read, kind):
+    # A failed close of the output does not replace the interrupt, and the other cleanup steps still run.
+    def setup(process):
+        interrupt_read(process)
+        close = process.stdout.close
+
+        def fail():
+            close()
+            raise OSError(errno.EBADF, 'Bad file descriptor')
+
+        process.stdout.close = fail
+
+    with pytest.raises(KeyboardInterrupt) as error:
+        reader(kind, LIVES_ON.format(answer=''), setup)
+    assert error.value is interrupt_read.interrupt
+    [process] = reader.started
+    assert process.returncode == -signal.SIGKILL and pipes_closed(process)
 
 
 def interrupt_flush(process, interrupt, before):

@@ -1,5 +1,6 @@
 """Read document publications and repeal evidence from the current ancestry."""
 from collections import Counter, defaultdict
+from contextlib import suppress
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -100,18 +101,15 @@ def _stop(process: subprocess.Popen) -> None:
     does not end in that time stays unreaped, for example one that is stuck in the kernel. After a
     complete read the process is already reaped, and this function only closes the pipes.
     """
-    process.stdout.close()
-    try:
+    with suppress(OSError):
+        process.stdout.close()
+    with suppress(OSError):
         if process.stdin and not process.stdin.closed:
             os.set_blocking(process.stdin.fileno(), False)
             process.stdin.close()  # a flush that fails drops the input, and the descriptor still closes
-    except OSError:
-        pass
-    try:
+    with suppress(OSError, subprocess.TimeoutExpired):
         process.kill()
         process.wait(timeout=EXIT_GRACE)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
 
 
 def _read_commits(repo: str, tip: str, *, single: bool = False) -> dict[str, _Commit]:
