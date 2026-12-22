@@ -144,6 +144,19 @@ def test_head_has_the_last_revision_after_the_first_repeal_fails(tmp_path, monke
     assert names(repo) == expected
 
 
+@pytest.mark.parametrize("setting", ["GLOB", "ICASE", "NOGLOB", "LITERAL"])
+def test_inherited_pathspec_setting_does_not_change_the_result(tmp_path, monkeypatch, collector, setting):
+    monkeypatch.setenv(f"GIT_{setting}_PATHSPECS", "1")
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
+    target = document(repo, "대상")
+    assert git_engine.file_is_tracked(repo, target.relative_to(repo))
+    assert not git_engine.file_is_tracked(repo, Path("없음.md"))
+    target.unlink()  # An earlier repeal deleted the document, and its commit failed.
+    counters = collector.run(repo, FIRST, OTHER, REPEAL)
+    assert (counters["committed"], counters["errors"]) == (1, 0)
+    assert names(repo) == ["다른문서"]
+
+
 @pytest.mark.parametrize("staged", [False, True], ids=["work-tree", "index"])
 def test_repeal_reads_a_document_name_as_text(tmp_path, collector, staged):
     pattern, other = ("1", "101", "규정[12]", "20200101", "제정"), ("2", "102", "규정1", "20200102", "제정")
@@ -235,6 +248,7 @@ def lost_fixture(path: Path) -> Path:
     for name in ("a", "b"):
         (repo / name).mkdir()
         (repo / name / "본문.md").write_text(f"---\nid: {name}\n---\n")
+        (repo / name / "별표.md").write_text(f"---\nid: {name}\n---\n")  # Not a document.
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "fixture")
     return repo
@@ -246,6 +260,7 @@ def test_lost_documents_are_in_head_and_not_in_the_work_tree(tmp_path):
     assert lost(repo, "a") == {}
     for name in ("a", "b"):
         (repo / name / "본문.md").unlink()
+        (repo / name / "별표.md").unlink()
     assert lost(repo, "a") == {"a/본문.md": {"id": "a"}}
     # HEAD gets another document at the path, and the work tree loses it again.
     path.write_text("---\nid: c\n---\n")

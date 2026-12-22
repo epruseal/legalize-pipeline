@@ -16,7 +16,8 @@ from .process_status import exit_status
 logger = logging.getLogger(__name__)
 
 # A document name can have "[" or "*". Git must not read it as a pattern that matches another document (#141).
-_LITERAL_PATHS = {"GIT_LITERAL_PATHSPECS": "1"}
+# Git refuses this setting together with the other two, so an inherited value of them is set to off.
+_LITERAL_PATHS = {"GIT_LITERAL_PATHSPECS": "1", "GIT_GLOB_PATHSPECS": "0", "GIT_ICASE_PATHSPECS": "0"}
 
 
 def _run_git(*args: str, cwd: Path, env: dict | None = None) -> str:
@@ -88,10 +89,11 @@ def lost_documents(repo_dir: Path, identity: str, identity_of: Callable[[dict], 
     if not identity or not source_tip(repo_dir):
         return documents
     # Each record is ":<old mode> <new mode> <old blob> <new blob> D", then the path.
-    output = _publication_output(repo_dir, "diff-index", "-z", "--no-renames", "--diff-filter=D", "HEAD", "--",
-                                 ":(glob)**/본문.md").split(b"\0")
+    # Select the documents here. An inherited pathspec setting can change the result of a pattern.
+    output = _publication_output(repo_dir, "diff-index", "-z", "--no-renames", "--diff-filter=D", "HEAD").split(b"\0")
     found = [(os.fsdecode(path), record.split()[2]) for record, path in zip(output[::2], output[1::2])]
-    found = [(path, blob) for path, blob in found if not os.path.lexists(repo_dir / path)]
+    found = [(path, blob) for path, blob in found
+             if os.path.basename(path) == "본문.md" and not os.path.lexists(repo_dir / path)]
     for start in range(0, len(found), _LOST_BATCH):
         batch = found[start:start + _LOST_BATCH]
         blobs = io.BytesIO(_publication_output(repo_dir, "cat-file", "--batch",
