@@ -19,12 +19,14 @@ status 1 (#103).
 
 import argparse
 import logging
+import os
 import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from core.atomic_io import atomic_write_text
+from core.process_status import exit_status
 
 from . import cache
 from .api_client import NoResultError, get_precedent_detail, search_precedents
@@ -66,28 +68,48 @@ def _frontmatter_serial(path: Path) -> str | None:
 
 
 def _iter_repo_serials(output_dir: Path) -> list[int]:
-    """Return current repository 판례일련번호 values without scanning .cache."""
-    try:
-        result = subprocess.run(
-            ["git", "grep", "-h", "^판례일련번호:", "--", "*.md"],
-            cwd=output_dir,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
-        result = None
+    """Return the 판례일련번호 values of the committed documents without scanning .cache.
 
-    serials: list[int] = []
-    if result is not None and result.returncode in (0, 1):
-        lines = result.stdout.splitlines()
-    else:
+    HEAD comes first. A missing or partial index hides files from ``git grep``, and the exit
+    status does not show it (#159). When HEAD is not readable, for example before the first
+    commit, the index gives the values. Outside a Git repository, the files give them.
+    """
+    # The options keep the user's grep configuration out of the output. The messages stay in
+    # English for the check below, and a partial clone does not fetch the objects that it lacks.
+    command = ["git", "grep", "-hG", "--no-line-number", "--no-column", "--no-color", "^판례일련번호:"]
+    env = {**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1"}
+    lines: list[str] | None = None
+    for revision in (["HEAD"], []):
+        try:
+            result = subprocess.run(
+                [*command, *revision, "--", "*.md"],
+                cwd=output_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+        except OSError:
+            break
+        # For a blob that Git cannot read, only stderr shows the error. The exit status is 0 or 1.
+        error = re.search(r"^(?:error|fatal): .*", result.stderr, re.MULTILINE)
+        if result.returncode in (0, 1) and not (revision and error):
+            lines = result.stdout.splitlines()
+            break
+        if revision:
+            logger.warning(
+                f"Cannot read the precedent IDs from HEAD{exit_status(result.returncode)}, "
+                f"so the Git index or the files give them: {error.group() if error else ''}"
+            )
+
+    if lines is None:
         lines = []
         for path in output_dir.rglob("*.md"):
             serial = _frontmatter_serial(path)
             if serial:
                 lines.append(f"판례일련번호: '{serial}'")
 
+    serials: list[int] = []
     for line in lines:
         match = _SERIAL_RE.match(line)
         if match:

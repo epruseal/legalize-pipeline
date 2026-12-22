@@ -1,11 +1,13 @@
 """Tests for deterministic precedent update ordering."""
 
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
 import precedents.update as update_mod
+from tests.git_fault import damage_head_ref, git, new_repo
 
 
 def _valid_prec_xml(serial: str, case_no: str = "2024다1") -> bytes:
@@ -74,6 +76,104 @@ def test_max_committed_precedent_id_reads_frontmatter_without_git(tmp_path):
     second.write_text("---\n판례일련번호: '200'\n---\n", encoding="utf-8")
 
     assert update_mod._max_committed_precedent_id(tmp_path) == 200
+
+
+def _write_doc(repo: Path, serial: str) -> None:
+    path = repo / "민사" / f"{serial}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"---\n판례일련번호: '{serial}'\n---\n", encoding="utf-8")
+
+
+@pytest.fixture
+def two_docs(tmp_path) -> Path:
+    """Return a repository that has the committed serials 100 and 200."""
+    repo = new_repo(tmp_path / "repo")
+    for serial in ("100", "200"):
+        _write_doc(repo, serial)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "documents")
+    return repo
+
+
+def _truncate_index(repo: Path) -> None:
+    index = repo / ".git" / "index"
+    data = index.read_bytes()
+    index.write_bytes(data[:len(data) // 2])
+
+
+@pytest.mark.parametrize("damage", [
+    pytest.param(lambda repo: None, id="complete"),
+    pytest.param(lambda repo: (repo / ".git" / "index").unlink(), id="missing"),
+    pytest.param(lambda repo: git(repo, "rm", "-q", "--cached", "민사/200.md"), id="partial"),
+    pytest.param(_truncate_index, id="truncated"),
+])
+def test_committed_serials_do_not_depend_on_the_index(two_docs, caplog, damage):
+    """#159: ``git grep`` without a revision does not find a file that the index lost."""
+    damage(two_docs)
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    assert not caplog.records
+    window = update_mod._collect_id_window_ids(two_docs, overlap=1, probe_horizon=1)
+    assert [item["판례일련번호"] for item in window] == ["199", "200", "201"]
+
+
+def test_git_trace_output_is_not_a_read_error(two_docs, caplog, monkeypatch):
+    git(two_docs, "rm", "-q", "--cached", "민사/200.md")
+    monkeypatch.setenv("GIT_TRACE", "1")
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("name, value", [
+    ("grep.lineNumber", "true"), ("grep.column", "true"), ("color.grep", "always"), ("grep.patternType", "fixed"),
+])
+def test_grep_configuration_does_not_hide_the_serials(two_docs, name, value):
+    git(two_docs, "config", name, value)
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+
+
+def test_partial_clone_does_not_fetch_the_missing_documents(two_docs, tmp_path, caplog):
+    git(two_docs, "config", "uploadpack.allowFilter", "true")
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", "--no-checkout", "--filter=blob:none", two_docs.as_uri(), str(clone))
+    before = git(clone, "count-objects", "-v")
+    assert update_mod._iter_repo_serials(clone) == []
+    assert git(clone, "count-objects", "-v") == before
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+
+
+def test_uncommitted_document_does_not_raise_the_maximum(two_docs):
+    _write_doc(two_docs, "300")
+    git(two_docs, "add", "-A")
+    assert update_mod._max_committed_precedent_id(two_docs) == 200
+
+
+@pytest.mark.parametrize("staged, expected", [(None, []), (False, []), (True, [300])],
+                         ids=["empty", "untracked", "staged"])
+def test_repository_without_a_commit_uses_the_index(tmp_path, staged, expected):
+    repo = new_repo(tmp_path / "repo")
+    if staged is not None:
+        _write_doc(repo, "300")
+    if staged:
+        git(repo, "add", "-A")
+    assert update_mod._iter_repo_serials(repo) == expected
+
+
+def _remove_blob(repo: Path) -> None:
+    blob = git(repo, "rev-parse", "HEAD:민사/200.md")
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+
+
+@pytest.mark.parametrize("damage, cause", [
+    (damage_head_ref, r"from HEAD \(exit code 128\), .*: fatal: "),
+    # Git exits with 0 here and finds only serial 100.
+    (_remove_blob, r"from HEAD, .*: error: .*unable to read"),
+], ids=["reference", "blob"])
+def test_unreadable_head_uses_the_index_and_logs_the_cause(two_docs, caplog, damage, cause):
+    damage(two_docs)
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    assert re.search(cause, record.getMessage())
 
 
 def test_collect_id_window_ids_rejects_negative_window(tmp_path):

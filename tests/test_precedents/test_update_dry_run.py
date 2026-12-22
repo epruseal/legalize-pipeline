@@ -75,13 +75,17 @@ def test_dry_run_with_an_empty_cache_writes_no_file(tmp_path, cache_dir, monkeyp
     assert "found=2 date_found=2 id_window_found=0 committed=0 no_result=1 errors=0" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("index", ["complete", "missing"])
 def test_dry_run_keeps_the_existing_caches_and_reports_what_a_real_run_writes(
-    tmp_path, cache_dir, monkeypatch, capsys, caplog,
+    tmp_path, cache_dir, monkeypatch, capsys, caplog, index,
 ):
     repo = new_repo(tmp_path / "repo")
     (repo / "old.md").write_text("---\n판례일련번호: '2'\n---\n", encoding="utf-8")
     git(repo, "add", "old.md")
     git(repo, "commit", "-q", "-m", "initial")
+    if index == "missing":
+        # The ID window comes from HEAD, so the result is the same (#159).
+        (repo / ".git" / "index").unlink()
     # The cached detail of serial 1 has another case number, so the log shows which detail was used.
     prec_cache.put_detail("1", _detail("1", "2023다9"))
     prec_cache.add_no_result_id("4")
