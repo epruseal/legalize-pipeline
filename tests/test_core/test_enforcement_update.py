@@ -2006,7 +2006,7 @@ def test_interrupt_in_the_last_close_of_replay_reaps_fast_import(root, monkeypat
 
     def interrupted_close(self):
         with monkeypatch.context() as patch:
-            interrupt_close_step(self, patch, 'read', interrupt)
+            interrupt_close_step(self, patch, 'wait', interrupt)
             original(self)
 
     monkeypatch.setattr(enforcement_update.FastImport, 'close', interrupted_close)
