@@ -110,7 +110,9 @@ python -m laws.audit_cache_vs_repo --fail-on-new-path-drift
 python -m laws.audit_cache_vs_repo --json
 ```
 
-### 증분 업데이트 (일일 실행)
+### 증분 업데이트 (수동 실행)
+
+정기 실행의 명령과 시각은 상위 `AGENTS.md`의 "정기 워크플로" 절에 있습니다.
 
 ```bash
 # 최근 14일

@@ -1,5 +1,9 @@
 """Tests for cache/pack.py."""
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -82,23 +86,47 @@ def test_git_head_refuses_a_signal_on_an_unborn_head_too(tmp_path: Path, monkeyp
 
 
 def test_collect_source_commits_reads_legalize_kr_from_the_law_checkout(tmp_path: Path, monkeypatch):
-    # #93: legalize-kr came from the parent of the cache root, not from the law checkout.
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
-    workspace = new_repo(tmp_path / "workspace", commit="workspace")
-    (workspace / ".cache").mkdir()
     law = new_repo(tmp_path / "law", commit="law")
-    commits = collect_source_commits(workspace / ".cache", law)
-    assert commits["legalize-kr"] == git(law, "rev-parse", "HEAD")
-    assert commits["legalize-kr"] != git(workspace, "rev-parse", "HEAD")
-    assert collect_source_commits(workspace / ".cache", tmp_path / "missing")["legalize-kr"] is None
+    assert collect_source_commits(law)["legalize-kr"] == git(law, "rev-parse", "HEAD")
+    assert collect_source_commits(tmp_path / "missing")["legalize-kr"] is None
 
 
 @pytest.mark.parametrize("action,status", FAILURES)
 def test_collect_source_commits_refuses_a_failed_law_head_read(tmp_path: Path, monkeypatch, action, status):
     # Only the law checkout fails, so the error cannot come from the pipeline HEAD read.
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
-    (tmp_path / "workspace" / ".cache").mkdir(parents=True)
     law = new_repo(tmp_path / "law", commit="law")
     wrap_git(tmp_path, monkeypatch, f'*" -C {law} rev-parse HEAD "*', action)
     with pytest.raises(RuntimeError, match=rf"^Cannot read the HEAD commit of law: git rev-parse {status}$"):
-        collect_source_commits(tmp_path / "workspace" / ".cache", law)
+        collect_source_commits(law)
+
+
+def test_manifest_does_not_record_a_leftover_precedent_checkout(tmp_path: Path):
+    # #107: this is the layout of weekly-cache-release.yml on a self-hosted runner.
+    # daily-precedent-update.yml leaves WORKSPACE_ROOT/precedent-kr there.
+    # Before #107, pack.py read precedent-kr beside WORKSPACE_ROOT.
+    workspace_root = tmp_path / "workspace" / "LEGALIZE-KR-WORKSPACE-ROOT"
+    law = new_repo(workspace_root / "legalize-kr", commit="law")
+    new_repo(workspace_root / "precedent-kr", commit="leftover")
+    new_repo(workspace_root.parent / "precedent-kr", commit="old path")
+    persistent = tmp_path / "persistent-cache"
+    (persistent / "precedent").mkdir(parents=True)
+    (persistent / "precedent" / "1.xml").write_text("x")
+    (workspace_root / ".cache").symlink_to(persistent)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    # Set each path, so that a local .env cannot replace it. load_dotenv keeps existing variables.
+    env = dict(os.environ, WORKSPACE_ROOT=str(workspace_root), LEGALIZE_KR_REPO=str(law),
+               PRECEDENT_KR_REPO=str(workspace_root / "precedent-kr"))
+    subprocess.run(
+        [sys.executable, "-m", "cache.pack", "--staging", str(staging),
+         "--cache-root", str(workspace_root / ".cache"),
+         "--manifest", str(staging / "manifest.json"), "--markdown", str(staging / "manifest.md")],
+        cwd=Path(__file__).resolve().parents[2], env=env, check=True,
+    )
+    commits = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))["source_commits"]
+    assert list(commits) == ["legalize-pipeline", "legalize-kr", "precedent-kr"]
+    assert commits["legalize-kr"] == git(law, "rev-parse", "HEAD")
+    assert commits["precedent-kr"] is None
+    assert "| precedent-kr | N/A |" in (staging / "manifest.md").read_text(encoding="utf-8")

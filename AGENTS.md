@@ -164,24 +164,53 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 | `PRECEDENT_KR_REPO` | 판례 데이터 저장소 | `WORKSPACE_ROOT/precedent-kr` |
 | `ADMRULE_KR_REPO` | 행정규칙 데이터 저장소 | `WORKSPACE_ROOT/admrule-kr` |
 | `ORDINANCE_KR_REPO` | 자치법규 데이터 저장소 | `WORKSPACE_ROOT/ordinance-kr` |
+| `LAW_API_REQUEST_DELAY_SECONDS` | API 호출 간격(초). `REQUEST_DELAY_SECONDS`를 정함 | `core/config.py`에 적힌 값 |
 
 ### core/config.py 주요 설정
 
-- `REQUEST_DELAY_SECONDS = 0.2` — API 호출 간격 (thread-safe throttle)
-- `MAX_RETRIES = 3` — 재시도 횟수 (exponential backoff)
-- `CONCURRENT_WORKERS = 5` — 병렬 workers 수
-- `BOT_AUTHOR = "legalize-kr-bot <bot@legalize.kr>"` — 자동 커밋 author
+값의 정본은 `core/config.py`입니다. 문서에는 요청과 병렬 처리의 기본값을 숫자로 적지 않습니다.
+
+- `REQUEST_DELAY_SECONDS`: API 호출 간격(초, thread-safe throttle)
+- `MAX_RETRIES`: 첫 요청이 실패한 뒤의 재시도 횟수
+- `BACKOFF_BASE_SECONDS`: 재시도 대기 시간의 기준(초)
+- `CONCURRENT_WORKERS`: 병렬 worker 수. `--workers`를 주면 그 값을 씁니다.
+- `BOT_AUTHOR = "legalize-kr-bot <bot@legalize.kr>"`: 자동 커밋 author
 
 ## CI/CD
 
-### daily-laws-update.yml (매일 13:00 KST)
+### 정기 워크플로
 
-1. `legalize-kr/legalize-kr` → `LEGALIZE-KR-WORKSPACE-ROOT/legalize-kr/`
-2. `legalize-kr/legalize-pipeline` → `LEGALIZE-KR-WORKSPACE-ROOT/legalize-pipeline/`
-3. `LEGALIZE_CACHE_DIR` secret으로 주입된 영속 캐시 → `LEGALIZE-KR-WORKSPACE-ROOT/.cache` 심볼릭 링크
-4. `python -m laws.update --days 14` 실행 (14일 lookback)
-5. `python -m laws.validate` 실행
-6. 데이터 저장소 push
+실행 시각, 명령과 단계의 정본은 `.github/workflows/`입니다. 워크플로를 바꾸면 이 표도 함께 고칩니다. `README.md`는 이 절을 가리킵니다.
+
+| 워크플로 | 예약 시각(KST) | 실행 명령 | 명령 뒤의 검증과 게시 |
+|---|---|---|---|
+| `daily-laws-update.yml` | 매일 19:00 | `python -m laws.update --days 14 --backfill-missing-from-cache` | `laws.validate`, `laws.audit_cache_vs_repo`, `laws.audit_history_vs_git`, `laws._ci.delta_gate`를 차례로 통과하면 `legalize-kr` push |
+| `daily-precedent-update.yml` | 매일 20:00 | `python -m precedents.update --days 180 --id-overlap 2000 --id-probe-horizon 500 --refresh-recent` | 파일 이름 길이(255바이트) 점검, `core.git_index`로 index를 확인하며 `metadata.json`과 `stats.json` 추적 해제, `precedent-kr` push |
+| `daily-admrule-update.yml` | 매일 21:00 | `python -m admrules.update --repo "$ADMRULE_KR_REPO" --days 14 --commit` | `admrules.validate`를 통과하면 `admrule-kr` push |
+| `daily-ordinance-update.yml` | 매일 22:00 | `python -m ordinances.update --repo "$ORDINANCE_KR_REPO" --days 14 --commit` | `ordinances.validate`를 통과하면 `ordinance-kr` push |
+| `daily-cache-refresh.yml` | 매일 23:00 | 아래 캐시 수집 명령 네 개 | 캐시 크기 요약, `cache.baseline`으로 파일 수 회귀 점검, 기준선 artifact 보관, 수집 실패 집계. 데이터 저장소에 push하지 않음 |
+| `weekly-cache-release.yml` | 일요일 00:00 | 필수 캐시 폴더를 확인하고 `tar`와 `zstd`로 묶어 나눈 뒤 `python -m cache.pack`으로 manifest 생성 | 조각 크기 점검, 조각이 둘 이상이면 이어 붙여 압축을 풀고 파일 목록이 나오는지 점검, `legalize-kr/legalize-pipeline` 릴리스 게시, 최근 4개를 남기고 오래된 캐시 릴리스 삭제(삭제 실패는 무시) |
+
+- cron은 UTC로 적혀 있습니다. 표의 시각은 9시간을 더한 값입니다.
+- 표의 검증 명령은 모듈 이름만 적습니다. 옵션은 워크플로 파일에서 확인합니다.
+- 여섯 워크플로는 동시 실행 그룹 `workspace-cache`를 함께 써서 한 번에 하나만 실행됩니다. 앞 작업이 길어지거나 GitHub 예약이 지연되면 예약 시각보다 늦게 시작합니다.
+- Actions 밖에서 직접 실행한 명령은 이 그룹에 들지 않아 정기 실행과 겹칠 수 있습니다. 같은 캐시나 실패 원장을 쓰는 수동 작업은 예약 시각을 피하고, 실행 중이거나 대기 중인 워크플로가 없는지 확인한 뒤 시작합니다. 예약 시각 직후에는 지연된 실행이 아직 목록에 없을 수 있으므로, 그날의 실행이 끝난 것을 확인합니다.
+
+워크플로는 명령을 실행하기 전에 다음을 준비합니다. 순서는 워크플로마다 조금 다릅니다.
+
+1. 필요한 데이터 저장소와 이 저장소를 `LEGALIZE-KR-WORKSPACE-ROOT/` 아래에 checkout
+2. `LEGALIZE_CACHE_DIR` secret으로 주입된 영속 캐시를 `LEGALIZE-KR-WORKSPACE-ROOT/.cache`에 심볼릭 링크로 연결
+3. 러너 Python 버전 확인, venv 생성과 의존성 설치
+4. 데이터 저장소에 push하는 네 워크플로는 git 작성자 설정, `daily-cache-refresh.yml`과 `weekly-cache-release.yml`은 디스크 여유 점검, 주간 릴리스는 `zstd` 버전 확인
+
+`daily-cache-refresh.yml`은 다음 명령을 차례로 실행합니다. 하나가 실패해도 나머지를 실행하고, 마지막 단계에서 워크플로를 실패로 끝냅니다. 워크플로 파일의 `env`가 법령 명령의 요청 간격(`LAW_API_REQUEST_DELAY_SECONDS`)과, 행정규칙과 자치법규 명령이 검사하는 일일 요청 예산(`LAW_API_DAILY_BUDGET`)을 정합니다. 이 값 없이 직접 실행하면 코드의 기본값이 적용됩니다.
+
+```bash
+python -m laws.fetch_cache --refresh-history --history-name-file laws/data/history_seed_names.txt --law-repo "$LEGALIZE_KR_REPO" --workers 5
+python -m precedents.fetch_cache
+python -m admrules.fetch_cache --published-repo "$GITHUB_WORKSPACE/LEGALIZE-KR-WORKSPACE-ROOT/admrule-kr"
+python -m ordinances.fetch_cache --history --display 500 --max-new-details 20000
+```
 
 ## Commit Convention
 
@@ -296,7 +325,7 @@ python -m precedents.fetch_cache --skip-list
 # 테스트용 (N건만)
 python -m precedents.fetch_cache --limit 100
 
-# 병렬 workers 수 조정 (기본값: 5)
+# 병렬 workers 수 조정
 python -m precedents.fetch_cache --workers 3
 ```
 
@@ -393,5 +422,38 @@ python -m precedents.fetch_cache --workers 3
 - **기존 실패 분류 후 baseline 갱신**: 현재 실패가 모두 예상 범주에 속함을 확인한 후에만 갱신.
 - **파일 위치**: `.failure-baseline.json` → `legalize-pipeline/`; `known_empty_history.yaml` → `legalize-pipeline/laws/`.
 - **hash-truncated stem 원래 이름 복구**: `.omc/logs/history-recovery-{date}.txt` 또는 `laws.api_client.search_laws(stem_prefix)`.
-- **초기 baseline 시드**: 청정 복구 후 `python -m laws.update --days 7 --dry-run` → `$LEGALIZE_CACHE_DIR/.failed_msts.json` 검사 → `cp` → commit.
 - **금지 사항**: 레드 실행에서 baseline 갱신 금지.
+
+### 초기 baseline 시드
+
+청정 복구 뒤 baseline을 처음부터 다시 만들 때 쓴다. `legalize-pipeline/`에서 정기 수집과 같은 캐시와 `legalize-kr`로 진행한다. 정기 수집이나 import처럼 같은 원장에 쓰는 작업이 돌지 않을 때 한다.
+`--dry-run`은 실패를 원장에 적지 않으므로 쓰지 않는다. 이 절차의 수집은 `legalize-kr`에 커밋하고 checkpoint를 옮기는 실제 수집이다.
+
+1. 시작 시각을 남기고 `daily-laws-update.yml`의 `Run update`와 같은 명령을 실행한다.
+
+```bash
+SEED_START=$(python -c 'import time; print(time.time())')
+python -m laws.update --days 14 --backfill-missing-from-cache
+```
+
+2. 종료 코드 0과 `Update done: committed=..., errors=...` 로그를 모두 확인한다. 하나라도 없으면 baseline을 만들지 않고 원인을 고친 뒤 1번부터 다시 한다. `LAW_OC`가 없으면 수집하지 않고도 종료 코드 0으로 끝나며 이 로그가 없다.
+3. 같은 셸에서 이번 실행이 기록한 실패만 골라 baseline을 쓴다. 캐시의 원장은 바꾸지 않는다. 실패가 없으면 원장 파일이 없어도 빈 baseline이 된다.
+
+```bash
+python - "${SEED_START:?}" <<'PY'
+import json, sys
+from pathlib import Path
+from laws.failures import get_failed_msts, get_search_misses
+
+start = float(sys.argv[1])
+baseline = {
+    "failed_msts": {k: v for k, v in get_failed_msts(strict=True).items() if v.get("failed_at", 0) >= start},
+    "search_misses": {k: v for k, v in get_search_misses().items() if v.get("last_attempt_at", 0) >= start},
+}
+Path(".failure-baseline.json").write_text(json.dumps(baseline, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+```
+
+4. baseline의 실패가 모두 예상 범주인지 분류한다. 아니면 커밋하지 않고 원인을 고친 뒤 1번부터 다시 한다. `api_error`는 다시 실행해도 남을 때만 예상 범주로 본다.
+5. `python -m laws._ci.delta_gate`를 실행한다. `::error::`나 `::warning::`에 나온 항목은 이전 실행이 원장에 남긴 실패다. 재시도해 해소하거나, 예상 범주로 확인한 항목만 baseline에 더한다. `search_misses`는 재시도에 성공해도 원장에 남으므로, 게시를 확인한 이름만 원장에서 직접 지운다. 출력은 종류마다 20건까지만 보이므로, 종료 코드 0과 경고 없음이 될 때까지 되풀이한다.
+6. baseline을 pipeline 저장소에 커밋한다. `legalize-kr` 커밋은 `daily-laws-update.yml`의 `Validate`부터 `Report import failures`까지 통과한 뒤 push한다.
