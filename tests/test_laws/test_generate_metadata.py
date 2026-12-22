@@ -405,6 +405,35 @@ def test_metadata_source_rejects_work_tree_drift(tmp_path: Path, change):
         gen_meta._require_metadata_source(repo)
 
 
+def test_metadata_source_drift_reaps_the_blob_process(tmp_path: Path, monkeypatch):
+    # The caller raises while the blob generator waits at its yield, so the release of the generator stops Git (#125).
+    import subprocess
+    from laws.import_laws import PathCollision
+    repo = _committed_repo(tmp_path)
+    for path in (repo / "kr").rglob("*.md"):
+        path.write_bytes(path.read_bytes() + b"\n")
+    started = []
+
+    class Popen(subprocess.Popen):
+        def __init__(self, command, *args, **kwargs):
+            super().__init__(command, *args, **kwargs)
+            if "--batch" in command:
+                started.append(self)
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
+    try:
+        gen_meta._require_metadata_source(repo)
+    except PathCollision as error:  # ``pytest.raises`` would keep the traceback, and thus the generator
+        message = str(error)
+    [process] = started
+    try:
+        assert message == "Metadata document bytes differ from HEAD"
+        assert process.returncode is not None and process.stdin.closed and process.stdout.closed
+    finally:
+        process.kill()
+        process.wait()
+
+
 def _requested_blobs(monkeypatch) -> list[list[str]]:
     requests = []
     original = gen_meta._head_blobs
