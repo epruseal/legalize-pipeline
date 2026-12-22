@@ -116,13 +116,19 @@ jobs:
             # Exit status 1 means "not tracked". Any other failure stops the step.
             status=0
             err=$(git ls-files --error-unmatch "$f" 2>&1 >/dev/null) || status=$?
-            if [ "$status" = 0 ]; then
-              git rm -f "$f"
-              changed=1
-            elif [ "$status" != 1 ]; then
+            if [ "$status" != 0 ] && [ "$status" != 1 ]; then
               echo "::error::Cannot read the Git index for $f: git ls-files exited with status $status"
               printf '%s\n' "$err"
               exit 1
+            fi
+            # Git also gives 0 or 1 for a truncated index. Check the index before you use the answer.
+            (cd "$PIPELINE_REPO" && python3 -m core.git_index "$PRECEDENT_KR_REPO") || {
+              echo "::error::Cannot read the Git index for $f: the index check failed"
+              exit 1
+            }
+            if [ "$status" = 0 ]; then
+              git rm -f "$f"
+              changed=1
             fi
             if ! grep -qxF "$f" .gitignore 2>/dev/null; then
               echo "$f" >> .gitignore

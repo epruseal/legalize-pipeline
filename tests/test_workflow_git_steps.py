@@ -1,4 +1,4 @@
-"""Run the shell steps of the workflows with real and failed commands (#93, #99, #108).
+"""Run the shell steps of the workflows with real and failed commands (#93, #99, #108, #110).
 
 Each test reads the step script from the workflow YAML and runs it with ``bash -e``.
 GitHub Actions uses that command for a ``run`` step without ``shell`` on Linux.
@@ -47,8 +47,9 @@ def step_script(name: str, *, title: str | None = None, command: str | None = No
     return step["run"]
 
 
-def run_step(script: str, cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", "-e", "-c", script], cwd=cwd, capture_output=True, text=True)
+def run_step(script: str, cwd: Path, **env: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", "-e", "-c", script], cwd=cwd, capture_output=True, text=True,
+                          env={**os.environ, **env})
 
 
 @pytest.fixture
@@ -145,14 +146,15 @@ def tracked(repo: Path) -> set[str]:
     return set(git(repo, "ls-files").splitlines())
 
 
-def stale_script() -> str:
-    return step_script("daily-precedent-update.yml", title=STALE_STEP)
+def run_stale_step(repo: Path) -> subprocess.CompletedProcess:
+    return run_step(step_script("daily-precedent-update.yml", title=STALE_STEP), repo,
+                    PIPELINE_REPO=str(WORKFLOWS.parents[1]), PRECEDENT_KR_REPO=str(repo))
 
 
 def test_stale_step_removes_tracked_files(tmp_path, identity):
     repo = precedent_repo(tmp_path, tracked=True, ignored=False)
     before = git(repo, "rev-parse", "HEAD")
-    result = run_step(stale_script(), repo)
+    result = run_stale_step(repo)
     assert result.returncode == 0, result.stderr
     assert git(repo, "rev-parse", "HEAD^") == before
     assert tracked(repo) == {".gitignore"}
@@ -162,7 +164,7 @@ def test_stale_step_removes_tracked_files(tmp_path, identity):
 def test_stale_step_keeps_an_untracked_and_ignored_repository(tmp_path, identity):
     repo = precedent_repo(tmp_path, tracked=False, ignored=True)
     before = git(repo, "rev-parse", "HEAD")
-    result = run_step(stale_script(), repo)
+    result = run_stale_step(repo)
     assert result.returncode == 0, result.stderr
     assert "metadata.json/stats.json already absent and gitignored" in result.stdout
     assert git(repo, "rev-parse", "HEAD") == before
@@ -171,7 +173,7 @@ def test_stale_step_keeps_an_untracked_and_ignored_repository(tmp_path, identity
 def test_stale_step_ignores_untracked_files(tmp_path, identity):
     repo = precedent_repo(tmp_path, tracked=False, ignored=False)
     before = git(repo, "rev-parse", "HEAD")
-    result = run_step(stale_script(), repo)
+    result = run_stale_step(repo)
     assert result.returncode == 0, result.stderr
     assert git(repo, "rev-parse", "HEAD^") == before
     assert tracked(repo) == {".gitignore"}
@@ -183,7 +185,7 @@ def test_stale_step_fails_when_ls_files_fails(tmp_path, identity, monkeypatch, a
     repo = precedent_repo(tmp_path, tracked=True, ignored=False)
     before = git(repo, "rev-parse", "HEAD")
     wrap_git(tmp_path, monkeypatch, '*" ls-files --error-unmatch "*', action)
-    result = run_step(stale_script(), repo)
+    result = run_stale_step(repo)
     assert result.returncode != 0
     assert ("::error::Cannot read the Git index for metadata.json: "
             f"git ls-files exited with status {FAILURE_STATUS[action]}") in result.stdout
@@ -198,7 +200,7 @@ def test_stale_step_fails_on_a_damaged_index(tmp_path, identity):
     before = git(repo, "rev-parse", "HEAD")
     ignore = (repo / ".gitignore").read_text()
     (repo / ".git" / "index").write_bytes(b"garbage")
-    result = run_step(stale_script(), repo)
+    result = run_stale_step(repo)
     assert result.returncode != 0
     assert ("::error::Cannot read the Git index for metadata.json: "
             "git ls-files exited with status 128") in result.stdout
@@ -206,6 +208,42 @@ def test_stale_step_fails_on_a_damaged_index(tmp_path, identity):
     assert "already absent" not in result.stdout
     assert git(repo, "rev-parse", "HEAD") == before
     assert (repo / ".gitignore").read_text() == ignore
+
+
+@pytest.mark.parametrize("cut", ["issue-60-bytes", "inside-the-last-name", "in-zero-file-times", "in-untracked-cache"])
+def test_stale_step_fails_on_a_truncated_index(tmp_path, identity, cut):
+    # #110: Git reads these indexes with status 0 or 1. Before, the step reported "already absent",
+    # or it committed stats.json under the name stats.js.
+    repo = precedent_repo(tmp_path, tracked=True, ignored=True)
+    if cut == "in-zero-file-times":
+        # read-tree writes zero file times, so the cut index ends in zeros.
+        git(repo, "read-tree", "--empty")
+        git(repo, "read-tree", "HEAD")
+    if cut == "in-untracked-cache":
+        # The entries stay complete, and the cut index ends in the zeros of this extension.
+        git(repo, "update-index", "--untracked-cache")
+        git(repo, "update-index", "--force-write-index")
+    before = git(repo, "rev-parse", "HEAD")
+    ignore = (repo / ".gitignore").read_text()
+    index = repo / ".git" / "index"
+    data = index.read_bytes()
+    length = {"issue-60-bytes": 60, "inside-the-last-name": data.index(b"stats.json") + len("stats.js"),
+              "in-zero-file-times": 32,
+              "in-untracked-cache": data.find(bytes(20), data.find(b"UNTR")) + 20}[cut]
+    assert length < len(data)
+    index.write_bytes(data[:length])
+    lookup = subprocess.run(["git", "ls-files", "--error-unmatch", "metadata.json"], cwd=repo, capture_output=True)
+    assert lookup.returncode == (0 if cut in ("inside-the-last-name", "in-untracked-cache") else 1)
+    result = run_stale_step(repo)
+    assert result.returncode == 1
+    assert "::error::Cannot read the Git index for metadata.json: the index check failed" in result.stdout
+    assert "Cannot read the Git index: " in result.stderr
+    assert "file is truncated" in result.stderr
+    assert "already absent" not in result.stdout
+    assert git(repo, "rev-parse", "HEAD") == before
+    assert (repo / ".gitignore").read_text() == ignore
+    assert (repo / "metadata.json").exists() and (repo / "stats.json").exists()
+    assert index.read_bytes() == data[:length]
 
 
 # --- filename length step --------------------------------------------------------------
