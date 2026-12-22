@@ -392,5 +392,38 @@ python -m precedents.fetch_cache --workers 3
 - **기존 실패 분류 후 baseline 갱신**: 현재 실패가 모두 예상 범주에 속함을 확인한 후에만 갱신.
 - **파일 위치**: `.failure-baseline.json` → `legalize-pipeline/`; `known_empty_history.yaml` → `legalize-pipeline/laws/`.
 - **hash-truncated stem 원래 이름 복구**: `.omc/logs/history-recovery-{date}.txt` 또는 `laws.api_client.search_laws(stem_prefix)`.
-- **초기 baseline 시드**: 청정 복구 후 `python -m laws.update --days 7 --dry-run` → `$LEGALIZE_CACHE_DIR/.failed_msts.json` 검사 → `cp` → commit.
 - **금지 사항**: 레드 실행에서 baseline 갱신 금지.
+
+### 초기 baseline 시드
+
+청정 복구 뒤 baseline을 처음부터 다시 만들 때 쓴다. `legalize-pipeline/`에서, 정기 수집이 돌지 않을 때 정기 수집과 같은 캐시와 `legalize-kr`로 진행한다.
+`--dry-run`은 실패를 원장에 적지 않으므로 쓰지 않는다. 이 절차의 수집은 `legalize-kr`에 커밋하고 checkpoint를 옮기는 실제 수집이다.
+
+1. 시작 시각을 남기고 `daily-laws-update.yml`의 `Run update`와 같은 명령을 실행한다.
+
+```bash
+SEED_START=$(date +%s)
+python -m laws.update --days 14 --backfill-missing-from-cache
+```
+
+2. 종료 코드 0과 `Update done: committed=..., errors=...` 로그를 모두 확인한다. 하나라도 없으면 baseline을 만들지 않고 원인을 고친 뒤 1번부터 다시 한다. `LAW_OC`가 없으면 수집하지 않고도 종료 코드 0으로 끝나며 이 로그가 없다.
+3. 같은 셸에서 이번 실행이 기록한 실패만 골라 baseline을 쓴다. 캐시의 원장은 바꾸지 않는다. 실패가 없으면 원장 파일이 없어도 빈 baseline이 된다.
+
+```bash
+python - "${SEED_START:?}" <<'PY'
+import json, sys
+from pathlib import Path
+from laws.failures import get_failed_msts, get_search_misses
+
+start = float(sys.argv[1])
+baseline = {
+    "failed_msts": {k: v for k, v in get_failed_msts(strict=True).items() if v.get("failed_at", 0) >= start},
+    "search_misses": {k: v for k, v in get_search_misses().items() if v.get("last_attempt_at", 0) >= start},
+}
+Path(".failure-baseline.json").write_text(json.dumps(baseline, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+```
+
+4. baseline의 실패가 모두 예상 범주인지 분류한다. 아니면 커밋하지 않고 원인을 고친다.
+5. `python -m laws._ci.delta_gate`를 실행한다. 새 실패로 나온 항목은 이전 실행이 원장에 남긴 실패다. 재시도해 해소하거나, 예상 범주로 확인한 항목만 baseline에 더한다. 확인하지 않은 항목을 원장에서 지우지 않는다.
+6. baseline을 pipeline 저장소에 커밋한다. `legalize-kr` 커밋은 정기 수집의 검증 단계를 거쳐 push한다.
