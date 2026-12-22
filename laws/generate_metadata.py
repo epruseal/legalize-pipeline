@@ -254,6 +254,7 @@ def save_if_published(repo: Path) -> None:
 
 def _head_blobs(repo: Path, oids: list[str]):
     """Yield the exact bytes of each blob through one Git process."""
+    from core.publication import _stop
     process = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
@@ -272,12 +273,7 @@ def _head_blobs(repo: Path, oids: list[str]):
         if process.wait():
             raise subprocess.CalledProcessError(process.returncode, "git cat-file --batch")
     finally:
-        process.stdout.close()
-        if not process.stdin.closed:
-            process.stdin.close()
-        if process.poll() is None:
-            process.terminate()
-            process.wait()
+        _stop(process)
 
 
 # The source check runs before each law candidate. HEAD changes only when a

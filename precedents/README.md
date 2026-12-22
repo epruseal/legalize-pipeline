@@ -61,7 +61,7 @@ WORKSPACE_ROOT=/path/to/LEGALIZE-KR-WORKSPACE-ROOT \
 ### 전체 판례 수집 (최초 실행)
 
 ```bash
-# 전체 판례 목록 수집 및 상세 XML 캐시 (기본 5 workers 병렬)
+# 전체 판례 목록 수집 및 상세 XML 캐시 (병렬)
 python -m precedents.fetch_cache
 
 # 워커 수 조절
@@ -148,7 +148,7 @@ PRECEDENT_KR_REPO=/path/to/precedent-kr
 
 ## 병렬 처리
 
-- 기본 5개 워커로 병렬 다운로드
+- 여러 워커로 병렬 다운로드 (기본 워커 수는 `core/config.py`의 `CONCURRENT_WORKERS`)
 - `--workers` 플래그로 조절 가능
 - Thread-safe throttle로 API rate limit 관리
 - 실패 항목은 로그되고 계속 진행

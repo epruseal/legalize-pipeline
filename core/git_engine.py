@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from .config import BOT_AUTHOR
+from .git_index import GitIndexError, verify_index
 from .process_status import exit_status
 
 logger = logging.getLogger(__name__)
@@ -38,20 +39,23 @@ def file_has_changes(repo_dir: Path, file_paths: list[Path]) -> bool:
 def file_is_tracked(repo_dir: Path, file_path: Path) -> bool:
     """Check whether a path is already tracked by Git.
 
-    ``ls-files --error-unmatch`` returns 1 only for a path that is not in the index. A damaged or
-    unreadable index returns 128, so any other failure is an error, not "not tracked".
+    ``ls-files --error-unmatch`` returns 1 for a path that is not in the index, and any other
+    failure is an error. Git also returns 0 or 1 for a truncated index (#110), so ``verify_index``
+    confirms the index before this function gives an answer.
     """
     result = subprocess.run(
         ["git", "ls-files", "--error-unmatch", str(file_path)],
         cwd=repo_dir,
         capture_output=True,
     )
-    if result.returncode == 1:
-        return False
-    if result.returncode:
-        from .publication import PublicationReadError
+    from .publication import PublicationReadError
+    if result.returncode not in (0, 1):
         raise PublicationReadError(f"Cannot read the Git index: git ls-files{exit_status(result.returncode)}")
-    return True
+    try:
+        verify_index(repo_dir)
+    except GitIndexError as exc:
+        raise PublicationReadError(str(exc)) from exc
+    return result.returncode == 0
 
 
 def commit_exists(repo_dir: Path, grep_key: str) -> bool:

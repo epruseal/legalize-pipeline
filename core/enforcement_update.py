@@ -23,6 +23,7 @@ import argparse
 from collections import Counter, defaultdict
 import contextlib
 from dataclasses import dataclass, field
+import fcntl
 import hashlib
 import io
 import json
@@ -67,7 +68,9 @@ EXIT_GRACE = 5
 # URL credentials, as in ``scheme://user:password@host``. Group 2 is the credentials. A scheme starts
 # after any character that cannot be in a scheme; ``\b`` would also skip ``x_https://`` and would try
 # a match at each ``.`` in a long run such as ``a.a.a.``, which takes time in the square of its length.
-USERINFO = re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)([^/\s@]+)@")
+# A writer can still be in the middle of a URL at the end of the text. The part after ``://`` is then also hidden,
+# but only when no character there ends the host part (#113).
+USERINFO = re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)([^/\s@]+(?=@)|[^/\s@?#]+\Z)")
 
 
 class EnforcementUpdateError(CompilerHandoffError):
@@ -1229,9 +1232,13 @@ class FastImport:
 
         Two windows leave no object to stop (#96). After a Ctrl-C inside ``Popen`` after the fork, the
         ``Popen`` cleanup closes the input. Git then ends by itself, and the standard library reaps it
-        at a later ``Popen``. After a Ctrl-C between the return of ``Popen`` and the store, the standard
-        library keeps the lost ``Popen`` object and its open input. Git then waits for input until this
-        interpreter ends.
+        at a later ``Popen``. Git can write a crash report to its folder before it ends, so the
+        removal of the run folder can fail (#113). After a Ctrl-C between the return of ``Popen`` and the
+        store, the standard library keeps the lost ``Popen`` object and its open input. Git then waits for
+        input until this interpreter ends.
+
+        The standard error goes to a file. A read of a pipe waits until every process that holds the pipe
+        ends, also a child of a ``git`` wrapper. A full pipe also stops Git before its answer (#113).
         """
         self.mark = 0
         self.error = ""  # set by ``abort``: the exit status when the process ended by itself, and the excerpt
@@ -1240,9 +1247,13 @@ class FastImport:
         self.reader = os.fdopen(read, "rb")
         try:
             try:
+                self.errors = tempfile.TemporaryFile()
+                # A wrapper can open ``/dev/stderr`` again, which has its own offset. Each write goes to the end,
+                # so it does not cover the start of a secret (#113).
+                fcntl.fcntl(self.errors, fcntl.F_SETFL, os.O_APPEND)
                 self.process = subprocess.Popen(
                     ["git", "fast-import", "--quiet", "--done", f"--cat-blob-fd={write}"],
-                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.errors,
                     env=git.env, cwd=git.git_dir, pass_fds=(write,))
             finally:
                 os.close(write)  # only the process uses this end
@@ -1254,6 +1265,8 @@ class FastImport:
                     self._close_pipes()
             else:
                 self.reader.close()
+                if hasattr(self, "errors"):
+                    self._close_errors()
             raise
 
     def commit(self, ref: str, commit: Commit, parent: str | None, changes: list) -> str:
@@ -1316,7 +1329,7 @@ class FastImport:
         else:
             self._close_input()
             status = _exit_status(returncode)
-        self.error = status + ": " + _stderr_excerpt(io.BytesIO(self.process.stderr.read()))
+        self.error = status + ": " + self._excerpt()
 
     def close(self) -> None:
         """End the stream and raise when fast-import fails.
@@ -1340,16 +1353,29 @@ class FastImport:
             except BrokenPipeError:
                 pass
             self._close_input()
-            error = self.process.stderr.read()
             returncode = self.process.wait()
+            error = self._excerpt() if returncode else ""
         except BaseException:
             self._stop()
             raise
         finally:
             self._close_pipes()  # also when Ctrl-C ends a step (#90)
         if returncode:
-            raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: "
-                                         + _stderr_excerpt(io.BytesIO(error)))
+            raise EnforcementUpdateError(f"git fast-import failed{_exit_status(returncode)}: {error}")
+
+    def _excerpt(self) -> str:
+        """Return the excerpt of the standard error that is in the file now.
+
+        Another process can still hold the file, and it shares the file offset. ``pread`` does not use
+        that offset, so a write of that process at the same time does not change the bytes read (#113).
+        A read error gives the fixed text of ``_stderr_excerpt``, so it does not replace the cause.
+        """
+        try:
+            fd = self.errors.fileno()
+            data = os.pread(fd, os.fstat(fd).st_size, 0)
+        except Exception as exc:  # noqa: BLE001 - the same rule as in ``_stderr_excerpt``
+            return f"(standard error withheld: {type(exc).__name__})"
+        return _stderr_excerpt(io.BytesIO(data))
 
     def _stop(self) -> None:
         """Drop the unread input, then kill and reap the process (#96, #109).
@@ -1388,9 +1414,14 @@ class FastImport:
         ``abort`` leaves the standard error and the response stream open. A second interrupt during its
         cleanup can also leave the input open. This step closes them.
         """
-        self.process.stderr.close()
+        self._close_errors()
         self.reader.close()
         self._close_input()
+
+    def _close_errors(self) -> None:
+        """Close the standard error file. An error of this close does not replace the exception in progress."""
+        with contextlib.suppress(OSError):
+            self.errors.close()
 
 
 def _rewrite(raw: bytes, ranks: dict, bodies: dict) -> bytes:
@@ -1785,9 +1816,16 @@ def update(options: Options) -> dict:
     options.work_dir.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=options.work_dir))
     try:
-        return _update_in(options, run_dir, target, head, state_sha, state, base, restoring)
-    finally:
-        shutil.rmtree(run_dir)
+        result = _update_in(options, run_dir, target, head, state_sha, state, base, restoring)
+    except BaseException:
+        # A Git process that this run cannot stop can still write to the folder. An error of the removal
+        # does not replace the cause (#113).
+        shutil.rmtree(run_dir, ignore_errors=True)
+        if run_dir.exists():
+            logging.warning("The run folder stays: %s", run_dir)
+        raise
+    shutil.rmtree(run_dir)
+    return result
 
 
 def _check_originals_option(options) -> None:
