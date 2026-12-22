@@ -1,5 +1,8 @@
 """Check actual publications instead of message-only revision markers."""
+import os
+import signal
 import subprocess
+import time
 
 import pytest
 
@@ -346,3 +349,163 @@ def test_legacy_message_original_needs_body_identity_and_serial(tmp_path, front,
     identity = "A" if "행정규칙ID" in front else "10"
     assert (("admrules", identity, "10") in state.records)
     assert ((identity, "10") in state.originals) is original
+
+
+# A reader process that ignores SIGTERM and lives for 30 seconds. The answer comes first (#114).
+LIVES_ON = "trap '' TERM\n{answer}i=0\nwhile [ $i -lt 300 ]; do sleep 0.1 >/dev/null; i=$((i+1)); done\n"
+# The history answer also closes the output, because the buffered read of the history waits for its end.
+WRONG_ANSWER = {'history': "printf 'bad\\0'\nexec >&-\n", 'blobs': "read line\necho 'bad header'\n"}
+WRONG_ANSWER_ERROR = {'history': 'Invalid publication change record', 'blobs': 'Publication object is not a blob'}
+READERS = ['history', 'blobs']
+
+
+@pytest.fixture
+def reader(tmp_path, monkeypatch):
+    """Run one publication reader on a fake ``git`` script. ``started`` gets each process it starts."""
+    from core import publication
+    started = []
+
+    class Popen(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    def run(kind, script, setup=lambda process: None):
+        fake = tmp_path / 'bin' / 'git'
+        fake.parent.mkdir()
+        fake.write_text('#!/bin/sh\n' + script)
+        fake.chmod(0o755)
+        monkeypatch.setenv('PATH', f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+
+        def start(*args, **kwargs):
+            process = Popen(*args, **kwargs)
+            setup(process)
+            return process
+
+        monkeypatch.setattr(publication.subprocess, 'Popen', start)
+        if kind == 'history':
+            return publication._read_commits(str(tmp_path), 'HEAD')
+        commit = publication._Commit('c', [], 't', b'', [(b'kr/a.md', b'0' * 40, b'1' * 40)])
+        return publication._read_fields(str(tmp_path), {'c': commit}, {})
+
+    run.started = started
+    yield run
+    for process in started:  # the test can replace ``kill`` or ``wait`` of the object, and ``subprocess.Popen``
+        Popen.kill(process)
+        Popen.wait(process)
+
+
+@pytest.fixture
+def interrupt_soon():
+    """Raise KeyboardInterrupt in a blocked read. SIGALRM stands in for Ctrl-C, so only this process gets it."""
+    interrupt = KeyboardInterrupt()
+
+    def handler(signum, frame):
+        raise interrupt
+
+    previous = signal.signal(signal.SIGALRM, handler)
+    signal.setitimer(signal.ITIMER_REAL, 0.5)
+    yield interrupt
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, previous)
+
+
+def pipes_closed(process):
+    return process.stdout.closed and (process.stdin is None or process.stdin.closed)
+
+
+@pytest.mark.parametrize('kind', READERS)
+def test_read_error_does_not_wait_for_a_process_that_ignores_sigterm(reader, kind):
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match=WRONG_ANSWER_ERROR[kind]):
+        reader(kind, LIVES_ON.format(answer=WRONG_ANSWER[kind]))
+    assert time.monotonic() - start < 15  # the process lives for 30 seconds
+    [process] = reader.started
+    assert process.returncode == -signal.SIGKILL and pipes_closed(process)
+
+
+@pytest.mark.parametrize('kind', READERS)
+def test_ctrl_c_does_not_wait_for_a_process_that_ignores_sigterm(reader, interrupt_soon, kind):
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt) as error:
+        reader(kind, LIVES_ON.format(answer=''))
+    assert error.value is interrupt_soon
+    assert time.monotonic() - start < 15
+    [process] = reader.started
+    assert process.returncode == -signal.SIGKILL and pipes_closed(process)
+
+
+@pytest.mark.parametrize('kind', READERS)
+def test_reap_wait_of_a_reader_has_a_time_limit(reader, interrupt_soon, monkeypatch, kind):
+    # The kill does not end the process at once, for example because the process is stuck in the kernel.
+    from core import publication
+    monkeypatch.setattr(publication, 'EXIT_GRACE', 0.2)
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt) as error:
+        reader(kind, LIVES_ON.format(answer=''), lambda process: setattr(process, 'kill', lambda: None))
+    assert error.value is interrupt_soon
+    assert time.monotonic() - start < 15
+    [process] = reader.started
+    assert process.returncode is None and pipes_closed(process)
+
+
+@pytest.mark.parametrize('step,failure', [('kill', PermissionError), ('wait', ChildProcessError)])
+@pytest.mark.parametrize('kind', READERS)
+def test_cleanup_error_keeps_the_interrupt_of_a_reader(reader, interrupt_soon, kind, step, failure):
+    def refuse(*args, **kwargs):
+        raise failure
+
+    with pytest.raises(KeyboardInterrupt) as error:
+        reader(kind, LIVES_ON.format(answer=''), lambda process: setattr(process, step, refuse))
+    assert error.value is interrupt_soon
+    assert pipes_closed(reader.started[0])
+
+
+def interrupt_flush(process, interrupt, before):
+    """Make the first flush of the input raise ``interrupt`` after ``before`` runs. The bytes stay unsent."""
+    stdin = process.stdin
+
+    class Input:
+        closed = property(lambda self: stdin.closed)
+        write, fileno, close = stdin.write, stdin.fileno, stdin.close
+
+        def flush(self):
+            before(stdin)
+            raise interrupt
+
+    process.stdin = Input()
+
+
+def test_unsent_input_to_an_ended_process_keeps_the_interrupt(reader):
+    # A terminal Ctrl-C also ends Git. The unsent request then cannot go out when the input closes (#114).
+    interrupt = KeyboardInterrupt()
+
+    def setup(process):
+        interrupt_flush(process, interrupt, lambda stdin: process.wait())
+
+    with pytest.raises(KeyboardInterrupt) as error:
+        reader('blobs', 'exit 0\n', setup)
+    assert error.value is interrupt
+    assert pipes_closed(reader.started[0])
+
+
+def test_full_input_does_not_hold_the_interrupt(reader):
+    # A flush that waits would block until the process ends, because the process does not read its input.
+    interrupt = KeyboardInterrupt()
+
+    def fill(stdin):
+        os.set_blocking(stdin.fileno(), False)
+        try:
+            while True:
+                os.write(stdin.fileno(), b'x')
+        except BlockingIOError:
+            pass
+        os.set_blocking(stdin.fileno(), True)
+
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt) as error:
+        reader('blobs', LIVES_ON.format(answer=''), lambda process: interrupt_flush(process, interrupt, fill))
+    assert error.value is interrupt
+    assert time.monotonic() - start < 15
+    [process] = reader.started
+    assert process.returncode == -signal.SIGKILL and pipes_closed(process)
