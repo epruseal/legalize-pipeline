@@ -22,12 +22,12 @@ import logging
 import os
 import re
 import subprocess
-from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from core.atomic_io import atomic_write_text
 from core.process_status import exit_status
+from core.publication import source_tip
 
 from . import cache
 from .api_client import NoResultError, get_precedent_detail, search_precedents
@@ -166,16 +166,31 @@ def _merge_candidates(*groups: list[dict]) -> list[dict]:
     return sorted(merged.values(), key=_precedent_sort_key)
 
 
+def _head_serial(output_dir: Path, path: str) -> str | None:
+    """Return the serial of the document that HEAD has at ``path``, or None when HEAD has no such document.
+
+    A repository without its index can also lack the files, for example after a stopped checkout.
+    A commit of this path then replaces the document of HEAD (#159). So a failed read is an error.
+    """
+    try:
+        return next(map(str, _grep_serials(output_dir, "HEAD", pathspec=f":(literal){path}")), None)
+    except _SerialReadError:
+        if not source_tip(output_dir):
+            return None  # no commit or no repository
+        # Git also reports errors that are not about this document, for example a damaged commit-graph.
+        listed = subprocess.run(["git", "ls-tree", "--name-only", "HEAD", "--", path], cwd=output_dir, capture_output=True)
+        if listed.returncode == 0 and not listed.stdout:
+            return None
+        raise
+
+
 def _resolve_output_path(path: str, parsed: dict, output_dir: Path) -> str:
     """Avoid overwriting an existing different serial when an incremental path collides."""
     abs_path = output_dir / path
     serial = parsed.get("판례정보일련번호", "")
     existing_serial = _frontmatter_serial(abs_path)
     if not abs_path.exists():
-        # A repository without its index can also lack the files, for example after a stopped
-        # checkout. A commit of this path then replaces the document that HEAD has (#159).
-        with suppress(_SerialReadError):
-            existing_serial = next(map(str, _grep_serials(output_dir, "HEAD", pathspec=f":(literal){path}")), None)
+        existing_serial = _head_serial(output_dir, path)
     if existing_serial is None or existing_serial == serial:
         return path
 

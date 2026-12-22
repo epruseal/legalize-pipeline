@@ -241,10 +241,37 @@ def test_resolve_output_path_adds_serial_suffix_for_existing_different_serial(tm
     assert resolved == "민사/대법원/대법원_2024-01-01_2024다1_200.md"
 
 
-@pytest.mark.parametrize("serial, expected", [("100", "민사/100.md"), ("300", "민사/100_300.md")])
-def test_resolve_output_path_finds_the_committed_document_without_its_file(two_docs, serial, expected):
+@pytest.mark.parametrize("path, serial, expected", [
+    ("민사/100.md", "100", "민사/100.md"),
+    ("민사/100.md", "300", "민사/100_300.md"),
+    ("민사/300.md", "300", "민사/300.md"),
+], ids=["same serial", "other serial", "new path"])
+def test_resolve_output_path_is_the_same_with_and_without_the_file(two_docs, path, serial, expected):
+    parsed = {"판례정보일련번호": serial}
+    assert update_mod._resolve_output_path(path, parsed, two_docs) == expected
     (two_docs / "민사/100.md").unlink()
-    assert update_mod._resolve_output_path("민사/100.md", {"판례정보일련번호": serial}, two_docs) == expected
+    assert update_mod._resolve_output_path(path, parsed, two_docs) == expected
+
+
+@pytest.mark.parametrize("damage", [damage_head_ref, _remove_blob], ids=["reference", "blob"])
+def test_resolve_output_path_refuses_a_document_that_head_cannot_give(two_docs, damage):
+    damage(two_docs)
+    (two_docs / "민사/200.md").unlink()
+    with pytest.raises(RuntimeError, match="Cannot|unable to read"):
+        update_mod._resolve_output_path("민사/200.md", {"판례정보일련번호": "300"}, two_docs)
+
+
+def test_resolve_output_path_ignores_an_error_about_another_object(two_docs):
+    (two_docs / ".git/objects/info/alternates").write_text("/nonexistent/objects\n")
+    with pytest.raises(update_mod._SerialReadError):
+        update_mod._grep_serials(two_docs, "HEAD")
+    assert update_mod._resolve_output_path("민사/300.md", {"판례정보일련번호": "300"}, two_docs) == "민사/300.md"
+
+
+def test_resolve_output_path_without_a_commit_keeps_the_path(tmp_path):
+    for repo in (new_repo(tmp_path / "unborn"), tmp_path / "folder"):
+        repo.mkdir(exist_ok=True)
+        assert update_mod._resolve_output_path("민사/100.md", {"판례정보일련번호": "100"}, repo) == "민사/100.md"
 
 
 def test_run_uses_id_window_without_persisting_probe_no_result(monkeypatch, tmp_path):

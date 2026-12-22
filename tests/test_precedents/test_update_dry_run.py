@@ -125,3 +125,21 @@ def test_real_run_without_index_and_files_keeps_the_committed_documents(tmp_path
     assert "id_window_found=4 committed=2 no_result=3 errors=0" in capsys.readouterr().out
     assert git(repo, "grep", "-h", "^판례일련번호", "HEAD", "--", path) == "판례일련번호: '2'"
     assert "판례일련번호: '3'" in git(repo, "show", f"HEAD:{path.replace('.md', '_3.md')}")
+
+
+def test_real_run_counts_an_unreadable_committed_document_as_an_error(tmp_path, cache_dir, monkeypatch, capsys):
+    """#159: the run does not replace the document of HEAD when it cannot read the serial."""
+    repo = new_repo(tmp_path / "repo")
+    path = "민사/대법원/대법원_2024-01-01_2024다1.md"
+    (repo / path).parent.mkdir(parents=True)
+    (repo / path).write_text("---\n판례일련번호: '9'\n---\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "initial")
+    head, blob = git(repo, "rev-parse", "HEAD"), git(repo, "rev-parse", f"HEAD:{path}")
+    (repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+    (repo / path).unlink()
+    with pytest.raises(SystemExit, match="errors=1"):
+        _run_cli(repo, monkeypatch)
+    assert "committed=0 no_result=1 errors=1" in capsys.readouterr().out
+    assert git(repo, "rev-parse", "HEAD") == head
+    assert not (repo / path).exists()
