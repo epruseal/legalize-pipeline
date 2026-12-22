@@ -36,6 +36,10 @@ def cache_dir(tmp_path, monkeypatch) -> Path:
     monkeypatch.setattr(prec_cache, "PREC_CACHE_DIR", path)
     monkeypatch.setattr(prec_api, "LAW_API_KEY", "testkey")
     monkeypatch.setattr(prec_api, "_throttle", Throttle(delay_seconds=0))
+    # From Git 2.55, a commit can leave a background maintenance process that holds a lock file in
+    # .git for a moment. The file comparison then reports a change that the CLI did not make.
+    for name, value in (("COUNT", "1"), ("KEY_0", "maintenance.auto"), ("VALUE_0", "false")):
+        monkeypatch.setenv(f"GIT_CONFIG_{name}", value)
     return path
 
 
@@ -48,7 +52,7 @@ def _run_cli(repo: Path, monkeypatch, *args: str) -> None:
     """Run ``python -m precedents.update`` in this process. Only the HTTP responses are injected.
 
     The date search lists serials 1 and 2. The detail API has serials 1 and 3 and has no result
-    for 2. A request for another serial fails and counts as an error.
+    for 2 and 5. A request for another serial fails and counts as an error.
     """
     listed = "".join(f"<prec><판례일련번호>{s}</판례일련번호><선고일자>20240101</선고일자></prec>" for s in "12")
     monkeypatch.setattr(sys, "argv", ["precedents.update", "--output-dir", str(repo), *args])
@@ -56,7 +60,8 @@ def _run_cli(repo: Path, monkeypatch, *args: str) -> None:
     monkeypatch.delitem(sys.modules, "precedents.update", raising=False)
     with responses.RequestsMock(assert_all_requests_are_fired=False) as http:
         http.get(f"{BASE}/lawSearch.do", body=f"<PrecSearch><totalCnt>2</totalCnt>{listed}</PrecSearch>")
-        for serial, body in (("1", _detail("1", "2024다1")), ("2", NO_RESULT), ("3", _detail("3", "2024다3"))):
+        details = {"1": _detail("1", "2024다1"), "2": NO_RESULT, "3": _detail("3", "2024다3"), "5": NO_RESULT}
+        for serial, body in details.items():
             http.get(f"{BASE}/lawService.do", body=body,
                      match=[responses.matchers.query_param_matcher({"ID": serial}, strict_match=False)])
         runpy.run_module("precedents.update", run_name="__main__")
@@ -82,10 +87,11 @@ def test_dry_run_keeps_the_existing_caches_and_reports_what_a_real_run_writes(
     prec_cache.add_no_result_id("4")
     before = _files(tmp_path)
     with caplog.at_level(logging.INFO):
-        # The ID window is 2 to 4. Serial 3 comes only from the window.
-        _run_cli(repo, monkeypatch, "--dry-run", "--refresh-recent", "--id-probe-horizon", "2")
+        # The ID window is 2 to 5. Serials 3 and 5 come only from the window, and a real run does
+        # not record a no-result serial that comes only from there.
+        _run_cli(repo, monkeypatch, "--dry-run", "--refresh-recent", "--id-probe-horizon", "3")
     assert _files(tmp_path) == before
-    assert "found=4 date_found=2 id_window_found=3 committed=0 no_result=2 errors=0" in capsys.readouterr().out
+    assert "found=5 date_found=2 id_window_found=4 committed=0 no_result=3 errors=0" in capsys.readouterr().out
     assert [m for m in caplog.messages if m.startswith("[dry-run]")] == [
         "[dry-run] Would write: 민사/대법원/대법원_2024-01-01_2024다1.md",
         "[dry-run] Would record no-result: 2",
