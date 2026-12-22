@@ -21,6 +21,7 @@ For a baseline built with ``--attachments-dir``, replace ``--compiler-attachment
 
 import argparse
 from collections import Counter, defaultdict
+import contextlib
 from dataclasses import dataclass, field
 import hashlib
 import io
@@ -1660,14 +1661,17 @@ def _transaction(target: Git, commands: list[str]) -> tuple[bool, bool, str]:
     """
     # Standard error goes to a file, so a long hook message cannot fill a pipe and stop Git.
     # Unbuffered pipes: ``readline`` takes no byte past its line, so ``communicate`` reads the rest.
-    errors = None
     try:
         errors = tempfile.TemporaryFile()
-        process = subprocess.Popen(["git", "update-ref", "--stdin"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=errors, env=target.env, cwd=target.git_dir, bufsize=0)
+        try:
+            process = subprocess.Popen(["git", "update-ref", "--stdin"], stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=errors, env=target.env, cwd=target.git_dir,
+                                       bufsize=0)
+        except BaseException:  # for example Ctrl-C while ``Popen`` runs (#104)
+            with contextlib.suppress(OSError):  # a close error does not replace the exception
+                errors.close()
+            raise
     except OSError as exc:
-        if errors is not None:
-            errors.close()
         return False, False, f": cannot start git: {exc}"
     with errors:
         assert process.stdin is not None and process.stdout is not None
