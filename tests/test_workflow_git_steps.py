@@ -424,3 +424,21 @@ def test_manifest_records_the_law_checkout_head(tmp_path, monkeypatch, law_repo)
     if law_repo == "elsewhere":
         assert head != git(default_law, "rev-parse", "HEAD")
     assert f"| legalize-kr | `{head}` |" in (github_workspace / "staging" / "manifest.md").read_text()
+
+
+def test_cache_staging_dir_step_clears_stale_parts(tmp_path):
+    """A part or manifest left by an interrupted run must not survive (#155)."""
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / "cache-20261024.tar.zst.part000").write_bytes(b"stale")
+    (staging / "manifest.json").write_text("{}", encoding="utf-8")
+    (staging / "manifest.md").write_text("stale", encoding="utf-8")
+
+    result = run_step(
+        step_script("weekly-cache-release.yml", title="Create staging dir"),
+        tmp_path,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert staging.is_dir()
+    assert list(staging.iterdir()) == []
