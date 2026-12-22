@@ -150,12 +150,15 @@ def unpack_commands(markdown: str) -> str:
 def test_unpack_commands_put_the_released_archive_below_the_cache_folder(tmp_path: Path, guide):
     # #146: the commands put detail/, history/ and the others beside .cache. The release notes
     # also named a file of the next day, because the archive build passed UTC midnight.
-    root, staging = tmp_path / "root", tmp_path / "staging"
+    root, staging, user = tmp_path / "root", tmp_path / "staging", tmp_path / "user"
     names = ("detail", "history", "precedent", "images", "admrule", "ordinance")
     for name in names:
         (root / ".cache" / name).mkdir(parents=True)
         (root / ".cache" / name / "1.xml").write_text(name)
     staging.mkdir()
+    # An interrupted run left these files. cache-20261031 was built in this state.
+    for name in ("cache-20191226.tar.zst.part000", "manifest.json", "manifest.md"):
+        (staging / name).write_text("leftover")
     workflow = yaml.safe_load((PIPELINE / ".github/workflows/weekly-cache-release.yml").read_text(encoding="utf-8"))
     (step,) = [s for s in workflow["jobs"]["release"]["steps"] if s.get("name") == "Build archive with split"]
     # TAG has the date from before the build. It is not the current date here.
@@ -176,8 +179,11 @@ def test_unpack_commands_put_the_released_archive_below_the_cache_folder(tmp_pat
         assert "`cache-20200102.tar.zst.part*`" in notes  # the download guide
         commands = unpack_commands(notes)
 
-    # The staging folder has only the parts, as a user who downloaded them.
-    subprocess.run(["bash", "-e", "-o", "pipefail", "-c", commands], cwd=staging, check=True)
-    unpacked = {p.relative_to(staging).as_posix(): p.read_text() for p in staging.rglob("*")
+    # The user has only the parts of the release. The workflow uploads the parts of TAG.
+    user.mkdir()
+    for part in staging.glob("cache-20200102.tar.zst.part*"):
+        shutil.copy(part, user)
+    subprocess.run(["bash", "-e", "-o", "pipefail", "-c", commands], cwd=user, check=True)
+    unpacked = {p.relative_to(user).as_posix(): p.read_text() for p in user.rglob("*")
                 if p.is_file() and ".part" not in p.name}
     assert unpacked == {f".cache/{name}/1.xml": name for name in names}
