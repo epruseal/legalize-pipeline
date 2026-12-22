@@ -208,8 +208,8 @@ def test_later_revisions_continue_after_a_failed_revision(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("fail", [True, False], ids=["after-a-failed-rename", "without-a-failure"])
-def test_other_identity_takes_the_path_of_a_document(tmp_path, monkeypatch, fail):
-    """A partial rule import does not reserve the path of a document that is not in its input (#166)."""
+def test_later_rename_after_another_identity_with_the_same_name(tmp_path, monkeypatch, fail):
+    """The other identity gets a suffix (#166), and the rename deletes only the document of its own identity."""
     collector = Collector("admrules", monkeypatch)
     repo = seeded(collector, tmp_path / "repo", FIRST)
     other = ("2", "107", "대상", "20200701", "제정")
@@ -220,6 +220,7 @@ def test_other_identity_takes_the_path_of_a_document(tmp_path, monkeypatch, fail
     assert stopped or not fail
     assert (counters["errors"], counters["committed"]) == (int(fail), 2)
     assert sorted(collector.documents(repo).values()) == [("1", "108"), ("2", "107")]
+    assert names(repo) == ["대상_107", "새이름"]
 
 
 def test_rule_body_older_than_a_published_repeal_waits_for_recovery(tmp_path, monkeypatch):
@@ -295,6 +296,28 @@ def test_failed_revision_keeps_the_changes_of_the_user(tmp_path, monkeypatch, co
             assert collector.run(repo, FIRST, revision)["errors"] == 1
         assert target.read_text() == text + "작업 트리의 변경\n"
         assert (git(repo, "ls-files", "-s"), git(repo, "status", "--porcelain")) == (index, status)
+
+
+def test_failure_after_a_commit_does_not_restore_an_old_staged_change(tmp_path, monkeypatch, collector):
+    """The first commit replaces the staged change of the user. The second revision fails."""
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
+    target = document(repo, "대상")
+    target.write_text(target.read_text() + "스테이지한 변경\n")
+    git(repo, "add", "-A")
+    real, commits = subprocess.run, []
+
+    def run(args, *rest, **kwargs):
+        if args[0] == "git" and "commit" in args:
+            commits.append(args)
+            if len(commits) == 2:
+                return subprocess.CompletedProcess(args, 128, *(("", "") if kwargs.get("text") else (b"", b"")))
+        return real(args, *rest, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", run)
+        counters = collector.run(repo, FIRST, OTHER, BODY, ("1", "111", "대상", "20200901", "일부개정"))
+    assert (counters["committed"], counters["errors"]) == (1, 1)
+    assert git(repo, "status", "--porcelain") == ""
 
 
 def test_interrupted_revision_is_put_back(tmp_path, monkeypatch, collector):
@@ -481,6 +504,18 @@ def test_repeal_keeps_a_document_that_the_index_lost(tmp_path, collector):
     absent = ("9", "106", "없는문서", "20210101", "폐지")
     assert collector.run(repo, FIRST, OTHER, absent)["committed"] == 1
     assert names(repo) == ["다른문서", "대상"]
+
+
+def test_revision_keeps_a_file_that_is_back_at_a_lost_path(tmp_path, collector):
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
+    target = document(repo, "대상")
+    target.unlink()
+    guard = RevisionGuard(repo, collector.module._document_key, {}, commit=True)
+    assert set(guard.lost_owners().values()) == {"1"}
+    target.write_text("다른 문서")
+    with guard.revision("1", ("2021-01-01", 103)) as stale_paths:
+        assert stale_paths == []
+    assert target.read_text() == "다른 문서"
 
 
 def test_repeal_keeps_a_newer_lost_revision(tmp_path, collector):

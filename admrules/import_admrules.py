@@ -279,7 +279,7 @@ def import_from_cache(
                 counters["skipped"] += 1
                 continue
             if guard is None:
-                guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit, lost=original_publications is None)
+                guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit)
                 if original_publications is None and (guard.tip or not commit):
                     # A new body must not take the path of a document of another identity (#166).
                     # A rebuild starts without a published document, and does not keep the paths of an earlier render.

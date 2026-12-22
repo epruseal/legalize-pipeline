@@ -124,11 +124,12 @@ def require_own_repository(repo_dir: Path) -> None:
     """Refuse a commit target that is not the top folder of its own repository (#167).
 
     Git finds a repository in a parent folder when the target has none, or has a damaged one.
+    A repository can also have its work tree in another folder (core.worktree).
     """
     repo_dir = Path(repo_dir)
     if (repo_dir / ".git").exists():
-        result = subprocess.run(["git", "rev-parse", "--show-prefix"], cwd=repo_dir, capture_output=True)
-        if result.returncode == 0 and not result.stdout.strip():
+        result = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=repo_dir, capture_output=True)
+        if result.returncode == 0 and os.path.realpath(result.stdout.removesuffix(b"\n")) == os.fsencode(os.path.realpath(repo_dir)):
             return
     raise ValueError(f"Cannot commit to {repo_dir}: the folder is not the top of its own Git repository. "
                      "Correct the path, or run `git init` in the folder for a new repository.")

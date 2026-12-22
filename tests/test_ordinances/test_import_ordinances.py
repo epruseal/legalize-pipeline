@@ -329,7 +329,7 @@ def test_import_body_lifetimes_and_publication(tmp_path, monkeypatch):
         published.clear()
         Raw.peak = Markdown.peak = Source.peak = 0
         keys = [str(n) for n in range(1, size + 1)]
-        counters = import_ordinances.import_from_cache(tmp_path / str(size), commit=True, serials=keys[::-1])
+        counters = import_ordinances.import_from_cache(new_repo(tmp_path / str(size)), commit=True, serials=keys[::-1])
         assert counters == dict(written=size // 2, committed=size, deleted=0, skipped=0, errors=0)
         assert rendered == sorted(keys)
         assert published == keys
@@ -340,8 +340,7 @@ def test_import_body_lifetimes_and_publication(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("stage", ["write", "read", "source", "attachment"])
 def test_staging_failure_keeps_old_path(tmp_path, monkeypatch, stage):
-    repo = tmp_path / "repo"
-    repo.mkdir()
+    repo = new_repo(tmp_path / "repo")
     old = repo / "본문.md"
     original = "---\n자치법규ID: 2000111\n---\n기존".encode()
     old.write_bytes(original)
@@ -379,7 +378,7 @@ def test_staging_failure_keeps_old_path(tmp_path, monkeypatch, stage):
         import_ordinances.AttachmentCacheError if stage == "attachment" else OSError, match="staging"
     ):
         import_ordinances.import_from_cache(repo, serials=["1", "2"], commit=True)
-    assert list(repo.iterdir()) == [old]
+    assert sorted(repo.iterdir()) == [repo / ".git", old]
     assert old.read_bytes() == original
     assert list(tmp_path.iterdir()) == [repo]
 
@@ -429,7 +428,7 @@ def test_equal_priority_replacement_drops_previous_source(tmp_path, monkeypatch)
 
     monkeypatch.setattr(import_ordinances.cache, "get_detail", lambda key, **kw: next(records))
     monkeypatch.setattr(import_ordinances, "commit_ordinance_deletion", delete)
-    repo = tmp_path / "repo"
+    repo = new_repo(tmp_path / "repo")
     counts = import_ordinances.import_from_cache(repo, serials=["12345", "12345"], commit=True)
     assert counts["committed"] == 1
     meta = import_ordinances.parse_ordinance_xml(clean)["metadata"]

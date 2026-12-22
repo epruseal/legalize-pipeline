@@ -57,17 +57,14 @@ def lost_documents(repo_dir: Path, tree: str, key_of: Callable[[dict], tuple[str
 class RevisionGuard:
     """Guard the revisions of one import. Without ``commit``, only delete the replaced files.
 
-    ``lost`` reads the lost documents also without ``commit``, for ``lost_owners``.
-
     ``current`` gives the path of each identity in the work tree. The guard keeps it correct after each revision.
     """
 
-    def __init__(self, repo_dir: Path, key_of: Callable[[dict], tuple[str, tuple]], current: dict[str, str], *, commit: bool,
-                 lost: bool = False):
+    def __init__(self, repo_dir: Path, key_of: Callable[[dict], tuple[str, tuple]], current: dict[str, str], *, commit: bool):
         self.repo_dir = Path(repo_dir)
         self.current = current
         self.commit = commit
-        self.tip = source_tip(self.repo_dir) if commit or lost else ""
+        self.tip = source_tip(self.repo_dir) if commit else ""
         self._lost: dict[str, dict[str, tuple]] = {}
         self._staged: dict[str, bytes] = {}
         if self.tip:

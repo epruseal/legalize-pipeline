@@ -45,8 +45,7 @@ def work_tree(repo) -> list[str]:
     return sorted(path.parent.name for path in repo.rglob("본문.md"))
 
 
-@pytest.mark.parametrize("lost", [False, True], ids=["present", "lost"])
-@pytest.mark.parametrize("commit", [True, False], ids=["commit", "no-commit"])
+@pytest.mark.parametrize(("commit", "lost"), [(True, False), (True, True), (False, False)], ids=["commit", "lost", "no-commit"])
 def test_rule_does_not_take_the_path_of_another_identity(tmp_path, monkeypatch, commit, lost):
     rules = Collector("admrules", monkeypatch)
     repo = seeded(rules, tmp_path / "repo", FIRST, OTHER)
@@ -54,9 +53,21 @@ def test_rule_does_not_take_the_path_of_another_identity(tmp_path, monkeypatch, 
         document(repo, "대상").unlink()
     assert rules.run(repo, SAME_NAME, commit=commit)["written"] == 1
     assert work_tree(repo) == sorted(["다른문서", "대상_150"] + ["대상"] * (not lost))
-    # The next import with a commit must also keep the document that only the work tree lost.
     assert reported(rules.run(repo, SAME_NAME)) == 0
     assert sorted(rules.documents(repo).values()) == [("1", "101"), ("2", "102"), ("3", "150")]
+
+
+def test_rule_import_reserves_each_document_of_one_identity(tmp_path, monkeypatch):
+    rules = Collector("admrules", monkeypatch)
+    repo = seeded(rules, tmp_path / "repo", FIRST, OTHER)
+    source = document(repo, "대상")
+    for name in ("가", "하"):  # One before and one after the first document in path order.
+        copy = source.parent.with_name(name) / source.name
+        copy.parent.mkdir()
+        copy.write_bytes(source.read_bytes())
+    revisions = [(str(n), str(150 + n), name, "20210101", "제정") for n, name in enumerate(["가", "대상", "하"], 3)]
+    assert rules.run(repo, *revisions, commit=False)["written"] == 3
+    assert work_tree(repo) == sorted(["가", "다른문서", "대상", "하", "가_153", "대상_154", "하_155"])
 
 
 def test_rule_import_without_a_repository_keeps_both_documents(tmp_path, monkeypatch):
@@ -88,6 +99,12 @@ def test_rebuild_does_not_keep_the_paths_of_an_earlier_render(tmp_path, monkeypa
         "대상": ("2", "101"), "대상_103": ("1", "103")}
 
 
+def test_import_without_a_commit_does_not_read_the_index(tmp_path, collector):
+    repo = new_repo(tmp_path / "repo", commit="first")
+    (repo / ".git/index").write_bytes(b"damaged")
+    assert collector.run(repo, FIRST, commit=False)["written"] == 1
+
+
 def test_rule_import_without_a_detail_does_not_read_the_repository(tmp_path, monkeypatch):
     repo = new_repo(tmp_path / "repo", commit="first")
     (repo / ".git/index").write_bytes(b"damaged")
@@ -113,6 +130,30 @@ def test_import_does_not_commit_to_a_parent_repository(collector, folder):
     with pytest.raises(ValueError, match="not the top of its own Git repository"):
         collector.run(folder, FIRST)
     assert unchanged(folder)
+
+
+def test_import_does_not_commit_the_files_of_another_work_tree(tmp_path, collector):
+    repo = new_repo(tmp_path / "repo", commit="first")
+    (tmp_path / "other").mkdir()
+    git(repo, "config", "core.worktree", str(tmp_path / "other"))
+    with pytest.raises(ValueError, match="not the top of its own Git repository"):
+        collector.run(repo, FIRST)
+    assert [path.name for path in repo.iterdir()] == [".git"]
+
+
+def test_damaged_repository_is_refused_in_the_current_folder(tmp_path, monkeypatch):
+    repo = new_repo(tmp_path / "repo")
+    (repo / ".git/HEAD").unlink()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.chdir(repo)
+    with pytest.raises(ValueError, match="not the top of its own Git repository"):
+        require_own_repository(repo)
+
+
+def test_symbolic_link_to_a_repository_is_accepted(tmp_path):
+    new_repo(tmp_path / "저장소")
+    (tmp_path / "link").symlink_to(tmp_path / "저장소")
+    require_own_repository(tmp_path / "link")
 
 
 @pytest.mark.parametrize("update", [ordinance_update, admrule_update], ids=["ordinances", "admrules"])

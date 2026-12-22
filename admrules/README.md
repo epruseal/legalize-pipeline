@@ -54,8 +54,11 @@ It does not delete a newer revision, and it does not commit or restore other mis
 An import with `--limit` or a partial update does not publish a body that is older than such a file,
 or older than a published repeal in the same input. The body waits for recovery, and the command fails.
 An import with `--limit`, a partial update or an import without `--commit` reserves the path of each current document.
-It also reserves the paths of the files that `HEAD` has and the work tree does not.
+With `--commit`, it also reserves the paths of the files that `HEAD` has and the work tree does not.
 A new rule with the same name gets a suffix, also when the owner of the path leaves it in the same import.
+A rebuild in a repository without a commit does not reserve the paths of an earlier render.
+Before you use `--commit`, make the documents of the work tree the same as in `HEAD`.
+If the output of an import without `--commit` is still there, the import can replace a newer document or another document of `HEAD`.
 With `--commit`, the target must be the top folder of its own Git repository. If it is not, the import stops before it writes a file.
 Commit your own changes to a document before an import. A published revision or a killed import overwrites them.
 After a failed commit, the import does not restore the stages of a merge conflict or a `git add -N` mark.
