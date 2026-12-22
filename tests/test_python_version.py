@@ -28,7 +28,7 @@ def _single(pattern: str, relative: str) -> str:
 def self_hosted_workflows() -> list[str]:
     return [f'.github/workflows/{path.name}'
             for path in sorted((ROOT / '.github' / 'workflows').glob('*.y*ml'))
-            if any('self-hosted' in job['runs-on'] for job in
+            if any('self-hosted' in str(job.get('runs-on')) for job in
                    yaml.load(path.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)['jobs'].values())]
 
 

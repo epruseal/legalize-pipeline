@@ -278,7 +278,7 @@ def venv_step(tmp_path, monkeypatch):
     """Return a function that runs the venv step with a fake ``python3`` and ``pip``.
 
     The fake ``python3`` runs the ``-c`` code of the step in this Python with another version.
-    It records the ``-m venv`` call, and ``pip`` records its call.
+    It records the ``-m venv`` call. ``activate`` and ``pip`` record their calls.
     """
     calls = tmp_path / "calls"
     calls.touch()
@@ -300,7 +300,8 @@ def venv_step(tmp_path, monkeypatch):
   -c) shift
       exec "{sys.executable}" -c 'import sys; sys.version_info = {info}; exec(sys.argv.pop(1))' "$@" ;;
   -V) echo "Python {version}" ;;
-  -m) echo "python3 $*" >> "{calls}"; mkdir -p "$3/bin"; : > "$3/bin/activate" ;;
+  -m) echo "python3 $*" >> "{calls}"; mkdir -p "$3/bin"
+      echo 'echo activate >> "{calls}"' > "$3/bin/activate" ;;
 esac""")
         result = run_step(step_script(workflow.rpartition("/")[2], command="-m venv"), tmp_path)
         return result, calls.read_text().splitlines()
@@ -325,7 +326,8 @@ def test_venv_step_fails_below_the_minimum_python(venv_step, workflow, version):
 def test_venv_step_accepts_the_minimum_python(venv_step, tmp_path, workflow, version):
     result, calls = venv_step(workflow, version)
     assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
-    assert calls == [f"python3 -m venv {tmp_path}/root/.venv", "pip install -r pipeline/requirements.txt"]
+    assert calls == [f"python3 -m venv {tmp_path}/root/.venv", "activate",
+                     "pip install -r pipeline/requirements.txt"]
 
 
 # --- manifest source -------------------------------------------------------------------
