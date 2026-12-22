@@ -1517,6 +1517,47 @@ def test_fast_import_that_cannot_start_closes_both_ends(tmp_path, monkeypatch, c
     assert [str(warning.message) for warning in caught if warning.category is ResourceWarning] == []
 
 
+def test_close_error_of_a_failed_start_keeps_the_interrupt(tmp_path, monkeypatch):
+    # An error of the cleanup close does not replace Ctrl-C, and the response stream still closes (#113).
+    interrupt = KeyboardInterrupt()
+
+    def popen(*args, **kwargs):
+        os.close(kwargs['stderr'].fileno())  # the cleanup close then fails with EBADF
+        raise interrupt
+
+    monkeypatch.setattr(enforcement_update.subprocess, 'Popen', popen)
+    with pytest.raises(KeyboardInterrupt) as error:
+        enforcement_update.FastImport(enforcement_update.Git(tmp_path))
+    assert error.value is interrupt
+
+
+@pytest.mark.parametrize('blocked', [False, True])
+def test_folder_removal_error_keeps_the_cause(root, monkeypatch, caplog, blocked):
+    # A process that this run cannot stop can still write to the run folder. An error of the removal does
+    # not replace the cause, and the log names a folder that stays (#113).
+    repo, manifest, cache = baseline(root, 'laws', LAWS)
+    interrupt = KeyboardInterrupt()
+    real_rmtree = shutil.rmtree
+
+    def fail(options, run_dir, *args):
+        raise interrupt
+
+    def rmtree(path, ignore_errors=False):
+        if blocked and not ignore_errors:
+            raise OSError(errno.ENOTEMPTY, 'injected')
+        if not blocked:
+            real_rmtree(path, ignore_errors)
+
+    monkeypatch.setattr(enforcement_update, '_update_in', fail)
+    monkeypatch.setattr(enforcement_update.shutil, 'rmtree', rmtree)
+    with pytest.raises(KeyboardInterrupt) as error:
+        update(options(root, 'laws', repo, cache, manifest))
+    assert error.value is interrupt
+    left = [str(path) for path in (root / 'work').glob('run-*')]
+    assert len(left) == blocked and all(path in caplog.text for path in left)
+    assert ('The run folder stays' in caplog.text) == blocked
+
+
 # The fake keeps running, so ``close`` stays in its exit wait.
 RUNNING = 'exec sleep 30\n'
 
@@ -1804,7 +1845,7 @@ def test_reap_after_a_kill_in_abort_has_a_time_limit(tmp_path, monkeypatch, answ
     # must not block ``abort``, and its standard error, which the process still holds, is not read (#109).
     script = CLOSED_ANSWER if answer == 'closed' else (
         RESPONSE_FD + 'printf "not a commit\\n" >&"$fd"\nexec sleep 30\n')
-    fast = fake_fast_import(tmp_path, monkeypatch, script, '/bin/bash')
+    fast = fake_fast_import(tmp_path, monkeypatch, 'echo cause >&2\n' + script, '/bin/bash')
     process = fast.process
     monkeypatch.setattr(enforcement_update, 'EXIT_GRACE', 0.2)
     try:
@@ -1881,6 +1922,36 @@ def test_write_of_another_holder_does_not_change_the_excerpt(tmp_path, monkeypat
     with pytest.raises(EnforcementUpdateError) as error:
         fast.close()
     assert str(error.value) == 'git fast-import failed (exit code 1): OC=***\n'
+
+
+def test_write_through_a_second_open_does_not_cover_the_excerpt(tmp_path, monkeypatch):
+    # A wrapper can open ``/dev/stderr`` again. On Linux that open has its own offset, so a later write
+    # through the first descriptor would cover the text and the start of a secret (#113).
+    fast = fake_fast_import(tmp_path, monkeypatch, 'cat >/dev/null\necho A >&2\n'
+                            'echo "OC=synthetic-value" >>/dev/stderr\nprintf xyz >&2\nexit 1\n')
+    with pytest.raises(EnforcementUpdateError) as error:
+        fast.close()
+    assert str(error.value) == 'git fast-import failed (exit code 1): A\nOC=***\nxyz'
+
+
+@pytest.mark.parametrize('call', ['commit', 'close'])
+def test_read_error_of_the_standard_error_file_keeps_the_failure(tmp_path, monkeypatch, call):
+    # The file can be on a disk that fails. The message then has the fixed text, as for a redaction error,
+    # and the error type stays (#113).
+    fast = fake_fast_import(tmp_path, monkeypatch, 'echo cause >&2\nexit 3\n')
+
+    def pread(*args):
+        raise OSError(errno.EIO, 'injected')
+
+    monkeypatch.setattr(enforcement_update.os, 'pread', pread)
+    with pytest.raises(EnforcementUpdateError, match=r'\(exit code 3\): \(standard error withheld: OSError\)$'):
+        if call == 'commit':
+            fast.commit('refs/heads/main', COMMIT, '0' * 40, [])
+        else:
+            assert fast.process.wait() == 3
+            fast.close()
+    fast.close()
+    assert pipes_closed(fast)
 
 
 def test_standard_error_above_the_pipe_size_does_not_stop_the_answer(tmp_path, monkeypatch):
