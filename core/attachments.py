@@ -760,6 +760,9 @@ class KordocWorker:
         except OSError:
             parent.close()
             return False
+        except BaseException:  # for example Ctrl-C while ``Popen`` runs (#104)
+            parent.close()
+            raise
         finally:
             child.close()
         self._channel = parent

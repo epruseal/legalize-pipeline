@@ -1041,6 +1041,30 @@ def test_worker_unavailable_uses_the_per_file_command(attachment_store, kordoc, 
     assert capsys.readouterr().err.count("kordoc worker unavailable") == 1
 
 
+@pytest.mark.parametrize("raised", [None, KeyboardInterrupt(), ValueError("injected")],
+                         ids=["no_kordoc", "interrupt", "value_error"])
+def test_worker_that_cannot_start_closes_both_sockets(tmp_path, monkeypatch, raised):
+    """The start closes the socket pair for every ``Popen`` exception (#104).
+
+    A missing kordoc reports False. Any other exception, for example Ctrl-C (#68), goes on unchanged.
+    """
+    pairs = []  # keeps the sockets, so the garbage collector does not close them
+    socketpair = att.socket.socketpair
+    monkeypatch.setattr(att.socket, "socketpair", lambda *args: pairs.append(socketpair(*args)) or pairs[-1])
+    worker = att.KordocWorker(str(tmp_path / "absent"))
+    if raised is None:
+        assert worker._start() is False
+    else:
+        def popen(*args, **kwargs):
+            raise raised
+
+        monkeypatch.setattr(att.subprocess, "Popen", popen)
+        with pytest.raises(type(raised)) as error:
+            worker._start()
+        assert error.value is raised
+    assert [[end.fileno() for end in pair] for pair in pairs] == [[-1, -1]]
+
+
 def test_cli_convert_uses_one_worker(attachment_store, kordoc, monkeypatch, capsys):
     attachment_store.fetched("100", b"MODE:ok\nx")
     attachment_store.fetched("200", b"MODE:crash")

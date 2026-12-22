@@ -2168,6 +2168,32 @@ def test_reference_transaction_that_cannot_start_git_keeps_the_separator(tmp_pat
     assert (committed, sent) == (False, False) and error.startswith(': cannot start git: ')
 
 
+@pytest.mark.parametrize('raised', [None, KeyboardInterrupt(), ValueError('injected')],
+                         ids=['no_git', 'interrupt', 'value_error'])
+def test_reference_transaction_that_cannot_start_closes_the_error_file(tmp_path, monkeypatch, raised):
+    # The start closes the standard error file for every ``Popen`` exception (#104). A missing git is
+    # a result. Any other exception, for example Ctrl-C (#68), goes on unchanged.
+    files = []  # keeps the file, so the garbage collector does not close it
+    temporary_file = enforcement_update.tempfile.TemporaryFile
+    monkeypatch.setattr(enforcement_update.tempfile, 'TemporaryFile',
+                        lambda: files.append(temporary_file()) or files[-1])
+    (tmp_path / 'empty').mkdir()
+    (tmp_path / 'repo').mkdir()
+    target = enforcement_update.Git(tmp_path / 'repo', env={'PATH': str(tmp_path / 'empty')})
+    if raised is None:
+        committed, sent, error = enforcement_update._transaction(target, ['start'])
+        assert (committed, sent) == (False, False) and error.startswith(': cannot start git: ')
+    else:
+        def popen(*args, **kwargs):
+            raise raised
+
+        monkeypatch.setattr(enforcement_update.subprocess, 'Popen', popen)
+        with pytest.raises(type(raised)) as error:
+            enforcement_update._transaction(target, ['start'])
+        assert error.value is raised
+    assert [file.closed for file in files] == [True]
+
+
 # The child takes the default Python handler, as a terminal run has. A run that starts with SIGINT
 # ignored, for example from a shell without job control, would ignore it in Git too.
 INTERRUPTED_RUN = r'''
