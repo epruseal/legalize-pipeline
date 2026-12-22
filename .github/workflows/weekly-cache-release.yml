@@ -90,7 +90,7 @@ jobs:
           echo "DATE=$DATE" >> $GITHUB_ENV
 
       - name: Create staging dir
-        run: mkdir -p staging
+        run: rm -rf staging && mkdir -p staging
 
       - name: Build archive with split
         run: |
