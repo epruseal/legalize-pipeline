@@ -11,6 +11,7 @@ import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
+from core.git_engine import LostDocuments
 
 from . import cache
 from .config import ORDINANCE_REPO
@@ -216,6 +217,7 @@ def _publish(
     *, commit: bool, skip_dedup: bool,
 ) -> None:
     index = SerialIndex() if commit and not skip_dedup else None
+    lost = LostDocuments(repo_dir, lambda fields: str(fields.get("자치법규ID", "")))
     committed_serials, published_versions = committed_metadata(repo_dir, index=index) if commit else (set(), {})
     for entry in sorted(entries, key=_sort_key):
         if not skip_dedup and entry["serial"] in committed_serials:
@@ -240,8 +242,10 @@ def _publish(
                 )
             if entry["repeal"]:
                 previous_path = latest_paths.pop(entry["identity"], None)
+                # Read the lost documents before the next line deletes one more file.
+                lost_paths = list(lost.take(entry["identity"])) if commit else []
                 deleted_path = previous_path if previous_path and _remove_stale_path(repo_dir, previous_path) else None
-                if deleted_path:
+                if deleted_path or lost_paths:
                     counters["deleted"] += 1
                 if commit:
                     date = _revision_date(meta)
@@ -254,6 +258,7 @@ def _publish(
                         skip_dedup=skip_dedup,
                         index=index,
                         preserve_message=bool(source),
+                        lost_paths=lost_paths,
                     ):
                         counters["committed"] += 1
                 continue

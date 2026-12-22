@@ -41,6 +41,9 @@ the ID is missing. Repeal codes `200404` and `200410` delete the latest file
 for that identity. `200407` (`폐지제정`) writes a replacement body.
 If the code is absent, the converter compares the exact names `폐지` and `타법폐지`.
 Earlier text remains in Git history.
+If the commit of a repeal fails, run the same command again in the same checkout.
+The repeal then also deletes the files of that identity that `HEAD` has and the work tree does not.
+It does not delete a newer revision, and it does not commit other missing files.
 
 ## 발령일 동률 순서
 

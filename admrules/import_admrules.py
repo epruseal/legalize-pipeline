@@ -15,6 +15,7 @@ from core.attachments import AttachmentCacheError, add_rendering_argument, apply
 from core.atomic_io import atomic_write_text
 from core.recovery import RecoveryStateError, defer_revision, pending
 from core.frontmatter import load_front_matter
+from core.git_engine import LostDocuments
 from core.publication import PublicationReadError, source_tip
 
 from . import cache
@@ -315,6 +316,7 @@ def import_from_cache(
         mismatch_count = 0
         shown = []
         latest_paths: dict[str, str] = _current_paths_by_identity(repo_dir)
+        lost = LostDocuments(repo_dir, admrule_identity)
         for entry in entries:
             entry["markdown"] = (spool / f"{entry.pop('spool')}.md").read_bytes().decode("utf-8")
             try:
@@ -347,13 +349,17 @@ def import_from_cache(
                         continue
                 if entry["repeal"]:
                     previous_path = latest_paths.pop(entry["identity"], None)
+                    # Read the lost documents before the next line deletes one more file. A repeal does not
+                    # delete a newer revision, as in the order check above.
+                    lost_paths = [path for path, fields in (lost.take(entry["identity"]) if commit else {}).items()
+                                  if _sort_key({"metadata": fields, "rel_path": path})[:2] <= _sort_key(entry)[:2]]
                     deleted_path = previous_path if previous_path and _remove_stale_path(repo_dir, previous_path) else None
-                    if deleted_path:
+                    if deleted_path or lost_paths:
                         counters["deleted"] += 1
                     if commit:
                         date = format_date(metadata.get("발령일자", "")) or "2000-01-01"
                         if commit_admrule_deletion(repo_dir, deleted_path, build_commit_msg(metadata), date,
-                                                   entry["serial"], skip_dedup=skip_dedup):
+                                                   entry["serial"], skip_dedup=skip_dedup, lost_paths=lost_paths):
                             counters["committed"] += 1
                     continue
 

@@ -42,6 +42,8 @@ LAW_OC=<api_key> python -m ordinances.update
 
 `update.py`는 공포일자 범위로 신규 공포 건만 수집한다 (연혁 backfill 불필요).
 
+폐지 커밋이 실패하면 같은 checkout에서 같은 명령을 다시 실행합니다. 그 폐지는 `HEAD`에는 있고 작업 트리에는 없는 같은 자치법규ID의 문서를 함께 지웁니다. 그 밖의 없어진 파일은 커밋하지 않습니다.
+
 ### 자동 첨부 준비
 
 `ordinances.update --prepare-attachments`는 상세 수신과 유보 판 제외 뒤 실제 import 대상의 첨부를 준비합니다. no-result는 준비와 import에서 제외합니다. 준비와 import는 historical 캐시를 우선하며 일련번호가 일치하는 legacy 캐시만 fallback으로 읽습니다. 준비 실패는 게시를 차단합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.

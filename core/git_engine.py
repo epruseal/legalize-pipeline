@@ -1,7 +1,9 @@
 """Shared Git operations for historical-date data commits."""
 
+from collections import defaultdict
 from collections.abc import Callable
 import datetime as dt
+import io
 import logging
 import os
 import re
@@ -56,6 +58,72 @@ def file_is_tracked(repo_dir: Path, file_path: Path) -> bool:
     except GitIndexError as exc:
         raise PublicationReadError(str(exc)) from exc
     return result.returncode == 0
+
+
+def _publication_output(repo_dir: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    result = subprocess.run(["git", *args], cwd=repo_dir, input=stdin, capture_output=True)
+    if result.returncode:
+        from .publication import PublicationReadError
+        raise PublicationReadError(f"Cannot read publication HEAD: git {args[0]}{exit_status(result.returncode)}")
+    return result.stdout
+
+
+class LostDocuments:
+    """Find the documents that HEAD has and the work tree does not (#141).
+
+    A collector deletes a document before it commits the repeal. When that commit fails, the next run
+    does not see the document in the work tree, but the repeal must still delete it from HEAD. A document
+    that only the index lost is still in the work tree, so it is not in this list.
+    """
+
+    _BATCH = 500  # Number of documents in one read. This limits the memory when the work tree is empty.
+
+    def __init__(self, repo_dir: Path, identity_of: Callable[[dict], str]):
+        self._repo = Path(repo_dir)
+        self._identity_of = identity_of
+        self._documents: dict[str, list[tuple[str, bytes, dict]]] | None = None
+
+    def take(self, identity: str) -> dict[str, dict]:
+        """Return the path and the front matter of each lost document of ``identity``, one time.
+
+        The first call reads the repository. Later commits can change a path, so each call confirms that
+        HEAD still has the same document there and that the work tree has no file there.
+        """
+        if self._documents is None:
+            self._documents = self._scan()
+        return {path: fields for path, blob, fields in self._documents.pop(identity, [])
+                if not os.path.lexists(self._repo / path) and self._head_blob(path) == blob}
+
+    def _head_blob(self, path: str) -> bytes:
+        # The output is "<mode> blob <blob>", a tab and the path. It is empty when HEAD does not have the path.
+        entry = _publication_output(self._repo, "ls-tree", "-z", "HEAD", "--", path)
+        return entry.partition(b"\t")[0].rpartition(b" ")[2]
+
+    def _scan(self) -> dict[str, list[tuple[str, bytes, dict]]]:
+        from .publication import PublicationReadError, document_fields, source_tip
+        documents = defaultdict(list)
+        if not source_tip(self._repo):
+            return documents
+        # Each record is ":<old mode> <new mode> <old blob> <new blob> D", then the path.
+        output = _publication_output(self._repo, "diff-index", "-z", "--no-renames", "--diff-filter=D", "HEAD", "--",
+                                     ":(glob)**/본문.md").split(b"\0")
+        found = [(os.fsdecode(path), record.split()[2]) for record, path in zip(output[::2], output[1::2])]
+        # take() confirms this again. Here it prevents a read of every document when the index is lost.
+        found = [(path, blob) for path, blob in found if not os.path.lexists(self._repo / path)]
+        for start in range(0, len(found), self._BATCH):
+            batch = found[start:start + self._BATCH]
+            blobs = io.BytesIO(_publication_output(self._repo, "cat-file", "--batch",
+                                                   stdin=b"".join(blob + b"\n" for _, blob in batch)))
+            for path, blob in batch:
+                header = blobs.readline().split()
+                if header[:2] != [blob, b"blob"]:
+                    raise PublicationReadError("Cannot read publication HEAD: git cat-file gave no document")
+                fields = document_fields(blobs.read(int(header[2])), cached=False)
+                blobs.read(1)
+                identity = self._identity_of(fields)
+                if identity:
+                    documents[identity].append((path, blob, fields))
+        return documents
 
 
 def commit_exists(repo_dir: Path, grep_key: str) -> bool:
