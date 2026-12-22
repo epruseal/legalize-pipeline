@@ -66,7 +66,7 @@ def test_staged_change_of_another_document_stays_staged(tmp_path, name, other):
     assert _names(repo, "diff", "--cached") == [f"M\t{other}"]
 
 
-@pytest.mark.parametrize("variable", ["GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"])
+@pytest.mark.parametrize("variable", ["GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"])
 def test_inherited_path_setting_does_not_stop_the_commit(tmp_path, monkeypatch, variable):
     repo = new_repo(tmp_path / "repo", commit="initial")
     (repo / "판결.md").write_text("new")

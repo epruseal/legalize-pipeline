@@ -14,11 +14,10 @@ logger = logging.getLogger(__name__)
 
 # Git reads [ ], * and ? in a path as a pattern, so the commit of one document can take the change
 # of another document (#162). These values make Git read each path literally. Git refuses the
-# literal setting together with one of the others, so an inherited value must not stay on.
+# literal setting together with the glob or icase setting, so an inherited value must not stay on.
 _LITERAL_PATHS = {
     "GIT_LITERAL_PATHSPECS": "1",
     "GIT_GLOB_PATHSPECS": "0",
-    "GIT_NOGLOB_PATHSPECS": "0",
     "GIT_ICASE_PATHSPECS": "0",
 }
 
