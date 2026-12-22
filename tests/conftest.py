@@ -205,7 +205,7 @@ def _law_repository_paths():
     import laws
     from core.config import LEGALIZE_KR_REPO
 
-    modules = [importlib.import_module(f"laws.{info.name}") for info in pkgutil.iter_modules(laws.__path__)]
+    modules = [importlib.import_module(info.name) for info in pkgutil.walk_packages(laws.__path__, "laws.")]
     return [(module, name, value.relative_to(LEGALIZE_KR_REPO))
             for module in modules for name, value in vars(module).items()
             if isinstance(value, Path) and value.is_relative_to(LEGALIZE_KR_REPO)]
@@ -222,14 +222,15 @@ def _isolate_shared_state(tmp_path, monkeypatch, _law_repository_paths):
     stray checkpoint entry marks a law as already imported. Every update with
     attachment preparation creates the attachment cache folder. Reads of the
     developer's legalize-kr make the result depend on its documents, so the law
-    repository is a path under tmp_path that does not exist.
+    repository is a path under tmp_path that does not exist. No test uses this
+    name, so a test still fails when the code ignores the repository it passes.
     """
     import core.quota_budget as quota_budget
     import laws.checkpoint as law_checkpoint
     import laws.failures as law_failures
 
     for module, name, relative in _law_repository_paths:
-        monkeypatch.setattr(module, name, tmp_path / "legalize-kr" / relative)
+        monkeypatch.setattr(module, name, tmp_path / "unset-legalize-kr" / relative)
     monkeypatch.setattr(quota_budget, "STATE_FILE", tmp_path / "quota.json")
     monkeypatch.setenv("LEGALIZE_ATTACHMENT_CACHE_DIR", str(tmp_path / "attachments"))
     monkeypatch.setattr(law_checkpoint, "CHECKPOINT_FILE", tmp_path / "law_checkpoint.json")
