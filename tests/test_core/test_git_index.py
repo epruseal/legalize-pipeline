@@ -15,13 +15,12 @@ from tests.git_fault import git, new_repo
 NAMES = ["a/x.md", "a/y.md", "b.md"]
 # The Git commands that give each form of a valid index.
 ZERO_TIMES = [["read-tree", "--empty"], ["read-tree", "HEAD"]]
-SKIP_HASH = [["config", "index.skipHash", "true"], ["update-index", "--force-write-index"]]
-VERSION_4 = [["update-index", "--index-version", "4"]]
 FORMS = {
     "plain": [],
     "zero-times": ZERO_TIMES,
-    "skip-hash": SKIP_HASH,
-    "skip-hash-zero-times-v4": [*SKIP_HASH, *ZERO_TIMES, *VERSION_4],
+    "zero-times-v4": [*ZERO_TIMES, ["update-index", "--index-version", "4"]],
+    # The untracked cache is an extension after the entries, and it has long runs of zeros.
+    "untracked-cache": [["update-index", "--untracked-cache"], ["update-index", "--force-write-index"]],
 }
 
 
@@ -42,7 +41,6 @@ def test_every_truncated_length_is_an_error(tmp_path, form):
     repo = repo_with_index(tmp_path / "repo", form)
     index = repo / ".git" / "index"
     data = index.read_bytes()
-    assert (data[-20:] == bytes(20)) == ("skip-hash" in form)
     assert git_engine.file_is_tracked(repo, "b.md") is True
     assert git_engine.file_is_tracked(repo, "gone.md") is False
     accepted = []
@@ -53,6 +51,19 @@ def test_every_truncated_length_is_an_error(tmp_path, form):
         except PublicationReadError as exc:
             assert str(exc).startswith("Cannot read the Git index: ")
     assert accepted == []
+
+
+def test_index_without_a_checksum_is_an_error(tmp_path):
+    # A truncated index can end in zeros too, so an index that Git wrote with index.skipHash is refused.
+    repo = repo_with_index(tmp_path / "repo")
+    git(repo, "config", "index.skipHash", "true")
+    git(repo, "update-index", "--force-write-index")
+    assert (repo / ".git" / "index").read_bytes()[-20:] == bytes(20)
+    with pytest.raises(PublicationReadError, match=r"^Cannot read the Git index: it has no checksum\. .*index\.skipHash$"):
+        git_engine.file_is_tracked(repo, "b.md")
+    git(repo, "config", "index.skipHash", "false")
+    git(repo, "update-index", "--force-write-index")
+    assert git_engine.file_is_tracked(repo, "b.md") is True
 
 
 def test_truncated_index_makes_no_deletion_commit(tmp_path):
@@ -83,6 +94,18 @@ def test_linked_worktree_uses_its_own_index(tmp_path):
     index = repo / ".git" / "index"
     index.write_bytes(index.read_bytes()[:60])
     assert git_engine.file_is_tracked(tmp_path / "linked", "b.md") is True
+    with pytest.raises(PublicationReadError):
+        git_engine.file_is_tracked(repo, "b.md")
+
+
+def test_index_path_from_the_environment(tmp_path, monkeypatch):
+    # Text mode reads the carriage return as a line feed. The check then finds no index file.
+    repo = repo_with_index(tmp_path / "repo")
+    index = tmp_path / "other\rindex"
+    index.write_bytes((repo / ".git" / "index").read_bytes())
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    assert git_engine.file_is_tracked(repo, "b.md") is True
+    index.write_bytes(index.read_bytes()[:60])
     with pytest.raises(PublicationReadError):
         git_engine.file_is_tracked(repo, "b.md")
 

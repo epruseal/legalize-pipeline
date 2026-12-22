@@ -216,7 +216,7 @@ def test_stale_step_fails_on_a_truncated_index(tmp_path, identity, cut):
     # or it committed stats.json under the name stats.js.
     repo = precedent_repo(tmp_path, tracked=True, ignored=True)
     if cut == "in-zero-file-times":
-        # read-tree writes zero file times, so the cut index ends in zeros, as with index.skipHash.
+        # read-tree writes zero file times, so the cut index ends in zeros.
         git(repo, "read-tree", "--empty")
         git(repo, "read-tree", "HEAD")
     before = git(repo, "rev-parse", "HEAD")
@@ -231,7 +231,8 @@ def test_stale_step_fails_on_a_truncated_index(tmp_path, identity, cut):
     result = run_stale_step(repo)
     assert result.returncode == 1
     assert "::error::Cannot read the Git index for metadata.json: the index check failed" in result.stdout
-    assert "the file is truncated or damaged" in result.stderr
+    assert "Cannot read the Git index: " in result.stderr
+    assert "file is truncated" in result.stderr
     assert "already absent" not in result.stdout
     assert git(repo, "rev-parse", "HEAD") == before
     assert (repo / ".gitignore").read_text() == ignore

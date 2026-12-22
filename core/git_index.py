@@ -8,6 +8,7 @@ uses only the standard library, so the step does not need the virtual environmen
 """
 
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -16,15 +17,7 @@ from .process_status import exit_status
 
 
 class GitIndexError(RuntimeError):
-    """The Git index is damaged or unreadable."""
-
-
-def _git(repo_dir: Path, *args: str) -> str:
-    result = subprocess.run(["git", *args], cwd=repo_dir, capture_output=True, text=True, errors="surrogateescape")
-    if result.returncode:
-        raise GitIndexError(
-            f"Cannot read the Git index: git {args[0]}{exit_status(result.returncode)}: {result.stderr.strip()}")
-    return result.stdout
+    """The Git index is damaged or unreadable, or it has no checksum."""
 
 
 def verify_index(repo_dir: Path) -> None:
@@ -32,23 +25,28 @@ def verify_index(repo_dir: Path) -> None:
 
     A missing index is an empty index, as in Git.
     """
-    output = _git(repo_dir, "rev-parse", "--show-object-format", "--git-path", "index")
-    algorithm, index_path = output.removesuffix("\n").split("\n", 1)
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-object-format", "--git-path", "index"], cwd=repo_dir, capture_output=True)
+    if result.returncode:
+        raise GitIndexError(f"Cannot read the Git index: git rev-parse{exit_status(result.returncode)}: "
+                            f"{os.fsdecode(result.stderr).strip()}")
+    # Keep the path as bytes until the split: text mode changes a carriage return in the path.
+    algorithm, index_path = result.stdout.removesuffix(b"\n").split(b"\n", 1)
     try:
-        data = (Path(repo_dir) / index_path).read_bytes()
+        data = (Path(repo_dir) / os.fsdecode(index_path)).read_bytes()
     except FileNotFoundError:
         return
     except OSError as exc:
         raise GitIndexError(f"Cannot read the Git index: {exc}") from exc
-    size = hashlib.new(algorithm).digest_size
-    checksum = data[-size:]
-    if checksum == bytes(size):
-        # Git writes zeros here with index.skipHash. The unset file times of an entry are zeros too,
-        # so an index that ends there looks the same. Git then reads mode 0 for that entry.
-        damaged = any(entry.startswith("000000 ") for entry in _git(repo_dir, "ls-files", "-s", "-z").split("\0"))
-    else:
-        damaged = checksum != hashlib.new(algorithm, data[:-size]).digest()
-    if damaged:
+    checksum = hashlib.new(algorithm.decode("ascii"))
+    content, stored = data[:-checksum.digest_size], data[-checksum.digest_size:]
+    if not any(stored):
+        # Git writes zeros here with index.skipHash. A truncated index can also end in zeros, for example
+        # in unset file times, and Git reads past its end. Nothing here can tell the two apart.
+        raise GitIndexError("Cannot read the Git index: it has no checksum. The file is truncated, "
+                            "or Git wrote it with index.skipHash")
+    checksum.update(content)
+    if stored != checksum.digest():
         raise GitIndexError("Cannot read the Git index: the file is truncated or damaged")
 
 
