@@ -164,13 +164,17 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 | `PRECEDENT_KR_REPO` | 판례 데이터 저장소 | `WORKSPACE_ROOT/precedent-kr` |
 | `ADMRULE_KR_REPO` | 행정규칙 데이터 저장소 | `WORKSPACE_ROOT/admrule-kr` |
 | `ORDINANCE_KR_REPO` | 자치법규 데이터 저장소 | `WORKSPACE_ROOT/ordinance-kr` |
+| `LAW_API_REQUEST_DELAY_SECONDS` | API 호출 간격(초) | `core/config.py`의 `REQUEST_DELAY_SECONDS` |
 
 ### core/config.py 주요 설정
 
-- `REQUEST_DELAY_SECONDS = 0.2` — API 호출 간격 (thread-safe throttle)
-- `MAX_RETRIES = 3` — 재시도 횟수 (exponential backoff)
-- `CONCURRENT_WORKERS = 5` — 병렬 workers 수
-- `BOT_AUTHOR = "legalize-kr-bot <bot@legalize.kr>"` — 자동 커밋 author
+값의 정본은 `core/config.py`입니다. 문서에는 요청과 병렬 처리의 기본값을 숫자로 적지 않습니다.
+
+- `REQUEST_DELAY_SECONDS`: API 호출 간격(초, thread-safe throttle)
+- `MAX_RETRIES`: 첫 요청이 실패한 뒤의 재시도 횟수
+- `BACKOFF_BASE_SECONDS`: 재시도 대기(지수 백오프)의 기준 시간(초)
+- `CONCURRENT_WORKERS`: 병렬 worker 수. `--workers`를 주면 그 값을 씁니다.
+- `BOT_AUTHOR = "legalize-kr-bot <bot@legalize.kr>"`: 자동 커밋 author
 
 ## CI/CD
 
@@ -321,7 +325,7 @@ python -m precedents.fetch_cache --skip-list
 # 테스트용 (N건만)
 python -m precedents.fetch_cache --limit 100
 
-# 병렬 workers 수 조정 (기본값: 5)
+# 병렬 workers 수 조정
 python -m precedents.fetch_cache --workers 3
 ```
 

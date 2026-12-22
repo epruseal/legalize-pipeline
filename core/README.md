@@ -17,12 +17,12 @@ PRECEDENT_KR_REPO   # 판례 데이터 저장소 (기본: WORKSPACE_ROOT/precede
 ADMRULE_KR_REPO     # 행정규칙 데이터 저장소 (기본: WORKSPACE_ROOT/admrule-kr)
 ORDINANCE_KR_REPO   # 자치법규 데이터 저장소 (기본: WORKSPACE_ROOT/ordinance-kr)
 
-# 설정값
-REQUEST_DELAY_SECONDS = 0.2     # API 호출 간격
-MAX_RETRIES = 3                 # 재시도 횟수
-BACKOFF_BASE_SECONDS = 2.0      # 지수 백오프 베이스
-CONCURRENT_WORKERS = 5          # 병렬 워커 수
-BOT_AUTHOR = "legalize-kr-bot"  # 자동 커밋 작성자
+# 설정값 (값은 config.py에서 확인)
+REQUEST_DELAY_SECONDS  # API 호출 간격(초). 환경 변수 LAW_API_REQUEST_DELAY_SECONDS로 변경
+MAX_RETRIES            # 재시도 횟수
+BACKOFF_BASE_SECONDS   # 지수 백오프의 기준 시간(초)
+CONCURRENT_WORKERS     # 병렬 워커 수
+BOT_AUTHOR             # 자동 커밋 작성자
 ```
 
 ### http.py

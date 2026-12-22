@@ -7,7 +7,7 @@ Usage (from legalize-pipeline root):
     python -m precedents.fetch_cache                  # Fetch list + all details
     python -m precedents.fetch_cache --skip-list      # Load IDs from precedent_ids.json, skip pagination
     python -m precedents.fetch_cache --limit 10       # Limit for testing
-    python -m precedents.fetch_cache --workers 3      # Override concurrent workers (default: 5)
+    python -m precedents.fetch_cache --workers 3      # Override concurrent workers (default: CONCURRENT_WORKERS in core/config.py)
 """
 
 import argparse
