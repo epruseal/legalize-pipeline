@@ -16,6 +16,7 @@ from core.atomic_io import atomic_write_text
 from core.recovery import RecoveryStateError, defer_revision, pending
 from core.frontmatter import load_front_matter
 from core.publication import PublicationReadError, source_tip
+from core.git_engine import require_own_repository
 from core.revision_guard import RevisionGuard
 
 from . import cache
@@ -25,6 +26,7 @@ from .converter import (
     format_date,
     get_admrule_path,
     is_repeal_revision,
+    is_valid_date,
     reset_path_registry,
     xml_to_markdown,
 )
@@ -96,8 +98,9 @@ def _sort_key(entry: dict) -> tuple[str, int, str]:
 
 
 def _document_key(fields: dict) -> tuple[str, tuple]:
-    """Return the identity and the version of a published document, with its source date."""
-    source = {**fields, "발령일자": fields.get("발령일자원문") or fields.get("발령일자", "")}
+    """Return the identity and the version of a published document, with its source date if it is valid."""
+    original = str(fields.get("발령일자원문") or "")
+    source = {**fields, "발령일자": original if is_valid_date(original) else fields.get("발령일자", "")}
     return admrule_identity(fields), _sort_key({"metadata": source, "rel_path": ""})[:2]
 
 
@@ -121,10 +124,6 @@ def _current_documents(repo_dir: Path) -> Iterator[tuple[str, str, dict]]:
         identity = admrule_identity(metadata)
         if identity:
             yield identity, path.relative_to(repo_dir).as_posix(), metadata
-
-
-def _current_paths_by_identity(repo_dir: Path) -> dict[str, str]:
-    return {identity: path for identity, path, _ in _current_documents(repo_dir)}
 
 
 def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | None = None) -> dict[tuple[str, str], str]:
@@ -258,6 +257,8 @@ def import_from_cache(
     publication_evidence: dict | None = None,
 ) -> dict[str, int]:
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
+    if commit:
+        require_own_repository(repo_dir)
     repo_dir.mkdir(parents=True, exist_ok=True)
     reset_path_registry()
     verified_paths = reserve_publication_paths(repo_dir, original_publications) if original_publications is not None else {}
@@ -266,6 +267,8 @@ def import_from_cache(
     for (identity, revision), path in verified_paths.items():
         if revision in (selected_serials or set()) and current_owners.get(path, identity) == identity:
             reserve_path(path, identity)
+    latest_paths = {identity: path for path, identity in current_owners.items()}
+    guard = None
     # Keep metadata in memory. Rendered bytes wait on disk beside the target tree.
     with TemporaryDirectory(prefix=".admrule-import-", dir=repo_dir.parent) as spool_name:
         spool = Path(spool_name)
@@ -275,6 +278,12 @@ def import_from_cache(
             if not raw:
                 counters["skipped"] += 1
                 continue
+            if guard is None:
+                guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit, lost=original_publications is None)
+                if original_publications is None and (guard.tip or not commit):
+                    # A new body must not take the path of a document of another identity (#166).
+                    # A rebuild starts without a published document, and does not keep the paths of an earlier render.
+                    reset_path_registry(guard.lost_owners() | current_owners)
             try:
                 metadata = metadata_from_raw(raw)
                 # Reproduce the base ordering plan without reserving write paths.
@@ -313,8 +322,6 @@ def import_from_cache(
                      if _index_snapshot and original_publications is not None and entries else None)
         mismatch_count = 0
         shown = []
-        latest_paths: dict[str, str] = _current_paths_by_identity(repo_dir)
-        guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit and bool(entries))
         # The work tree does not show a published repeal. An import that changes the repository directly
         # must not publish an older body after it (#161).
         direct = commit and original_publications is None
@@ -343,18 +350,17 @@ def import_from_cache(
                 if published(repo_dir, "admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]):
                     counters["skipped"] += 1
                     continue
-                previous = _frontmatter_from_markdown(repo_dir / previous_path) if previous_path else {}
-                if previous_path and admrule_identity(previous) != entry["identity"]:
+                owner, version = _document_key(_frontmatter_from_markdown(repo_dir / previous_path) if previous_path else {})
+                if previous_path and owner != entry["identity"]:
                     if original_publications is not None:
                         raise RebuildRequired("Administrative rule rebuild required: stale path has another owner")
-                    # Another identity took the path in this import (#166). This identity has no document now.
+                    # An earlier render left the file, and another identity took its path in this rebuild.
                     latest_paths.pop(entry["identity"])
                     previous_path = None
-                if previous_path:
-                    if _sort_key({"metadata": previous, "rel_path": previous_path})[:2] > _sort_key(entry)[:2]:
-                        if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):
-                            defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
-                        continue
+                if previous_path and version > _sort_key(entry)[:2]:
+                    if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):
+                        defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
+                    continue
                 if direct and not entry["repeal"] and _sort_key(entry)[:2] < max(
                         repealed.get(entry["identity"], ()), guard.newest_lost(entry["identity"])):
                     defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)

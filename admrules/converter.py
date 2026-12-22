@@ -121,6 +121,10 @@ def _compact_date(date_str: str) -> str:
     return str(date_str or "").strip().replace(".", "").replace("-", "")
 
 
+def is_valid_date(date_str: str) -> bool:
+    return _is_valid_compact_date(_compact_date(date_str))
+
+
 def _is_valid_compact_date(date_str: str) -> bool:
     if len(date_str) != 8 or not date_str.isdigit():
         return False
@@ -328,8 +332,9 @@ def is_repeal_revision(metadata: dict) -> bool:
     return str(metadata.get("제개정구분", "")).strip() in {"폐지", "타법폐지"}
 
 
-def reset_path_registry() -> None:
+def reset_path_registry(existing_paths: dict[str, str] | None = None) -> None:
     _assigned_paths.clear()
+    _assigned_paths.update(existing_paths or {})
 
 
 def reserve_path(path: str, identity: str) -> None:

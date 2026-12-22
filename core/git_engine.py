@@ -120,6 +120,20 @@ def historical_commit_env(
     }
 
 
+def require_own_repository(repo_dir: Path) -> None:
+    """Refuse a commit target that is not the top folder of its own repository (#167).
+
+    Git finds a repository in a parent folder when the target has none, or has a damaged one.
+    """
+    repo_dir = Path(repo_dir)
+    if (repo_dir / ".git").exists():
+        result = subprocess.run(["git", "rev-parse", "--show-prefix"], cwd=repo_dir, capture_output=True)
+        if result.returncode == 0 and not result.stdout.strip():
+            return
+    raise ValueError(f"Cannot commit to {repo_dir}: the folder is not the top of its own Git repository. "
+                     "Correct the path, or run `git init` in the folder for a new repository.")
+
+
 def _relative_paths(repo_dir: Path, file_paths: list[Path]) -> list[Path]:
     rel_paths = []
     for path in file_paths:

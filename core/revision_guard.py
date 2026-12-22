@@ -57,22 +57,26 @@ def lost_documents(repo_dir: Path, tree: str, key_of: Callable[[dict], tuple[str
 class RevisionGuard:
     """Guard the revisions of one import. Without ``commit``, only delete the replaced files.
 
+    ``lost`` reads the lost documents also without ``commit``, for ``lost_owners``.
+
     ``current`` gives the path of each identity in the work tree. The guard keeps it correct after each revision.
     """
 
-    def __init__(self, repo_dir: Path, key_of: Callable[[dict], tuple[str, tuple]], current: dict[str, str], *, commit: bool):
+    def __init__(self, repo_dir: Path, key_of: Callable[[dict], tuple[str, tuple]], current: dict[str, str], *, commit: bool,
+                 lost: bool = False):
         self.repo_dir = Path(repo_dir)
         self.current = current
-        self.commit = commit and (self.repo_dir / ".git").exists()
+        self.commit = commit
+        self.tip = source_tip(self.repo_dir) if commit or lost else ""
         self._lost: dict[str, dict[str, tuple]] = {}
         self._staged: dict[str, bytes] = {}
+        if self.tip:
+            self._lost = lost_documents(self.repo_dir, self.tip, key_of)
         if self.commit:
             # Git accepts the empty tree without its object. Its name shows the object format (SHA-1 or SHA-256).
             empty = _git(self.repo_dir, "hash-object", "-t", "tree", "--stdin", stdin=b"").strip()
             self._no_entry = b"0 " + b"0" * len(empty)
-            tree = source_tip(self.repo_dir) or empty.decode()
-            self._lost = lost_documents(self.repo_dir, tree, key_of)
-            self._staged = _changes(self.repo_dir, tree, "--cached")
+            self._staged = _changes(self.repo_dir, self.tip or empty.decode(), "--cached")
 
     def newest_lost(self, identity: str) -> tuple:
         """Return the newest version of ``identity`` that HEAD has and the work tree lost, or ``()``."""

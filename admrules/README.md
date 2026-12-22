@@ -37,7 +37,8 @@ The no-result response does not establish legal repeal.
 
 `import_admrules.py` writes revisions in `발령일자`, `행정규칙일련번호`, path order.
 The rule identity is `행정규칙ID`, falling back to `행정규칙일련번호` only when
-the ID is missing. Repeal codes `200404` and `200410` delete the latest file
+the ID is missing. The import compares a published document by `발령일자원문`, so a date before 1970 keeps its order.
+Repeal codes `200404` and `200410` delete the latest file
 for that identity. `200407` (`폐지제정`) writes a replacement body.
 If the code is absent, the converter compares the exact names `폐지` and `타법폐지`.
 Earlier text remains in Git history.
@@ -52,6 +53,10 @@ It deletes such a file from `HEAD` only with a revision of the same identity.
 It does not delete a newer revision, and it does not commit or restore other missing files.
 An import with `--limit` or a partial update does not publish a body that is older than such a file,
 or older than a published repeal in the same input. The body waits for recovery, and the command fails.
+An import with `--limit`, a partial update or an import without `--commit` reserves the path of each current document.
+It also reserves the paths of the files that `HEAD` has and the work tree does not.
+A new rule with the same name gets a suffix, also when the owner of the path leaves it in the same import.
+With `--commit`, the target must be the top folder of its own Git repository. If it is not, the import stops before it writes a file.
 Commit your own changes to a document before an import. A published revision or a killed import overwrites them.
 After a failed commit, the import does not restore the stages of a merge conflict or a `git add -N` mark.
 The import does not support a checkout that uses `skip-worktree` or `assume-unchanged`, such as a sparse checkout.

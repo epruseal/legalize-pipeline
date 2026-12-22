@@ -35,12 +35,11 @@ class Collector:
         self.details: dict[str, bytes] = {}
         monkeypatch.setattr(self.module.cache, "get_detail", lambda serial, **kwargs: self.details[serial])
 
-    def run(self, repo: Path, *revisions: tuple) -> dict:
+    def run(self, repo: Path, *revisions: tuple, commit: bool = True) -> dict:
         template = ORDINANCE if self.corpus == "ordinances" else ADMRULE
         self.details = {serial: template.format(id=identity, serial=serial, name=name, date=date, kind=kind).encode()
                         for identity, serial, name, date, kind in revisions}
-        return self.module.import_from_cache(repo, serials=list(self.details), commit=True)
-
+        return self.module.import_from_cache(repo, serials=list(self.details), commit=commit)
 
     def serials(self, repo: Path) -> set[str]:
         """Return the serial of each published revision."""

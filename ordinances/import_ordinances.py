@@ -11,6 +11,7 @@ import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
+from core.git_engine import require_own_repository
 from core.revision_guard import RevisionGuard
 
 from . import cache
@@ -115,6 +116,8 @@ def import_from_cache(
     skip_dedup: bool = False,
 ) -> dict[str, int]:
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
+    if commit:
+        require_own_repository(repo_dir)
     repo_dir.mkdir(parents=True, exist_ok=True)
     reset_path_registry()
     with TemporaryDirectory(prefix=".ordinance-import-", dir=repo_dir.parent) as directory:
@@ -232,7 +235,7 @@ def _publish(
             published = published_versions.get(entry["identity"])
             if commit and previous_path:
                 current = _frontmatter_from_markdown(repo_dir / previous_path)
-                published = _sort_key({"metadata": current, "rel_path": previous_path})[:2]
+                published = _document_key(current)[1]
             if not entry["repeal"]:
                 published = max(published or (), guard.newest_lost(entry["identity"]))
             if published and published > _sort_key(entry)[:2]:
