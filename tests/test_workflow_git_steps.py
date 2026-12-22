@@ -1,4 +1,4 @@
-"""Run the Git shell steps of the workflows with real Git and failed Git commands (#93).
+"""Run the shell steps of the workflows with real and failed commands (#93, #108).
 
 Each test reads the step script from the workflow YAML and runs it with ``bash -e``.
 GitHub Actions uses that command for a ``run`` step without ``shell`` on Linux.
@@ -19,6 +19,7 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 PUSH_WORKFLOWS = ["daily-admrule-update.yml", "daily-laws-update.yml",
                   "daily-ordinance-update.yml", "daily-precedent-update.yml"]
 STALE_STEP = "Remove stale metadata.json and stats.json from precedent repo"
+LENGTH_STEP = "Validate filename byte-length invariant (NAME_MAX)"
 # Exit status of bash for each failure action in FAILURES.
 FAILURE_STATUS = {"kill -KILL $$": "137", "kill -TERM $$": "143", "exit 128": "128"}
 assert sorted(FAILURE_STATUS) == sorted(action for action, _ in FAILURES)
@@ -204,6 +205,68 @@ def test_stale_step_fails_on_a_damaged_index(tmp_path, identity):
     assert "already absent" not in result.stdout
     assert git(repo, "rev-parse", "HEAD") == before
     assert (repo / ".gitignore").read_text() == ignore
+
+
+# --- filename length step --------------------------------------------------------------
+
+
+LENGTH_CHECK_ERROR = "::error::Cannot check the filename lengths: find | awk exited with status"
+LONG_NAMES_ERROR = "::error::Filename(s) exceed 255 bytes (NAME_MAX):"
+
+
+def length_script() -> str:
+    return step_script("daily-precedent-update.yml", title=LENGTH_STEP)
+
+
+def fake_find(tmp_path: Path, monkeypatch, body: str) -> None:
+    """Put a ``find`` first on PATH that runs the shell ``body``."""
+    bin_dir = tmp_path / "find-bin"
+    bin_dir.mkdir()
+    (bin_dir / "find").write_text(f"#!/bin/sh\n{body}\n")
+    (bin_dir / "find").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_length_step_accepts_names_up_to_255_bytes(tmp_path):
+    repo = new_repo(tmp_path / "precedent-kr")
+    (repo / "민사").mkdir()
+    (repo / "민사" / ("가" * 85)).write_text("x")  # 255 bytes in UTF-8
+    result = run_step(length_script(), repo)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+
+
+def test_length_step_reports_only_the_long_names(tmp_path, monkeypatch):
+    # Linux file systems refuse a name of more than 255 bytes. A fake find prints one.
+    long = "./dir/" + "a" * 256
+    fake_find(tmp_path, monkeypatch, f"echo ./dir/{'b' * 255}; echo {long}")
+    result = run_step(length_script(), tmp_path)
+    assert result.returncode == 1
+    assert result.stdout == f"{LONG_NAMES_ERROR}\n{long}\n"
+
+
+@pytest.mark.parametrize("output", ["", "echo ./short; ", f"echo ./{'a' * 256}; "],
+                         ids=["no-output", "short-name", "long-name"])
+@pytest.mark.parametrize("action, status", [*FAILURE_STATUS.items(), ("exit 1", "1")])
+def test_length_step_fails_when_find_fails(tmp_path, monkeypatch, action, status, output):
+    # #108: before, an empty output from a failed `find` read as "no long filenames".
+    fake_find(tmp_path, monkeypatch, output + action)
+    result = run_step(length_script(), tmp_path)
+    assert result.returncode == 1
+    assert result.stdout == f"{LENGTH_CHECK_ERROR} {status}\n"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory without permissions")
+def test_length_step_fails_on_an_unreadable_directory(tmp_path):
+    repo = new_repo(tmp_path / "precedent-kr")
+    locked = repo / "locked"
+    locked.mkdir(mode=0)
+    try:
+        result = run_step(length_script(), repo)
+    finally:
+        locked.chmod(0o755)
+    assert result.returncode == 1
+    assert result.stdout == f"{LENGTH_CHECK_ERROR} 1\n"
+    assert "locked" in result.stderr  # find's own message
 
 
 # --- manifest source -------------------------------------------------------------------

@@ -89,8 +89,14 @@ jobs:
       - name: Validate filename byte-length invariant (NAME_MAX)
         working-directory: ${{ env.PRECEDENT_KR_REPO }}
         run: |
+          # A failed find can print nothing. Do not read that as "no long filenames".
+          set -o pipefail
           over=$(LC_ALL=C find . -path ./.git -prune -o -type f -print \
-                 | awk -F/ '{ if (length($NF) > 255) print $0 }')
+                 | awk -F/ '{ if (length($NF) > 255) print $0 }') || {
+            status=$?
+            echo "::error::Cannot check the filename lengths: find | awk exited with status $status"
+            exit 1
+          }
           if [ -n "$over" ]; then
             echo "::error::Filename(s) exceed 255 bytes (NAME_MAX):"
             echo "$over"
