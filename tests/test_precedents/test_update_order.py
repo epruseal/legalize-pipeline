@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 import precedents.update as update_mod
-from tests.git_fault import damage_head_ref, git, new_repo
+from tests.git_fault import FAILURES, damage_head_ref, git, new_repo, wrap_git
 
 
 def _valid_prec_xml(serial: str, case_no: str = "2024다1") -> bytes:
@@ -116,6 +116,19 @@ def test_committed_serials_do_not_depend_on_the_index(two_docs, caplog, damage):
     assert [item["판례일련번호"] for item in window] == ["199", "200", "201"]
 
 
+def test_commit_without_a_document_gives_no_serial(tmp_path, caplog):
+    assert update_mod._iter_repo_serials(new_repo(tmp_path / "repo", commit="initial")) == []
+    assert not caplog.records
+
+
+def test_git_messages_stay_in_english(two_docs, tmp_path, caplog, monkeypatch):
+    """The read error check looks for the English prefix."""
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    wrap_git(tmp_path, monkeypatch, '*" grep "*', '[ "$LC_ALL" = C ] || exit 9')
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    assert not caplog.records
+
+
 def test_git_trace_output_is_not_a_read_error(two_docs, caplog, monkeypatch):
     git(two_docs, "rm", "-q", "--cached", "민사/200.md")
     monkeypatch.setenv("GIT_TRACE", "1")
@@ -163,17 +176,36 @@ def _remove_blob(repo: Path) -> None:
     (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
 
 
-@pytest.mark.parametrize("damage, cause", [
-    (damage_head_ref, r"from HEAD \(exit code 128\), .*: fatal: "),
-    # Git exits with 0 here and finds only serial 100.
-    (_remove_blob, r"from HEAD, .*: error: .*unable to read"),
-], ids=["reference", "blob"])
-def test_unreadable_head_uses_the_index_and_logs_the_cause(two_docs, caplog, damage, cause):
-    damage(two_docs)
-    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+def _assert_one_warning(caplog, cause: str) -> None:
     [record] = caplog.records
     assert record.levelname == "WARNING"
     assert re.search(cause, record.getMessage())
+
+
+@pytest.mark.parametrize("trace", ["0", "1"])
+@pytest.mark.parametrize("damage, cause", [
+    (damage_head_ref, r"from HEAD, .*: git grep \(exit code 128\): fatal: "),
+    # Git exits with 0 here and finds only serial 100.
+    (_remove_blob, r"from HEAD, .*: git grep: error: .*unable to read"),
+], ids=["reference", "blob"])
+def test_unreadable_head_uses_the_index_and_logs_the_cause(two_docs, caplog, monkeypatch, damage, cause, trace):
+    damage(two_docs)
+    monkeypatch.setenv("GIT_TRACE", trace)  # The trace lines come before the error.
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    _assert_one_warning(caplog, cause)
+
+
+@pytest.mark.parametrize("action, status", FAILURES)
+def test_failed_head_read_uses_the_index_and_logs_the_status(two_docs, tmp_path, caplog, monkeypatch, action, status):
+    wrap_git(tmp_path, monkeypatch, '*" HEAD "*', action)
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    _assert_one_warning(caplog, rf"from HEAD, .*: git grep {status}: ")
+
+
+def test_git_that_does_not_start_uses_the_files_and_logs_the_cause(two_docs, tmp_path, caplog, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    _assert_one_warning(caplog, r"from HEAD, .*: git grep: .*No such file or directory")
 
 
 def test_collect_id_window_ids_rejects_negative_window(tmp_path):
@@ -207,6 +239,12 @@ def test_resolve_output_path_adds_serial_suffix_for_existing_different_serial(tm
     )
 
     assert resolved == "민사/대법원/대법원_2024-01-01_2024다1_200.md"
+
+
+@pytest.mark.parametrize("serial, expected", [("100", "민사/100.md"), ("300", "민사/100_300.md")])
+def test_resolve_output_path_finds_the_committed_document_without_its_file(two_docs, serial, expected):
+    (two_docs / "민사/100.md").unlink()
+    assert update_mod._resolve_output_path("민사/100.md", {"판례정보일련번호": serial}, two_docs) == expected
 
 
 def test_run_uses_id_window_without_persisting_probe_no_result(monkeypatch, tmp_path):

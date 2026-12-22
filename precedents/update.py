@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import subprocess
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -67,54 +68,49 @@ def _frontmatter_serial(path: Path) -> str | None:
     return None
 
 
+class _SerialReadError(RuntimeError):
+    """Git cannot give all the 판례일련번호 values."""
+
+
+def _grep_serials(output_dir: Path, *revision: str, pathspec: str = "*.md") -> list[int]:
+    """Return the 판례일련번호 values in ``revision``, or in the files of the Git index without it."""
+    try:
+        # The options keep the user's grep configuration out of the output. The messages stay in
+        # English for the check below, and a partial clone does not fetch the objects that it lacks.
+        result = subprocess.run(
+            ["git", "grep", "-hG", "--no-line-number", "--no-column", "--no-color",
+             "^판례일련번호:", *revision, "--", pathspec],
+            cwd=output_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1"},
+        )
+    except OSError as exc:
+        raise _SerialReadError(f"git grep: {exc}") from exc
+    # For a blob that Git cannot read, only stderr shows the error. The exit status is 0 or 1.
+    error = re.search(r"^(?:error|fatal): .*", result.stderr, re.MULTILINE)
+    if result.returncode not in (0, 1) or (revision and error):
+        raise _SerialReadError(f"git grep{exit_status(result.returncode)}: {error.group() if error else ''}")
+    matches = (_SERIAL_RE.match(line) for line in result.stdout.splitlines())
+    return [int(match.group("serial")) for match in matches if match]
+
+
 def _iter_repo_serials(output_dir: Path) -> list[int]:
     """Return the 판례일련번호 values of the committed documents without scanning .cache.
 
     HEAD comes first. A missing or partial index hides files from ``git grep``, and the exit
     status does not show it (#159). When HEAD is not readable, for example before the first
-    commit, the index gives the values. Outside a Git repository, the files give them.
+    commit, the index gives the values. When Git cannot read the index too, the files give them.
     """
-    # The options keep the user's grep configuration out of the output. The messages stay in
-    # English for the check below, and a partial clone does not fetch the objects that it lacks.
-    command = ["git", "grep", "-hG", "--no-line-number", "--no-column", "--no-color", "^판례일련번호:"]
-    env = {**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1"}
-    lines: list[str] | None = None
-    for revision in (["HEAD"], []):
-        try:
-            result = subprocess.run(
-                [*command, *revision, "--", "*.md"],
-                cwd=output_dir,
-                capture_output=True,
-                text=True,
-                check=False,
-                env=env,
-            )
-        except OSError:
-            break
-        # For a blob that Git cannot read, only stderr shows the error. The exit status is 0 or 1.
-        error = re.search(r"^(?:error|fatal): .*", result.stderr, re.MULTILINE)
-        if result.returncode in (0, 1) and not (revision and error):
-            lines = result.stdout.splitlines()
-            break
-        if revision:
-            logger.warning(
-                f"Cannot read the precedent IDs from HEAD{exit_status(result.returncode)}, "
-                f"so the Git index or the files give them: {error.group() if error else ''}"
-            )
-
-    if lines is None:
-        lines = []
-        for path in output_dir.rglob("*.md"):
-            serial = _frontmatter_serial(path)
-            if serial:
-                lines.append(f"판례일련번호: '{serial}'")
-
-    serials: list[int] = []
-    for line in lines:
-        match = _SERIAL_RE.match(line)
-        if match:
-            serials.append(int(match.group("serial")))
-    return serials
+    try:
+        return _grep_serials(output_dir, "HEAD")
+    except _SerialReadError as exc:
+        logger.warning(f"Cannot read the precedent IDs from HEAD, so the Git index or the files give them: {exc}")
+    try:
+        return _grep_serials(output_dir)
+    except _SerialReadError:
+        return [int(serial) for path in output_dir.rglob("*.md") if (serial := _frontmatter_serial(path))]
 
 
 def _max_committed_precedent_id(output_dir: Path) -> int | None:
@@ -175,6 +171,11 @@ def _resolve_output_path(path: str, parsed: dict, output_dir: Path) -> str:
     abs_path = output_dir / path
     serial = parsed.get("판례정보일련번호", "")
     existing_serial = _frontmatter_serial(abs_path)
+    if not abs_path.exists():
+        # A repository without its index can also lack the files, for example after a stopped
+        # checkout. A commit of this path then replaces the document that HEAD has (#159).
+        with suppress(_SerialReadError):
+            existing_serial = next(map(str, _grep_serials(output_dir, "HEAD", pathspec=f":(literal){path}")), None)
     if existing_serial is None or existing_serial == serial:
         return path
 

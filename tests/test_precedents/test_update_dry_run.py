@@ -108,3 +108,20 @@ def test_real_run_writes_the_detail_cache_and_the_no_result_list(tmp_path, cache
     _run_cli(repo, monkeypatch)
     assert _files(cache_dir) == {"1.xml": _detail("1", "2024다1"), "_no_result_ids.txt": b"2\n"}
     assert (repo / "민사/대법원/대법원_2024-01-01_2024다1.md").is_file()
+
+
+def test_real_run_without_index_and_files_keeps_the_committed_documents(tmp_path, cache_dir, monkeypatch, capsys):
+    """#159: the ID window of such a repository finds serial 3, and HEAD has serial 2 at the path of serial 3."""
+    origin = new_repo(tmp_path / "origin")
+    path = "민사/대법원/대법원_2024-01-01_2024다3.md"
+    (origin / path).parent.mkdir(parents=True)
+    (origin / path).write_text("---\n판례일련번호: '2'\n---\n", encoding="utf-8")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-q", "-m", "initial")
+    repo = tmp_path / "repo"
+    git(tmp_path, "clone", "-q", "--no-checkout", str(origin), str(repo))
+    prec_cache.add_no_result_id("4")
+    _run_cli(repo, monkeypatch, "--id-probe-horizon", "3")
+    assert "id_window_found=4 committed=2 no_result=3 errors=0" in capsys.readouterr().out
+    assert git(repo, "grep", "-h", "^판례일련번호", "HEAD", "--", path) == "판례일련번호: '2'"
+    assert "판례일련번호: '3'" in git(repo, "show", f"HEAD:{path.replace('.md', '_3.md')}")
