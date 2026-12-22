@@ -1,14 +1,25 @@
 """Shared fixtures for the legalize-pipeline test suite."""
 
+import atexit
+import os
+import shutil
+import stat
+import tempfile
 from pathlib import Path
 
 import pytest
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
+# Hypothesis writes .hypothesis/ to the working directory, and it starts during
+# collection. Set the variable before the run to keep the example database.
+if not os.environ.get("HYPOTHESIS_STORAGE_DIRECTORY"):
+    os.environ["HYPOTHESIS_STORAGE_DIRECTORY"] = tempfile.mkdtemp(prefix="legalize-hypothesis-")
+    atexit.register(shutil.rmtree, os.environ["HYPOTHESIS_STORAGE_DIRECTORY"], ignore_errors=True)
+
 
 # ---------------------------------------------------------------------------
-# Session-scoped guard against shared-cache pollution by tests.
+# Session-scoped guard against workspace pollution by tests.
 #
 # Regression: tests that invoke code paths writing to laws.cache.CACHE_DIR or
 # precedents.cache.PREC_CACHE_DIR without monkeypatching those module-level
@@ -25,38 +36,64 @@ def _snapshot_dir(directory: Path) -> dict[str, tuple[int, int]]:
     """Return {relative_path: (size, mtime_ns)} for every file under directory.
 
     Tolerates a missing directory by returning an empty mapping. Uses rglob so
-    nested cache layouts (e.g. `.cache/detail/{MST}.xml`) are covered too.
+    nested cache layouts (e.g. `.cache/detail/{MST}.xml`) are covered too. A
+    directory, the root included, maps to (0, 0), so an empty one also counts.
     """
     if not directory.exists():
         return {}
-    snap: dict[str, tuple[int, int]] = {}
+    snap: dict[str, tuple[int, int]] = {".": (0, 0)}
     for p in directory.rglob("*"):
-        if p.is_file():
-            try:
-                st = p.stat()
-            except FileNotFoundError:
-                continue
-            snap[str(p.relative_to(directory))] = (st.st_size, st.st_mtime_ns)
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        snap[str(p.relative_to(directory))] = (0, 0) if stat.S_ISDIR(st.st_mode) else (st.st_size, st.st_mtime_ns)
     return snap
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _guard_against_shared_cache_pollution():
-    """Fail the session if tests write to the real on-disk caches.
+def _snapshot_file(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
 
-    Any test that triggers `laws.cache.put_history()`, `laws.cache.put_detail()`,
-    or `precedents.cache.put_detail()` without first monkeypatching the
-    module-level `CACHE_DIR` / `PREC_CACHE_DIR` constant will mutate the
-    developer's real `.cache/` — the exact failure mode behind the `법0..법49`
-    / `foo법` invariant violation. This fixture snapshots the cache dirs at
-    session start and diffs at teardown.
+
+def _workspace_names() -> set[str]:
+    """Return the names that a test run must neither add nor remove.
+
+    These are the default paths of core.config that exist, the direct children
+    of CACHE_ROOT, and every path of this checkout. Output of the test runner
+    itself is left out. The rest of WORKSPACE_ROOT is not listed, because other
+    work can run there at the same time.
     """
+    import core.config as config
+
+    names = {str(p) for p in vars(config).values() if isinstance(p, Path) and p.exists()}
+    if config.CACHE_ROOT.is_dir():
+        names.update(str(p) for p in config.CACHE_ROOT.iterdir())
+    runner_output = {".git", ".venv", "venv", ".pytest_cache"}
+    # Child processes inherit the variable but not the -B option.
+    if not os.environ.get("PYTHONDONTWRITEBYTECODE"):
+        runner_output.add("__pycache__")
+    for parent, dirs, files in os.walk(config.PROJECT_ROOT):
+        dirs[:] = [d for d in dirs if d not in runner_output]
+        names.update(os.path.join(parent, n) for n in dirs + files
+                     if n != ".coverage" and not n.startswith(".coverage."))
+    return names
+
+
+def _workspace_state():
+    """Return the snapshots of the guarded directories, files and names."""
     import core.attachments as attachments
+    import core.config as config
     import core.quota_budget as quota_budget
+    import core.recovery as recovery
 
     import admrules.cache as adm_cache
     import admrules.checkpoint as adm_checkpoint
     import laws.cache as law_cache
+    import laws.checkpoint as law_checkpoint
     import laws.failures as law_failures
     import ordinances.cache as ord_cache
     import ordinances.checkpoint as ord_checkpoint
@@ -75,6 +112,7 @@ def _guard_against_shared_cache_pollution():
     # shared state that silently leaks between tests: a test that skips
     # isolating them reads (or overwrites) the developer's live crawl state.
     guarded_files: list[tuple[str, Path]] = [
+        ("laws.checkpoint.CHECKPOINT_FILE", law_checkpoint.CHECKPOINT_FILE),
         ("admrules.checkpoint.CHECKPOINT_FILE", adm_checkpoint.CHECKPOINT_FILE),
         ("ordinances.checkpoint.CHECKPOINT_FILE", ord_checkpoint.CHECKPOINT_FILE),
         # 테스트가 실제 쿼터 원장에 허위 소비를 기록하면 그날의 수집이
@@ -86,15 +124,42 @@ def _guard_against_shared_cache_pollution():
         ("laws.failures.LOCK_FILE", law_failures.LOCK_FILE),
     ]
 
-    def _snapshot_file(path: Path) -> tuple[int, int] | None:
-        try:
-            st = path.stat()
-        except OSError:
-            return None
-        return (st.st_size, st.st_mtime_ns)
+    # The recovery ledger and its lock sit next to a data repository, so they
+    # can appear in the workspace even when the repository does not exist.
+    for repo in (config.LEGALIZE_KR_REPO, config.ADMRULE_KR_REPO):
+        ledger = recovery.ledger_path(repo)
+        guarded_files += [("core.recovery.ledger_path()", ledger),
+                          ("core.recovery.ledger_path() lock", ledger.with_suffix(ledger.suffix + ".lock"))]
+    return (
+        [(label, d, _snapshot_dir(d)) for label, d in guarded],
+        [(label, p, _snapshot_file(p)) for label, p in guarded_files],
+        _workspace_names(),
+    )
 
-    snapshots = [(label, d, _snapshot_dir(d)) for label, d in guarded]
-    file_snapshots = [(label, p, _snapshot_file(p)) for label, p in guarded_files]
+
+_STATE = pytest.StashKey()
+
+
+def pytest_sessionstart(session):
+    """Take the snapshot before collection, because test modules can also write."""
+    if not session.config.option.collectonly:
+        session.stash[_STATE] = _workspace_state()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _guard_against_shared_cache_pollution(request):
+    """Fail the session if tests write to the workspace.
+
+    Any test that triggers `laws.cache.put_history()`, `laws.cache.put_detail()`,
+    or `precedents.cache.put_detail()` without first monkeypatching the
+    module-level `CACHE_DIR` / `PREC_CACHE_DIR` constant will mutate the
+    developer's real `.cache/` — the exact failure mode behind the `법0..법49`
+    / `foo법` invariant violation. This fixture compares the state from
+    pytest_sessionstart with the state at teardown.
+    """
+    # pytest loads this file after the session start when the run begins above
+    # the checkout and names no test path.
+    snapshots, file_snapshots, names = request.session.stash.get(_STATE, None) or _workspace_state()
 
     yield
 
@@ -117,28 +182,35 @@ def _guard_against_shared_cache_pollution():
     for label, path, before in file_snapshots:
         if _snapshot_file(path) != before:
             violations.append(f"{label} ({path}): mutated")
+    violations += [f"workspace path added or removed: {name}"
+                   for name in sorted(names ^ _workspace_names())[:10]]
 
     if violations:
         raise AssertionError(
-            "Tests mutated shared on-disk caches — each test that exercises "
-            "cache-writing code paths must monkeypatch the relevant CACHE_DIR "
+            "Tests mutated the workspace. Each test that exercises "
+            "writing code paths must redirect the relevant path "
             "to a tmp_path. Details:\n  - " + "\n  - ".join(violations)
         )
 
 
 @pytest.fixture(autouse=True)
-def _isolate_shared_ledgers(tmp_path, monkeypatch):
-    """Keep the shared ledgers out of every test's reach.
+def _isolate_shared_state(tmp_path, monkeypatch):
+    """Keep the shared ledgers and the attachment cache out of every test's reach.
 
-    Both are reached indirectly from many code paths, so relying on each test to
+    All are reached indirectly from many code paths, so relying on each test to
     stub them lets one omission corrupt developer state: a phantom day's
-    consumption blocks that day's fetch on the headroom guardrail, and a stray
-    failure entry is reported as a new regression by the CI delta gate.
+    consumption blocks that day's fetch on the headroom guardrail, a stray
+    failure entry is reported as a new regression by the CI delta gate, and a
+    stray checkpoint entry marks a law as already imported. Every update with
+    attachment preparation creates the attachment cache folder.
     """
     import core.quota_budget as quota_budget
+    import laws.checkpoint as law_checkpoint
     import laws.failures as law_failures
 
     monkeypatch.setattr(quota_budget, "STATE_FILE", tmp_path / "quota.json")
+    monkeypatch.setenv("LEGALIZE_ATTACHMENT_CACHE_DIR", str(tmp_path / "attachments"))
+    monkeypatch.setattr(law_checkpoint, "CHECKPOINT_FILE", tmp_path / "law_checkpoint.json")
     monkeypatch.setattr(law_failures, "FAILED_FILE", tmp_path / "failed_msts.json")
     monkeypatch.setattr(law_failures, "LOCK_FILE", tmp_path / "failed_msts.lock")
     monkeypatch.setattr(law_failures, "_FAILED_KEYS", None)
