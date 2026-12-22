@@ -102,7 +102,7 @@ python -m laws.fetch_cache --limit 10
 python -m laws.import_laws --from-cache
 ```
 
-#### 증분 업데이트 (일일)
+#### 증분 업데이트 (수동 실행)
 
 ```bash
 # 최근 14일
@@ -609,12 +609,7 @@ KORDOC_BIN=/path/to/kordoc                          # 기본값: PATH의 kordoc
 
 ## CI/CD
 
-### daily-laws-update.yml (매일 13:00 KST)
-
-1. 저장소 체크아웃
-2. `python -m laws.update --days 14` 실행 (최근 14일)
-3. `python -m laws.validate` 검증
-4. 변경사항 자동 push
+정기 워크플로의 실행 시각, 명령과 검증 단계는 `AGENTS.md`의 "정기 워크플로" 절에 있습니다. 수동 작업을 시작하기 전에 그 절의 예약 시각을 확인합니다.
 
 ## API
 
