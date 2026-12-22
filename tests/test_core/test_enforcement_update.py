@@ -1924,6 +1924,36 @@ def test_write_of_another_holder_does_not_change_the_excerpt(tmp_path, monkeypat
     assert str(error.value) == 'git fast-import failed (exit code 1): OC=***\n'
 
 
+def test_credentials_that_another_holder_still_writes_are_hidden(tmp_path, monkeypatch):
+    # Another holder can write the rest of a line after the size of the file was taken. The part in the
+    # excerpt has no ``@`` yet, and it must not show the credentials (#113).
+    fast = fake_fast_import(tmp_path, monkeypatch,
+                            'cat >/dev/null\nprintf "fatal: https://user:t0k" >&2\nexit 3\n')
+    errors = fast.errors
+    real_pread = os.pread
+
+    def pread(*args):
+        os.write(errors.fileno(), b'en@example.com/r.git\n')
+        return real_pread(*args)
+
+    monkeypatch.setattr(enforcement_update.os, 'pread', pread)
+    with pytest.raises(EnforcementUpdateError) as error:
+        fast.close()
+    assert str(error.value) == 'git fast-import failed (exit code 3): fatal: https://***'
+
+
+@pytest.mark.parametrize('text, expected', [
+    ('fatal: https://t0ken', 'fatal: https://***'), ('fatal: https://user:t0k', 'fatal: https://***'),
+    ('fatal: https://a.example/r https://user:t0k', 'fatal: https://a.example/r https://***'),
+    ('fatal: https://example.com', 'fatal: https://***'),  # it can also be a user name without its ``@``
+    ('fatal: https://example.com\n', None), ('fatal: https://example.com ', None), ('fatal: https://example.com/', None),
+    ('fatal: https://example.com/path', None), ('fatal: https://example.com?a', None),
+    ('fatal: https://example.com#a', None), ('fatal: https://', None), ('fatal: cannot lock ref', None)])
+def test_only_an_open_url_at_the_end_of_the_text_is_hidden(text, expected):
+    # Text without a line break at its end keeps its cause. Only a URL that can still get an ``@`` changes (#113).
+    assert excerpt(text.encode()) == (expected or text)
+
+
 def test_write_through_a_second_open_does_not_cover_the_excerpt(tmp_path, monkeypatch):
     # A wrapper can open ``/dev/stderr`` again. On Linux that open has its own offset, so a later write
     # through the first descriptor would cover the text and the start of a secret (#113).

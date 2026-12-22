@@ -68,7 +68,9 @@ EXIT_GRACE = 5
 # URL credentials, as in ``scheme://user:password@host``. Group 2 is the credentials. A scheme starts
 # after any character that cannot be in a scheme; ``\b`` would also skip ``x_https://`` and would try
 # a match at each ``.`` in a long run such as ``a.a.a.``, which takes time in the square of its length.
-USERINFO = re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)([^/\s@]+)@")
+# A writer can still be in the middle of a URL at the end of the text. The part after ``://`` is then also hidden,
+# but only when no character there ends the host part (#113).
+USERINFO = re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)([^/\s@]+(?=@)|[^/\s@?#]+\Z)")
 
 
 class EnforcementUpdateError(CompilerHandoffError):
