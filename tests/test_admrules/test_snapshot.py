@@ -550,7 +550,10 @@ def test_partial_import_does_not_apply_global_selection(tmp_path, monkeypatch, l
     assert len(list(repo.rglob("본문.md"))) == limit
 
 
-def test_snapshot_path_swap_preserves_both_identities(tmp_path, monkeypatch):
+@pytest.mark.parametrize("setting", [None, "GLOB", "ICASE"])
+def test_snapshot_path_swap_preserves_both_identities(tmp_path, monkeypatch, setting):
+    if setting:
+        monkeypatch.setenv(f"GIT_{setting}_PATHSPECS", "1")  # Git refuses it together with literal paths.
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     cache.put_detail("1", detail("1", name="규칙 A"))
     cache.put_detail("2", detail("2", name="규칙 B").replace(b">123<", b">456<"))

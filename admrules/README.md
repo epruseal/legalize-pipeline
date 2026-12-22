@@ -42,6 +42,21 @@ for that identity. `200407` (`폐지제정`) writes a replacement body.
 If the code is absent, the converter compares the exact names `폐지` and `타법폐지`.
 Earlier text remains in Git history.
 
+If the commit of a revision fails, the import puts its files and its index entries back.
+The import counts an error and continues with the next revision.
+Run the same command again in the same checkout to publish the failed revision.
+If a newer revision of that identity is already published, the failed one is not published.
+The next import that selects it puts it in recovery. Only a repeal that has no newer document makes a commit, without a file change.
+If the process was killed, the next import finds the files that `HEAD` has and the work tree does not.
+It deletes such a file from `HEAD` only with a revision of the same identity.
+It does not delete a newer revision, and it does not commit or restore other missing files.
+An import with `--limit` or a partial update does not publish a body that is older than such a file,
+or older than a published repeal in the same input. The body waits for recovery, and the command fails.
+Commit your own changes to a document before an import. A published revision or a killed import overwrites them.
+After a failed commit, the import does not restore the stages of a merge conflict or a `git add -N` mark.
+The import does not support a checkout that uses `skip-worktree` or `assume-unchanged`, such as a sparse checkout.
+A full rebuild with `--commit` cannot continue in that checkout. Start it again in a fresh Git repository.
+
 ## 발령일 동률 순서
 
 이력 import는 발령일이 같으면 행정규칙일련번호(MST)의 정수값이 작은 판을 먼저 처리합니다. 이 순서는 현행 snapshot 선택을 대체하지 않습니다. 별도 복구도 같은 동률 순서를 사용하며 판 본문과 후속 현행 상태를 별도로 검증합니다.

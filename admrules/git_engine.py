@@ -28,7 +28,7 @@ def commit_admrule(
 
 def commit_admrule_deletion(
     repo_dir: Path,
-    file_path: str | None,
+    file_paths: list[str],
     message: str,
     date: str,
     serial_no: str,
@@ -44,12 +44,12 @@ def commit_admrule_deletion(
             return False
     return commit_with_historical_date(
         repo_dir,
-        [Path(file_path)] if file_path else [],
+        [Path(path) for path in file_paths],
         message,
         date,
         author=BOT_AUTHOR,
         dedup_grep_key=key,
-        allow_empty=file_path is None,
+        allow_empty=not file_paths,
     )
 
 

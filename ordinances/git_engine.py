@@ -102,7 +102,7 @@ def commit_ordinance(
 
 def commit_ordinance_deletion(
     repo_dir: Path,
-    file_path: str | None,
+    file_paths: list[str],
     message: str,
     date: str,
     serial_no: str,
@@ -114,13 +114,13 @@ def commit_ordinance_deletion(
     key = None if skip_dedup else f"자치법규일련번호: {serial_no}"
     return commit_with_historical_date(
         repo_dir,
-        [Path(file_path)] if file_path else [],
+        [Path(path) for path in file_paths],
         message,
         date,
         author=BOT_AUTHOR,
         dedup_grep_key=key,
         known_absent=index.absent if index else None,
-        allow_empty=file_path is None,
+        allow_empty=not file_paths,
         preserve_message=preserve_message,
     )
 

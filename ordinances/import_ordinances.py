@@ -11,6 +11,7 @@ import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
+from core.revision_guard import RevisionGuard
 
 from . import cache
 from .config import ORDINANCE_REPO
@@ -69,12 +70,10 @@ def _sort_key(entry: dict) -> tuple[str, int, str]:
     return date, serial_key, entry["rel_path"]
 
 
-def _remove_stale_path(repo_dir: Path, rel_path: str) -> bool:
-    target = repo_dir / rel_path
-    if not target.exists():
-        return False
-    target.unlink()
-    return True
+def _document_key(fields: dict) -> tuple[str, tuple]:
+    """Return the identity and the version of a published document, with its source date."""
+    source = {**fields, "공포일자": fields.get("공포일자원문") or fields.get("공포일자", "")}
+    return str(fields.get("자치법규ID") or ""), _sort_key({"metadata": source, "rel_path": ""})[:2]
 
 
 def _is_repeal_revision(metadata: dict) -> bool:
@@ -122,10 +121,11 @@ def import_from_cache(
         details = iter_cached_entries(limit, serials)
         candidates = _select_candidates(Path(directory), details, serials is not None, counters)
         latest_paths = _current_paths_by_identity(repo_dir) if commit and candidates else {}
-        reset_path_registry({path: identity for identity, path in latest_paths.items()})
+        guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit and bool(candidates))
+        reset_path_registry(guard.lost_owners() | {path: identity for identity, path in latest_paths.items()})
         entries = _render_candidates(candidates, counters)
         if entries:
-            _publish(repo_dir, entries, latest_paths, counters, commit=commit, skip_dedup=skip_dedup)
+            _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup)
     return counters
 
 
@@ -212,7 +212,7 @@ def _render_candidates(candidates: dict[str, dict], counters: dict[str, int]) ->
 
 
 def _publish(
-    repo_dir: Path, entries: list[dict], latest_paths: dict[str, str], counters: dict[str, int],
+    repo_dir: Path, entries: list[dict], latest_paths: dict[str, str], counters: dict[str, int], guard: RevisionGuard,
     *, commit: bool, skip_dedup: bool,
 ) -> None:
     index = SerialIndex() if commit and not skip_dedup else None
@@ -233,54 +233,50 @@ def _publish(
             if commit and previous_path:
                 current = _frontmatter_from_markdown(repo_dir / previous_path)
                 published = _sort_key({"metadata": current, "rel_path": previous_path})[:2]
+            if not entry["repeal"]:
+                published = max(published or (), guard.newest_lost(entry["identity"]))
             if published and published > _sort_key(entry)[:2]:
                 raise ValueError(
                     f"Older revision {entry['serial']} would replace a newer ordinance; "
                     "rebuild its history in an isolated repository before publication"
                 )
-            if entry["repeal"]:
-                previous_path = latest_paths.pop(entry["identity"], None)
-                deleted_path = previous_path if previous_path and _remove_stale_path(repo_dir, previous_path) else None
-                if deleted_path:
-                    counters["deleted"] += 1
+            with guard.revision(entry["identity"], _sort_key(entry)[:2], None if entry["repeal"] else rel_path) as stale_paths:
+                if entry["repeal"]:
+                    if stale_paths:
+                        counters["deleted"] += 1
+                    if commit:
+                        date = _revision_date(meta)
+                        if commit_ordinance_deletion(
+                            repo_dir,
+                            stale_paths,
+                            build_commit_msg(meta) + ("\n\n" + source if source else ""),
+                            date,
+                            entry["serial"],
+                            skip_dedup=skip_dedup,
+                            index=index,
+                            preserve_message=bool(source),
+                        ):
+                            counters["committed"] += 1
+                    continue
+
+                target = repo_dir / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(target, markdown)
+                counters["written"] += 1
                 if commit:
                     date = _revision_date(meta)
-                    if commit_ordinance_deletion(
+                    if commit_ordinance(
                         repo_dir,
-                        deleted_path,
-                        build_commit_msg(meta) + ("\n\n" + source if source else ""),
+                        rel_path,
+                        build_commit_msg(meta),
                         date,
+                        entry["ordinance_id"],
                         entry["serial"],
                         skip_dedup=skip_dedup,
                         index=index,
-                        preserve_message=bool(source),
+                        stale_paths=stale_paths,
                     ):
                         counters["committed"] += 1
-                continue
-
-            stale_paths = []
-            previous_path = latest_paths.get(entry["identity"])
-            if previous_path and previous_path != rel_path and _remove_stale_path(repo_dir, previous_path):
-                stale_paths.append(previous_path)
-            latest_paths[entry["identity"]] = rel_path
-            target = repo_dir / rel_path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(target, markdown)
-            counters["written"] += 1
-            if commit:
-                date = _revision_date(meta)
-                if commit_ordinance(
-                    repo_dir,
-                    rel_path,
-                    build_commit_msg(meta),
-                    date,
-                    entry["ordinance_id"],
-                    entry["serial"],
-                    skip_dedup=skip_dedup,
-                    index=index,
-                    stale_paths=stale_paths,
-                ):
-                    counters["committed"] += 1
         except Exception:
             logger.exception("Failed importing ordinance ID=%s", entry["ordinance_id"])
             counters["errors"] += 1

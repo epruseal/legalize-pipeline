@@ -312,7 +312,7 @@ def test_import_from_cache_commits_repeal_deletion(tmp_path, monkeypatch):
     counters = import_admrules.import_from_cache(tmp_path, commit=True)
 
     assert counters["committed"] == 2
-    assert deleted == [("행정안전부/소방청/고시/소방 고시/본문.md", "222")]
+    assert deleted == [(["행정안전부/소방청/고시/소방 고시/본문.md"], "222")]
 
 
 # The measured import runs in a new interpreter. In the pytest process, earlier tests leave entries in
