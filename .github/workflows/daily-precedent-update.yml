@@ -137,8 +137,11 @@ jobs:
           done
           if [ "$changed" = "1" ]; then
             git add .gitignore
+            # Name the paths. Without them, an index that lost entries deletes those files in the commit.
+            # A removed file that HEAD does not have is not a valid path for git commit.
+            removed=$(git diff --cached --name-only --diff-filter=D -- metadata.json stats.json)
             git commit --author="legalize-kr-bot <bot@legalize.kr>" \
-              -m "chore: stop tracking metadata.json and stats.json"
+              -m "chore: stop tracking metadata.json and stats.json" -- .gitignore $removed
           else
             echo "metadata.json/stats.json already absent and gitignored"
           fi

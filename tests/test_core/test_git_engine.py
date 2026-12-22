@@ -145,6 +145,7 @@ def test_commit_with_historical_date_allows_tracked_deletion(tmp_path: Path):
     run_results = [
         _make_run_result("old.md"),
         _make_run_result(b"sha1\n.git/index\n"),  # The index check (#110) finds no index file here.
+        _make_run_result("", returncode=1),  # Then the index check asks for a HEAD commit (#137).
         _make_run_result(""),
         _make_run_result("D old.md"),
         _make_run_result(""),

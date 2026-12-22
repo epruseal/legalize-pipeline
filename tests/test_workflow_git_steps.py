@@ -1,4 +1,4 @@
-"""Run the shell steps of the workflows with real and failed commands (#93, #99, #108, #110).
+"""Run the shell steps of the workflows with real and failed commands (#93, #99, #108, #110, #137).
 
 Each test reads the step script from the workflow YAML and runs it with ``bash -e``.
 GitHub Actions uses that command for a ``run`` step without ``shell`` on Linux.
@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from precedents.git_engine import commit_precedent
 from tests.git_fault import FAILURES, git, new_repo, wrap_git
 from tests.test_python_version import minimum_versions, self_hosted_workflows
 
@@ -146,6 +147,10 @@ def tracked(repo: Path) -> set[str]:
     return set(git(repo, "ls-files").splitlines())
 
 
+def committed(repo: Path) -> set[str]:
+    return set(git(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+
+
 def run_stale_step(repo: Path) -> subprocess.CompletedProcess:
     return run_step(step_script("daily-precedent-update.yml", title=STALE_STEP), repo,
                     PIPELINE_REPO=str(WORKFLOWS.parents[1]), PRECEDENT_KR_REPO=str(repo))
@@ -244,6 +249,68 @@ def test_stale_step_fails_on_a_truncated_index(tmp_path, identity, cut):
     assert (repo / ".gitignore").read_text() == ignore
     assert (repo / "metadata.json").exists() and (repo / "stats.json").exists()
     assert index.read_bytes() == data[:length]
+
+
+def commit_documents(repo: Path) -> None:
+    for name in ("a.md", "b.md"):
+        (repo / name).write_text(name)
+    git(repo, "add", "a.md", "b.md")
+    git(repo, "commit", "-q", "-m", "documents")
+
+
+def test_stale_step_commits_only_its_own_files(tmp_path, identity):
+    repo = precedent_repo(tmp_path, tracked=True, ignored=False)
+    commit_documents(repo)
+    result = run_stale_step(repo)
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == tracked(repo) == {".gitignore", "a.md", "b.md"}
+
+
+def test_stale_step_accepts_a_file_that_only_the_index_has(tmp_path, identity):
+    # After `git rm`, metadata.json is not in HEAD or in the index, so git commit refuses it as a path.
+    repo = precedent_repo(tmp_path, tracked=False, ignored=False)
+    commit_documents(repo)
+    (repo / "metadata.json").write_text("{}\n")
+    git(repo, "add", "metadata.json")
+    result = run_stale_step(repo)
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == tracked(repo) == {".gitignore", "a.md", "b.md"}
+
+
+def test_stale_step_fails_on_a_missing_index(tmp_path, identity):
+    # #137: before, the step committed the deletion of every file and ended with 0.
+    repo = precedent_repo(tmp_path, tracked=False, ignored=False)
+    commit_documents(repo)
+    before = git(repo, "rev-parse", "HEAD")
+    (repo / ".git" / "index").unlink()
+    result = run_stale_step(repo)
+    assert result.returncode == 1
+    assert "::error::Cannot read the Git index for metadata.json: the index check failed" in result.stdout
+    assert "Cannot read the Git index: the file is missing, " in result.stderr
+    assert git(repo, "rev-parse", "HEAD") == before
+    assert not (repo / ".gitignore").exists()
+    assert not (repo / ".git" / "index").exists()
+
+
+def test_stale_step_accepts_a_repository_without_a_commit(tmp_path, identity):
+    repo = new_repo(tmp_path / "precedent-kr")
+    result = run_stale_step(repo)
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == {".gitignore"}
+
+
+def test_stale_step_keeps_the_files_that_the_index_lost(tmp_path, identity):
+    # #137: without an index file, the update step commits its file correctly and leaves an index with
+    # only that file. The index check accepts it, so the commit of the stale step must name its paths.
+    repo = precedent_repo(tmp_path, tracked=True, ignored=False)
+    commit_documents(repo)
+    (repo / ".git" / "index").unlink()
+    (repo / "new.md").write_text("new")
+    assert commit_precedent("new.md", {"판례정보일련번호": "1", "선고일자": "20260101"}, cwd=repo)
+    assert tracked(repo) == {"new.md"}
+    result = run_stale_step(repo)
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == {".gitignore", "a.md", "b.md", "new.md"}
 
 
 # --- filename length step --------------------------------------------------------------
