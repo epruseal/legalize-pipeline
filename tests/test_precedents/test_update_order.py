@@ -1,11 +1,13 @@
 """Tests for deterministic precedent update ordering."""
 
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
 import precedents.update as update_mod
+from tests.git_fault import FAILURES, damage_head_ref, git, new_repo, wrap_git
 
 
 def _valid_prec_xml(serial: str, case_no: str = "2024다1") -> bytes:
@@ -76,6 +78,136 @@ def test_max_committed_precedent_id_reads_frontmatter_without_git(tmp_path):
     assert update_mod._max_committed_precedent_id(tmp_path) == 200
 
 
+def _write_doc(repo: Path, serial: str) -> None:
+    path = repo / "민사" / f"{serial}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"---\n판례일련번호: '{serial}'\n---\n", encoding="utf-8")
+
+
+@pytest.fixture
+def two_docs(tmp_path) -> Path:
+    """Return a repository that has the committed serials 100 and 200."""
+    repo = new_repo(tmp_path / "repo")
+    for serial in ("100", "200"):
+        _write_doc(repo, serial)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "documents")
+    return repo
+
+
+def _truncate_index(repo: Path) -> None:
+    index = repo / ".git" / "index"
+    data = index.read_bytes()
+    index.write_bytes(data[:len(data) // 2])
+
+
+@pytest.mark.parametrize("damage", [
+    pytest.param(lambda repo: None, id="complete"),
+    pytest.param(lambda repo: (repo / ".git" / "index").unlink(), id="missing"),
+    pytest.param(lambda repo: git(repo, "rm", "-q", "--cached", "민사/200.md"), id="partial"),
+    pytest.param(_truncate_index, id="truncated"),
+])
+def test_committed_serials_do_not_depend_on_the_index(two_docs, caplog, damage):
+    """#159: ``git grep`` without a revision does not find a file that the index lost."""
+    damage(two_docs)
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    assert not caplog.records
+    window = update_mod._collect_id_window_ids(two_docs, overlap=1, probe_horizon=1)
+    assert [item["판례일련번호"] for item in window] == ["199", "200", "201"]
+
+
+def test_commit_without_a_document_gives_no_serial(tmp_path, caplog):
+    assert update_mod._iter_repo_serials(new_repo(tmp_path / "repo", commit="initial")) == []
+    assert not caplog.records
+
+
+def test_git_messages_stay_in_english(two_docs, tmp_path, caplog, monkeypatch):
+    """The read error check looks for the English prefix."""
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    wrap_git(tmp_path, monkeypatch, '*" grep "*', '[ "$LC_ALL" = C ] || exit 9')
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    assert not caplog.records
+
+
+def test_git_trace_output_is_not_a_read_error(two_docs, caplog, monkeypatch):
+    git(two_docs, "rm", "-q", "--cached", "민사/200.md")
+    monkeypatch.setenv("GIT_TRACE", "1")
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("name, value", [
+    ("grep.lineNumber", "true"), ("grep.column", "true"), ("color.grep", "always"), ("grep.patternType", "fixed"),
+])
+def test_grep_configuration_does_not_hide_the_serials(two_docs, name, value):
+    git(two_docs, "config", name, value)
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+
+
+def test_partial_clone_does_not_fetch_the_missing_documents(two_docs, tmp_path, caplog):
+    git(two_docs, "config", "uploadpack.allowFilter", "true")
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", "--no-checkout", "--filter=blob:none", two_docs.as_uri(), str(clone))
+    before = git(clone, "count-objects", "-v")
+    assert update_mod._iter_repo_serials(clone) == []
+    assert git(clone, "count-objects", "-v") == before
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+
+
+def test_uncommitted_document_does_not_raise_the_maximum(two_docs):
+    _write_doc(two_docs, "300")
+    git(two_docs, "add", "-A")
+    assert update_mod._max_committed_precedent_id(two_docs) == 200
+
+
+@pytest.mark.parametrize("staged, expected", [(None, []), (False, []), (True, [300])],
+                         ids=["empty", "untracked", "staged"])
+def test_repository_without_a_commit_uses_the_index(tmp_path, staged, expected):
+    repo = new_repo(tmp_path / "repo")
+    if staged is not None:
+        _write_doc(repo, "300")
+    if staged:
+        git(repo, "add", "-A")
+    assert update_mod._iter_repo_serials(repo) == expected
+
+
+def _remove_blob(repo: Path) -> None:
+    blob = git(repo, "rev-parse", "HEAD:민사/200.md")
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+
+
+def _assert_one_warning(caplog, cause: str) -> None:
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    assert re.search(cause, record.getMessage())
+
+
+@pytest.mark.parametrize("trace", ["0", "1"])
+@pytest.mark.parametrize("damage, cause", [
+    (damage_head_ref, r"from HEAD, .*: git grep \(exit code 128\): fatal: "),
+    # Git exits with 0 here and finds only serial 100.
+    (_remove_blob, r"from HEAD, .*: git grep: error: .*unable to read"),
+], ids=["reference", "blob"])
+def test_unreadable_head_uses_the_index_and_logs_the_cause(two_docs, caplog, monkeypatch, damage, cause, trace):
+    damage(two_docs)
+    monkeypatch.setenv("GIT_TRACE", trace)  # The trace lines come before the error.
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    _assert_one_warning(caplog, cause)
+
+
+@pytest.mark.parametrize("action, status", FAILURES)
+def test_failed_head_read_uses_the_index_and_logs_the_status(two_docs, tmp_path, caplog, monkeypatch, action, status):
+    wrap_git(tmp_path, monkeypatch, '*" HEAD "*', action)
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    _assert_one_warning(caplog, rf"from HEAD, .*: git grep {status}: ")
+
+
+def test_git_that_does_not_start_uses_the_files_and_logs_the_cause(two_docs, tmp_path, caplog, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert sorted(update_mod._iter_repo_serials(two_docs)) == [100, 200]
+    _assert_one_warning(caplog, r"from HEAD, .*: git grep: .*No such file or directory")
+
+
 def test_collect_id_window_ids_rejects_negative_window(tmp_path):
     with pytest.raises(ValueError):
         update_mod._collect_id_window_ids(tmp_path, overlap=-1, probe_horizon=0)
@@ -107,6 +239,39 @@ def test_resolve_output_path_adds_serial_suffix_for_existing_different_serial(tm
     )
 
     assert resolved == "민사/대법원/대법원_2024-01-01_2024다1_200.md"
+
+
+@pytest.mark.parametrize("path, serial, expected", [
+    ("민사/100.md", "100", "민사/100.md"),
+    ("민사/100.md", "300", "민사/100_300.md"),
+    ("민사/300.md", "300", "민사/300.md"),
+], ids=["same serial", "other serial", "new path"])
+def test_resolve_output_path_is_the_same_with_and_without_the_file(two_docs, path, serial, expected):
+    parsed = {"판례정보일련번호": serial}
+    assert update_mod._resolve_output_path(path, parsed, two_docs) == expected
+    (two_docs / "민사/100.md").unlink()
+    assert update_mod._resolve_output_path(path, parsed, two_docs) == expected
+
+
+@pytest.mark.parametrize("damage", [damage_head_ref, _remove_blob], ids=["reference", "blob"])
+def test_resolve_output_path_refuses_a_document_that_head_cannot_give(two_docs, damage):
+    damage(two_docs)
+    (two_docs / "민사/200.md").unlink()
+    with pytest.raises(RuntimeError, match="Cannot|unable to read"):
+        update_mod._resolve_output_path("민사/200.md", {"판례정보일련번호": "300"}, two_docs)
+
+
+def test_resolve_output_path_ignores_an_error_about_another_object(two_docs):
+    (two_docs / ".git/objects/info/alternates").write_text("/nonexistent/objects\n")
+    with pytest.raises(update_mod._SerialReadError):
+        update_mod._grep_serials(two_docs, "HEAD")
+    assert update_mod._resolve_output_path("민사/300.md", {"판례정보일련번호": "300"}, two_docs) == "민사/300.md"
+
+
+def test_resolve_output_path_without_a_commit_keeps_the_path(tmp_path):
+    for repo in (new_repo(tmp_path / "unborn"), tmp_path / "folder"):
+        repo.mkdir(exist_ok=True)
+        assert update_mod._resolve_output_path("민사/100.md", {"판례정보일련번호": "100"}, repo) == "민사/100.md"
 
 
 def test_run_uses_id_window_without_persisting_probe_no_result(monkeypatch, tmp_path):

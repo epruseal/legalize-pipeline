@@ -75,13 +75,17 @@ def test_dry_run_with_an_empty_cache_writes_no_file(tmp_path, cache_dir, monkeyp
     assert "found=2 date_found=2 id_window_found=0 committed=0 no_result=1 errors=0" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("index", ["complete", "missing"])
 def test_dry_run_keeps_the_existing_caches_and_reports_what_a_real_run_writes(
-    tmp_path, cache_dir, monkeypatch, capsys, caplog,
+    tmp_path, cache_dir, monkeypatch, capsys, caplog, index,
 ):
     repo = new_repo(tmp_path / "repo")
     (repo / "old.md").write_text("---\n판례일련번호: '2'\n---\n", encoding="utf-8")
     git(repo, "add", "old.md")
     git(repo, "commit", "-q", "-m", "initial")
+    if index == "missing":
+        # The ID window comes from HEAD, so the result is the same (#159).
+        (repo / ".git" / "index").unlink()
     # The cached detail of serial 1 has another case number, so the log shows which detail was used.
     prec_cache.put_detail("1", _detail("1", "2023다9"))
     prec_cache.add_no_result_id("4")
@@ -104,3 +108,38 @@ def test_real_run_writes_the_detail_cache_and_the_no_result_list(tmp_path, cache
     _run_cli(repo, monkeypatch)
     assert _files(cache_dir) == {"1.xml": _detail("1", "2024다1"), "_no_result_ids.txt": b"2\n"}
     assert (repo / "민사/대법원/대법원_2024-01-01_2024다1.md").is_file()
+
+
+def test_real_run_without_index_and_files_keeps_the_committed_documents(tmp_path, cache_dir, monkeypatch, capsys):
+    """#159: the ID window of such a repository finds serial 3, and HEAD has serial 2 at the path of serial 3."""
+    origin = new_repo(tmp_path / "origin")
+    path = "민사/대법원/대법원_2024-01-01_2024다3.md"
+    (origin / path).parent.mkdir(parents=True)
+    (origin / path).write_text("---\n판례일련번호: '2'\n---\n", encoding="utf-8")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-q", "-m", "initial")
+    repo = tmp_path / "repo"
+    git(tmp_path, "clone", "-q", "--no-checkout", str(origin), str(repo))
+    prec_cache.add_no_result_id("4")
+    _run_cli(repo, monkeypatch, "--id-probe-horizon", "3")
+    assert "id_window_found=4 committed=2 no_result=3 errors=0" in capsys.readouterr().out
+    assert git(repo, "grep", "-h", "^판례일련번호", "HEAD", "--", path) == "판례일련번호: '2'"
+    assert "판례일련번호: '3'" in git(repo, "show", f"HEAD:{path.replace('.md', '_3.md')}")
+
+
+def test_real_run_counts_an_unreadable_committed_document_as_an_error(tmp_path, cache_dir, monkeypatch, capsys):
+    """#159: the run does not replace the document of HEAD when it cannot read the serial."""
+    repo = new_repo(tmp_path / "repo")
+    path = "민사/대법원/대법원_2024-01-01_2024다1.md"
+    (repo / path).parent.mkdir(parents=True)
+    (repo / path).write_text("---\n판례일련번호: '9'\n---\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "initial")
+    head, blob = git(repo, "rev-parse", "HEAD"), git(repo, "rev-parse", f"HEAD:{path}")
+    (repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+    (repo / path).unlink()
+    with pytest.raises(SystemExit, match="errors=1"):
+        _run_cli(repo, monkeypatch)
+    assert "committed=0 no_result=1 errors=1" in capsys.readouterr().out
+    assert git(repo, "rev-parse", "HEAD") == head
+    assert not (repo / path).exists()

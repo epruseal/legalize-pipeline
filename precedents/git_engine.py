@@ -12,9 +12,19 @@ from core.git_engine import historical_commit_env
 logger = logging.getLogger(__name__)
 
 
+# Git reads [ ], * and ? in a path as a pattern, so the commit of one document can take the change
+# of another document (#162). These values make Git read each path literally. Git refuses the
+# literal setting together with the glob or icase setting, so an inherited value must not stay on.
+_LITERAL_PATHS = {
+    "GIT_LITERAL_PATHSPECS": "1",
+    "GIT_GLOB_PATHSPECS": "0",
+    "GIT_ICASE_PATHSPECS": "0",
+}
+
+
 def _run_git(*args: str, cwd: Path, env: dict | None = None) -> str:
     """Run a git command in the given directory and return stdout."""
-    merged_env = {**os.environ, **(env or {})}
+    merged_env = {**os.environ, **_LITERAL_PATHS, **(env or {})}
     result = subprocess.run(
         ["git", *args],
         cwd=cwd,
