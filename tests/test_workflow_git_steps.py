@@ -277,6 +277,16 @@ def test_stale_step_accepts_a_file_that_only_the_index_has(tmp_path, identity):
     assert committed(repo) == tracked(repo) == {".gitignore", "a.md", "b.md"}
 
 
+def test_stale_step_commits_a_staged_removal(tmp_path, identity):
+    # The index does not have the files, but HEAD and the work tree do.
+    repo = precedent_repo(tmp_path, tracked=True, ignored=False)
+    commit_documents(repo)
+    git(repo, "rm", "-q", "--cached", "metadata.json", "stats.json")
+    result = run_stale_step(repo)
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == tracked(repo) == {".gitignore", "a.md", "b.md"}
+
+
 def test_stale_step_fails_on_a_missing_index(tmp_path, identity):
     # #137: before, the step committed the deletion of every file and ended with 0.
     repo = precedent_repo(tmp_path, tracked=False, ignored=False)
