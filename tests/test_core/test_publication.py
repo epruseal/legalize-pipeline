@@ -413,9 +413,10 @@ def interrupt_read():
     SIGALRM stands in for Ctrl-C, so only this process gets it. The timer starts in the read call. A slow
     start of the process thus cannot move the interrupt to a point before the read (#114).
 
-    A signal that stops a blocked read first runs a due garbage collection. If the collection deletes a
-    ``Popen`` of an earlier test, the handler runs in ``Popen.__del__``, and Python drops the interrupt.
-    The setup thus collects the garbage before the timer starts and keeps the collector off (#138).
+    In CPython 3.12 and later, a signal that stops a blocked read first runs a due garbage collection. If
+    the collection deletes a ``Popen`` of an earlier test, the handler runs in ``Popen.__del__``, and
+    Python drops the interrupt. The fixture thus keeps the collector off and collects the garbage before
+    the timer starts (#138).
     """
     def setup(process):
         stdout = process.stdout
