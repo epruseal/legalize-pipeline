@@ -1,7 +1,9 @@
 """Shared fixtures for the legalize-pipeline test suite."""
 
 import atexit
+import importlib
 import os
+import pkgutil
 import shutil
 import stat
 import tempfile
@@ -193,21 +195,42 @@ def _guard_against_shared_cache_pollution(request):
         )
 
 
+@pytest.fixture(scope="session")
+def _law_repository_paths():
+    """List each module-level path of the laws package that is in legalize-kr.
+
+    The modules copy these paths from laws.config when they are imported. The
+    list covers every module, so a new copy is isolated too.
+    """
+    import laws
+    from core.config import LEGALIZE_KR_REPO
+
+    modules = [importlib.import_module(info.name) for info in pkgutil.walk_packages(laws.__path__, "laws.")]
+    return [(module, name, value.relative_to(LEGALIZE_KR_REPO))
+            for module in modules for name, value in vars(module).items()
+            if isinstance(value, Path) and value.is_relative_to(LEGALIZE_KR_REPO)]
+
+
 @pytest.fixture(autouse=True)
-def _isolate_shared_state(tmp_path, monkeypatch):
-    """Keep the shared ledgers and the attachment cache out of every test's reach.
+def _isolate_shared_state(tmp_path, monkeypatch, _law_repository_paths):
+    """Keep the shared ledgers, the attachment cache and legalize-kr out of every test's reach.
 
     All are reached indirectly from many code paths, so relying on each test to
     stub them lets one omission corrupt developer state: a phantom day's
     consumption blocks that day's fetch on the headroom guardrail, a stray
     failure entry is reported as a new regression by the CI delta gate, and a
     stray checkpoint entry marks a law as already imported. Every update with
-    attachment preparation creates the attachment cache folder.
+    attachment preparation creates the attachment cache folder. Reads of the
+    developer's legalize-kr make the result depend on its documents, so the law
+    repository is a path under tmp_path that does not exist. No test uses this
+    name, so a test still fails when the code ignores the repository it passes.
     """
     import core.quota_budget as quota_budget
     import laws.checkpoint as law_checkpoint
     import laws.failures as law_failures
 
+    for module, name, relative in _law_repository_paths:
+        monkeypatch.setattr(module, name, tmp_path / "unset-legalize-kr" / relative)
     monkeypatch.setattr(quota_budget, "STATE_FILE", tmp_path / "quota.json")
     monkeypatch.setenv("LEGALIZE_ATTACHMENT_CACHE_DIR", str(tmp_path / "attachments"))
     monkeypatch.setattr(law_checkpoint, "CHECKPOINT_FILE", tmp_path / "law_checkpoint.json")
