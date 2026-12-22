@@ -116,9 +116,9 @@ def test_manifest_does_not_record_a_leftover_precedent_checkout(tmp_path: Path):
     (workspace_root / ".cache").symlink_to(persistent)
     staging = tmp_path / "staging"
     staging.mkdir()
-    # Without these variables, core.config uses the paths below WORKSPACE_ROOT.
-    env = {k: v for k, v in os.environ.items() if k not in ("LEGALIZE_KR_REPO", "PRECEDENT_KR_REPO")}
-    env.update(WORKSPACE_ROOT=str(workspace_root), PYTHON_DOTENV_DISABLED="1")
+    # Set each path, so that a local .env cannot replace it. load_dotenv keeps existing variables.
+    env = dict(os.environ, WORKSPACE_ROOT=str(workspace_root), LEGALIZE_KR_REPO=str(law),
+               PRECEDENT_KR_REPO=str(workspace_root / "precedent-kr"))
     subprocess.run(
         [sys.executable, "-m", "cache.pack", "--staging", str(staging),
          "--cache-root", str(workspace_root / ".cache"),
