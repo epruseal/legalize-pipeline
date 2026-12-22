@@ -43,12 +43,17 @@ If the code is absent, the converter compares the exact names `폐지` and `타�
 Earlier text remains in Git history.
 
 If the commit of a revision fails, the import puts its files and its index entries back.
-It then skips the later revisions of that identity, counts each one as an error, and logs its serial.
-Run the same command again in the same checkout to publish the skipped revisions.
+The import counts an error and continues with the next revision.
+Run the same command again in the same checkout to publish the failed revision.
+If a newer revision of that identity is already published, the failed one is not published.
+The next import that selects it reports it: a body waits for recovery, and a repeal makes a commit without a file change.
 If the process was killed, the next import finds the files that `HEAD` has and the work tree does not.
 It deletes such a file from `HEAD` only with a revision of the same identity.
 It does not delete a newer revision, and it does not commit or restore other missing files.
+An import with `--limit` or a partial update does not publish a body that is older than such a file,
+or older than a published repeal in the same input. The body waits for recovery, and the command fails.
 Commit your own changes to a document before an import. A published revision or a killed import overwrites them.
+After a failed commit, the import does not restore the stages of a merge conflict or a `git add -N` mark.
 A full rebuild with `--commit` cannot continue in that checkout. Start it again in a fresh Git repository.
 
 ## 발령일 동률 순서

@@ -121,7 +121,7 @@ def import_from_cache(
         details = iter_cached_entries(limit, serials)
         candidates = _select_candidates(Path(directory), details, serials is not None, counters)
         latest_paths = _current_paths_by_identity(repo_dir) if commit and candidates else {}
-        guard = RevisionGuard(repo_dir, _document_key, commit=commit and bool(candidates))
+        guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit and bool(candidates))
         reset_path_registry(guard.lost_owners() | {path: identity for identity, path in latest_paths.items()})
         entries = _render_candidates(candidates, counters)
         if entries:
@@ -221,9 +221,6 @@ def _publish(
         if not skip_dedup and entry["serial"] in committed_serials:
             counters["skipped"] += 1
             continue
-        if guard.blocks(entry["identity"], entry["serial"]):
-            counters["errors"] += 1
-            continue
         if entry["repeal"]:
             source = entry["source"].read_bytes().decode("utf-8") if commit and "source" in entry else ""
         else:
@@ -241,10 +238,8 @@ def _publish(
                     f"Older revision {entry['serial']} would replace a newer ordinance; "
                     "rebuild its history in an isolated repository before publication"
                 )
-            with guard.revision(entry["identity"], _sort_key(entry)[:2], previous_path,
-                                None if entry["repeal"] else rel_path) as stale_paths:
+            with guard.revision(entry["identity"], _sort_key(entry)[:2], None if entry["repeal"] else rel_path) as stale_paths:
                 if entry["repeal"]:
-                    latest_paths.pop(entry["identity"], None)
                     if stale_paths:
                         counters["deleted"] += 1
                     if commit:
@@ -262,7 +257,6 @@ def _publish(
                             counters["committed"] += 1
                     continue
 
-                latest_paths[entry["identity"]] = rel_path
                 target = repo_dir / rel_path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 atomic_write_text(target, markdown)

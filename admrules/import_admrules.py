@@ -314,14 +314,21 @@ def import_from_cache(
         mismatch_count = 0
         shown = []
         latest_paths: dict[str, str] = _current_paths_by_identity(repo_dir)
-        guard = RevisionGuard(repo_dir, _document_key, commit=commit and bool(entries))
+        guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit and bool(entries))
+        # The work tree does not show a published repeal. An import that changes the repository directly
+        # must not publish an older body after it (#161).
+        direct = commit and original_publications is None
+        from core.publication import published
+        repealed: dict[str, tuple] = {}
+        for entry in entries if direct else ():
+            if entry["repeal"] and published(repo_dir, "admrules_repeal", entry["identity"], entry["serial"]):
+                repealed[entry["identity"]] = _sort_key(entry)[:2]
         for entry in entries:
             entry["markdown"] = (spool / f"{entry.pop('spool')}.md").read_bytes().decode("utf-8")
             try:
                 metadata = entry["metadata"]
                 rel_path = entry["rel_path"]
                 previous_path = latest_paths.get(entry["identity"])
-                from core.publication import published
                 if original_publications is not None:
                     try:
                         verify_original(repo_dir, entry, original_publications, publication_evidence or {},
@@ -336,18 +343,18 @@ def import_from_cache(
                 if published(repo_dir, "admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]):
                     counters["skipped"] += 1
                     continue
-                if guard.blocks(entry["identity"], entry["serial"]):
-                    counters["errors"] += 1
-                    continue
                 if previous_path:
                     previous = _frontmatter_from_markdown(repo_dir / previous_path)
                     if admrule_identity(previous) != entry["identity"]:
                         raise RebuildRequired("Administrative rule rebuild required: stale path has another owner")
                     if _sort_key({"metadata": previous, "rel_path": previous_path})[:2] > _sort_key(entry)[:2]:
-                        from core.publication import published
                         if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):
                             defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                         continue
+                if direct and not entry["repeal"] and _sort_key(entry)[:2] < max(
+                        repealed.get(entry["identity"], ()), guard.newest_lost(entry["identity"])):
+                    defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
+                    continue
                 if original_publications is not None and not entry["repeal"]:
                     reset_path_registry()
                     reserve_publication_paths(repo_dir, original_publications)
@@ -356,10 +363,8 @@ def import_from_cache(
                         if revision in (selected_serials or set()) and owners.get(path, identity) == identity:
                             reserve_path(path, identity)
                     rel_path = publication_path(metadata, verified_paths)
-                with guard.revision(entry["identity"], _sort_key(entry)[:2], previous_path,
-                                    None if entry["repeal"] else rel_path) as stale_paths:
+                with guard.revision(entry["identity"], _sort_key(entry)[:2], None if entry["repeal"] else rel_path) as stale_paths:
                     if entry["repeal"]:
-                        latest_paths.pop(entry["identity"], None)
                         if stale_paths:
                             counters["deleted"] += 1
                         if commit:
@@ -369,7 +374,6 @@ def import_from_cache(
                                 counters["committed"] += 1
                         continue
 
-                    latest_paths[entry["identity"]] = rel_path
                     target = repo_dir / rel_path
                     target.parent.mkdir(parents=True, exist_ok=True)
                     atomic_write_text(target, entry["markdown"])

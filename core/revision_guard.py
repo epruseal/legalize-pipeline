@@ -18,8 +18,6 @@ from .publication import PublicationReadError, document_fields, source_tip
 
 logger = logging.getLogger(__name__)
 
-_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # Git knows this object in each repository.
-
 
 def _git(repo_dir: Path, *args: str, stdin: bytes | None = None) -> bytes:
     result = subprocess.run(["git", *args], cwd=repo_dir, input=stdin, capture_output=True, env={**os.environ, **_LITERAL_PATHS})
@@ -52,47 +50,54 @@ def lost_documents(repo_dir: Path, tree: str, key_of: Callable[[dict], tuple[str
 
 
 class RevisionGuard:
-    """Guard the revisions of one import. Without ``commit``, only delete the replaced files."""
+    """Guard the revisions of one import. Without ``commit``, only delete the replaced files.
 
-    def __init__(self, repo_dir: Path, key_of: Callable[[dict], tuple[str, tuple]], *, commit: bool):
+    ``current`` gives the path of each identity in the work tree. The guard keeps it correct after each revision.
+    """
+
+    def __init__(self, repo_dir: Path, key_of: Callable[[dict], tuple[str, tuple]], current: dict[str, str], *, commit: bool):
         self.repo_dir = Path(repo_dir)
+        self.current = current
         self.commit = commit and (self.repo_dir / ".git").exists()
         self._lost: dict[str, dict[str, tuple]] = {}
         self._staged: dict[str, bytes] = {}
-        self._failed: set[str] = set()
         if self.commit:
-            tree = source_tip(self.repo_dir) or _EMPTY_TREE
+            # Git accepts the empty tree without its object. Its name shows the object format (SHA-1 or SHA-256).
+            empty = _git(self.repo_dir, "hash-object", "-t", "tree", "--stdin", stdin=b"").strip()
+            self._no_entry = b"0 " + b"0" * len(empty)
+            tree = source_tip(self.repo_dir) or empty.decode()
             self._lost = lost_documents(self.repo_dir, tree, key_of)
             self._staged = _changes(self.repo_dir, tree, "--cached")
 
-    def blocks(self, identity: str, serial: str) -> bool:
-        """Tell whether an earlier revision of ``identity`` failed. A later revision must not go before it."""
-        if identity in self._failed:
-            logger.error("Skipped revision %s: an earlier revision of ID=%s failed. Run the import again", serial, identity)
-        return identity in self._failed
+    def newest_lost(self, identity: str) -> tuple:
+        """Return the newest version of ``identity`` that HEAD has and the work tree lost, or ``()``."""
+        return max(self._lost.get(identity, {}).values(), default=())
 
     def lost_owners(self) -> dict[str, str]:
         """Return the identity of each lost document, so that another document does not take its path."""
         return {path: identity for identity, documents in self._lost.items() for path in documents}
 
     @contextmanager
-    def revision(self, identity: str, version: tuple, previous_path: str | None, new_path: str | None = None) -> Iterator[list[str]]:
+    def revision(self, identity: str, version: tuple, new_path: str | None = None) -> Iterator[list[str]]:
         """Delete the documents that this revision replaces, and give the paths that its commit must delete.
 
-        When the block fails before its commit, put back the files and the index entries.
+        When the block fails before its commit, put back the files and the index entries. The next revision then
+        starts from the same state as this one.
         """
+        previous_path = self.current.get(identity)
         # Do not delete a newer document. Another document can also have the path of a lost document now.
         lost = [path for path, lost_version in self._lost.get(identity, {}).items()
                 if lost_version <= version and not os.path.lexists(self.repo_dir / path)]
         stale = [path for path in dict.fromkeys([previous_path, *lost]) if path and path != new_path]
         if not self.commit:
+            self._set_current(identity, new_path)
             yield self._delete(stale)
             return
-        self._failed.add(identity)
         paths = [*stale, *([new_path] if new_path else [])]
         tip = source_tip(self.repo_dir)
         files = {path: (self.repo_dir / path).read_bytes() if (self.repo_dir / path).exists() else None for path in paths}
         try:
+            self._set_current(identity, new_path)
             self._delete(stale)
             tree = {record.partition(b"\t")[2] for record in self._tree(tip, stale).split(b"\0")}
             committed = [path for path in stale if os.fsencode(path) in tree]
@@ -103,13 +108,21 @@ class RevisionGuard:
         except BaseException:
             try:
                 if source_tip(self.repo_dir) == tip:
+                    self._set_current(identity, previous_path)
                     self._restore(tip, files)
             except Exception:
                 logger.exception("Cannot put back the files of a failed revision: ID=%s", identity)
             raise
-        self._failed.discard(identity)
+        # The commit deleted the lost documents, but not a newer one.
+        self._lost[identity] = {path: lost for path, lost in self._lost.get(identity, {}).items() if lost > version}
         for path in paths:
             self._staged.pop(path, None)
+
+    def _set_current(self, identity: str, path: str | None) -> None:
+        if path:
+            self.current[identity] = path
+        else:
+            self.current.pop(identity, None)
 
     def _delete(self, paths: list[str]) -> list[str]:
         deleted = [path for path in paths if (self.repo_dir / path).exists()]
@@ -129,7 +142,7 @@ class RevisionGuard:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 atomic_write_bytes(target, content)
         # Remove each entry, add the entry of HEAD, then apply the changes that were staged before the import.
-        absent = {path: b"0 " + b"0" * 40 for path in files}
+        absent = {path: self._no_entry for path in files}
         staged = {path: entry for path, entry in self._staged.items() if path in files}
         records = [b"%b\t%b\0" % (entry, os.fsencode(path)) for changes in (absent, staged) for path, entry in changes.items()]
         records.insert(len(absent), self._tree(tip, list(files)))

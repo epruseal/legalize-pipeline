@@ -437,7 +437,7 @@ def reconcile_current_snapshot(repo: Path, *, commit: bool = False, snapshot: di
                                changes: tuple[list[str], dict[str, str]] | None = None) -> dict[str, int]:
     """Materialize the verified current tree during a full rebuild."""
     from core.config import BOT_AUTHOR
-    from core.git_engine import historical_commit_env
+    from core.git_engine import _LITERAL_PATHS, historical_commit_env
 
     snapshot = load_current_snapshot() if snapshot is None else snapshot
     stats = {"snapshot_written": 0, "snapshot_deleted": 0, "snapshot_committed": 0}
@@ -455,11 +455,11 @@ def reconcile_current_snapshot(repo: Path, *, commit: bool = False, snapshot: di
     if commit and (removals or writes):
         paths = sorted(set(removals) | writes.keys())
         pathspec = b"".join(os.fsencode(path) + b"\0" for path in paths)
-        git = ["git", "--literal-pathspecs", "-C", str(repo)]
+        git = ["git", "-C", str(repo)]
         options = ["--pathspec-from-file=-", "--pathspec-file-nul"]
-        subprocess.run([*git, "add", "-A", *options], input=pathspec, check=True)
+        subprocess.run([*git, "add", "-A", *options], input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS})
         env = historical_commit_env(snapshot["observed_on"], author=BOT_AUTHOR)
         subprocess.run([*git, "commit", "--only", "-m", "build(admrules): 현행 트리 생성", *options],
-                       input=pathspec, check=True, env={**os.environ, **env})
+                       input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS, **env})
         stats["snapshot_committed"] = 1
     return stats

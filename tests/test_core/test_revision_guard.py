@@ -1,6 +1,7 @@
 """#141, #161: after a failed commit or a killed import, the next run gives the documents of a run without a failure."""
 
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -40,6 +41,10 @@ class Collector:
                         for identity, serial, name, date, kind in revisions}
         return self.module.import_from_cache(repo, serials=list(self.details), commit=True)
 
+
+    def serials(self, repo: Path) -> set[str]:
+        """Return the serial of each published revision."""
+        return set(re.findall(r"일련번호: (\d+)$", git(repo, "log", "--format=%B"), re.M))
 
     def documents(self, repo: Path) -> dict[str, tuple[str, str]]:
         """Return the identity and the serial of each document in HEAD."""
@@ -175,22 +180,75 @@ def test_next_run_gives_the_documents_of_a_run_without_a_failure(tmp_path, monke
         else:
             assert counters["errors"]
     assert stopped
+    published = collector.serials(repo)
     counters = collector.run(repo, FIRST, OTHER, *revisions, *late)
-    assert (counters["errors"], counters.get("recovery_pending", 0)) == (0, 0)
+    reported = counters["errors"] + counters.get("recovery_pending", 0)
+    # A revision can stay unpublished only when run 1 published a newer one. The next run then reports it.
+    unpublished = [revision for revision in (*revisions, *late) if revision[1] not in collector.serials(repo)]
+    assert reported == len(unpublished)
+    assert all(any(newer[0] == old[0] and newer[1] in published and newer[3] > old[3] for newer in revisions)
+               for old in unpublished)
+    assert not (kill and unpublished)
     assert collector.documents(repo) == collector.documents(expected)
     assert git(repo, "status", "--porcelain") == ""
     assert collector.run(repo, FIRST, OTHER, *revisions, *late)["committed"] == 0
 
 
-def test_later_revisions_wait_for_a_failed_revision(tmp_path, monkeypatch, collector, caplog):
-    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
-    other = ("2", "109", "다른문서", "20210401", "일부개정")
+@pytest.mark.parametrize("first", [[FIRST, OTHER], [OTHER]], ids=["published-identity", "new-identity"])
+def test_later_revisions_continue_after_a_failed_revision(tmp_path, monkeypatch, collector, first):
+    """With a new identity, the failed revision leaves no document that the next revision can replace."""
+    repo = seeded(collector, tmp_path / "repo", *first)
+    with monkeypatch.context() as patch:
+        stopped = stop_once(patch, "commit", kill=False)
+        counters = collector.run(repo, *first, RENAME, ("1", "107", "셋째", "20200801", "일부개정"), AGAIN)
+    assert stopped
+    assert (counters["errors"], counters["committed"]) == (1, 2)
+    assert sorted(collector.documents(repo).values()) == [("1", "140"), ("2", "102")]
+    assert names(repo) == ["다른문서", "새이름"]
+    assert git(repo, "status", "--porcelain") == ""
+
+
+def test_rule_body_older_than_a_published_repeal_waits_for_recovery(tmp_path, monkeypatch):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER, REPEAL)
+    counters = collector.run(repo, FIRST, OTHER, BODY, REPEAL)
+    assert (counters["committed"], counters["errors"], counters["recovery_pending"]) == (0, 0, 1)
+    assert names(repo) == ["다른문서"]
+    assert collector.run(repo, FIRST, OTHER, REPEAL, ("1", "102", "대상", "20200301", "폐지"), AGAIN)["committed"] == 2
+    assert names(repo) == ["다른문서", "새이름"]
+
+
+def test_rule_body_older_than_a_lost_document_waits_for_recovery(tmp_path, monkeypatch):
+    collector = Collector("admrules", monkeypatch)
+    newer = ("1", "107", "대상", "20220101", "일부개정")
+    repo = seeded(collector, tmp_path / "repo", newer, OTHER)
+    document(repo, "대상").unlink()
+    # The older repeal makes an empty commit, as before. It must not end the protection of the newer document.
+    counters = collector.run(repo, ("1", "103", "대상", "20200301", "폐지"), BODY)
+    assert (counters["committed"], counters["errors"], counters["recovery_pending"]) == (1, 0, 1)
+    assert sorted(collector.documents(repo).values()) == [("1", "107"), ("2", "102")]
+
+
+def test_full_rule_update_does_not_use_the_order_check_of_a_direct_import(tmp_path, monkeypatch):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", OTHER, REPEAL)
+    details = {revision[1]: ADMRULE.format(**dict(zip(("id", "serial", "name", "date", "kind"), revision))).encode()
+               for revision in (BODY, REPEAL)}
+    monkeypatch.setattr(collector.module.cache, "get_detail", lambda serial, **kwargs: details[serial])
+    counters = collector.module.import_from_cache(repo, serials=list(details), commit=True, original_publications={})
+    assert (counters["committed"], counters.get("recovery_pending", 0)) == (1, 0)
+
+
+def test_first_import_of_a_sha256_repository(tmp_path, monkeypatch):
+    collector = Collector("ordinances", monkeypatch)  # The administrative rule import reads only SHA-1 history.
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", "--object-format=sha256", str(repo)], check=True)
     with monkeypatch.context() as patch:
         stop_once(patch, "commit", kill=False)
-        counters = collector.run(repo, FIRST, OTHER, BODY, REPEAL, SECOND, other)
-    assert (counters["errors"], counters["committed"]) == (3, 1)
-    assert sorted(collector.documents(repo).values()) == [("1", "101"), ("2", "109")]
-    assert [record.args[0] for record in caplog.records if "Skipped revision" in record.msg] == [REPEAL[1], SECOND[1]]
+        assert collector.run(repo, FIRST)["errors"] == 1
+    assert git(repo, "status", "--porcelain") == ""
+    assert collector.run(repo, FIRST, RENAME)["committed"] == 2
+    assert names(repo) == ["새이름"]
 
 
 def test_failed_revision_keeps_the_changes_of_the_user(tmp_path, monkeypatch, collector):
