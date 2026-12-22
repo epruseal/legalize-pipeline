@@ -102,18 +102,19 @@ def git_head(repo_path: Path) -> str | None:
     raise RuntimeError(f"Cannot read the HEAD commit of {repo_path.name}: git rev-parse{exit_status(result.returncode)}")
 
 
-def collect_source_commits(cache_root: Path, legalize_kr_repo: Path) -> dict:
-    """Return the HEAD commits of the source repositories.
+def collect_source_commits(legalize_kr_repo: Path) -> dict:
+    """Return the commits that the manifest records for each repository.
 
     ``legalize_kr_repo`` is the law checkout (``core.config.LEGALIZE_KR_REPO``).
+    ``precedent-kr`` is always ``None``. The precedent cache comes from the API and changes
+    without ``precedent-kr``, so no commit of that repository identifies the cache (#107).
     """
     pipeline_root = Path(__file__).resolve().parents[1]
-    workspace_root = cache_root.parent  # parent of .cache/
 
     return {
         "legalize-pipeline": git_head(pipeline_root),
         "legalize-kr": git_head(legalize_kr_repo),
-        "precedent-kr": git_head(workspace_root.parent / "precedent-kr"),
+        "precedent-kr": None,
     }
 
 
@@ -281,7 +282,7 @@ def main() -> None:
     parts = collect_parts(staging)
     files, subdirs = collect_files(cache_root)
     from core.config import LEGALIZE_KR_REPO
-    source_commits = collect_source_commits(cache_root, LEGALIZE_KR_REPO)
+    source_commits = collect_source_commits(LEGALIZE_KR_REPO)
 
     manifest = build_manifest(
         schema_version=args.schema_version,
