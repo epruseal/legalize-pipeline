@@ -11,7 +11,7 @@ from requests.exceptions import ConnectionError
 from requests.exceptions import HTTPError
 from requests.exceptions import RequestException
 
-from core.http import _redact_key, make_request
+from core.http import OC_VALUE, _redact_key, make_request
 from core.throttle import Throttle
 
 LAW_API_BASE = "https://www.law.go.kr/DRF"
@@ -586,3 +586,10 @@ def test_long_quoted_values_keep_memory_flat():
         finally:
             tracemalloc.stop()
         assert peak < len(text)
+
+
+def test_oc_value_adds_no_capturing_group():
+    # A capturing group in a possessive repeat can raise SystemError on Python 3.11 (CPython
+    # gh-101955, #98). This check counts the groups, name and value, and does not check their
+    # positions. Before you change the count, make sure that no possessive repeat holds a group.
+    assert OC_VALUE.groups == 2
