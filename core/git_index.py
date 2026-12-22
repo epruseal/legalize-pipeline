@@ -20,6 +20,24 @@ class GitIndexError(RuntimeError):
     """The Git index is damaged or unreadable, or it has no checksum."""
 
 
+def _head_has_commit(repo_dir: Path) -> bool:
+    """Return False only for a HEAD that Git reads and that has no commit.
+
+    ``git rev-parse`` gives 1 for that HEAD and for a damaged or unreadable reference alike. Then
+    ``git symbolic-ref`` gives 0 for the first and 128 for the second. ``core.publication.source_tip``
+    needs PyYAML, so this module does not use it.
+    """
+    head = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo_dir, capture_output=True)
+    if head.returncode == 0:
+        return True
+    if head.returncode == 1:
+        head = subprocess.run(["git", "symbolic-ref", "--quiet", "HEAD"], cwd=repo_dir, capture_output=True)
+        if head.returncode == 0:
+            return False
+    raise GitIndexError(f"Cannot read the Git index: the file is missing, and git {head.args[1]} cannot read HEAD"
+                        f"{exit_status(head.returncode)}: {os.fsdecode(head.stderr).strip()}")
+
+
 def verify_index(repo_dir: Path) -> None:
     """Raise ``GitIndexError`` when the index does not match the checksum at its end.
 
@@ -36,12 +54,8 @@ def verify_index(repo_dir: Path) -> None:
     try:
         data = (Path(repo_dir) / os.fsdecode(index_path)).read_bytes()
     except FileNotFoundError:
-        head = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo_dir, capture_output=True)
-        if head.returncode == 1:  # HEAD has no commit.
+        if not _head_has_commit(repo_dir):
             return
-        if head.returncode:
-            raise GitIndexError(f"Cannot read the Git index: git rev-parse{exit_status(head.returncode)}: "
-                                f"{os.fsdecode(head.stderr).strip()}") from None
         raise GitIndexError("Cannot read the Git index: the file is missing, but the repository has a commit. "
                             "Run `git reset` to write the index from HEAD") from None
     except OSError as exc:

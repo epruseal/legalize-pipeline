@@ -10,7 +10,7 @@ import pytest
 from core import git_engine
 from core.git_index import GitIndexError, verify_index
 from core.publication import PublicationReadError
-from tests.git_fault import FAILURES, git, new_repo, wrap_git
+from tests.git_fault import FAILURES, damage_head_ref, git, new_repo, wrap_git
 
 NAMES = ["a/x.md", "a/y.md", "b.md"]
 # The Git commands that give each form of a valid index.
@@ -137,10 +137,28 @@ def test_missing_index_with_a_commit_makes_no_deletion_commit(tmp_path):
 
 
 @pytest.mark.parametrize("action,status", FAILURES)
-def test_failed_head_lookup_is_not_an_empty_index(tmp_path, monkeypatch, action, status):
+@pytest.mark.parametrize("command", ["rev-parse --verify", "symbolic-ref"])
+def test_failed_head_lookup_is_not_an_empty_index(tmp_path, monkeypatch, command, action, status):
     repo = new_repo(tmp_path / "repo")
-    wrap_git(tmp_path, monkeypatch, '*" rev-parse --verify "*', action)
-    with pytest.raises(GitIndexError, match=rf"^Cannot read the Git index: git rev-parse {status}: "):
+    wrap_git(tmp_path, monkeypatch, f'*" {command} "*', action)
+    with pytest.raises(GitIndexError, match=rf"^Cannot read the Git index: the file is missing, and git "
+                                            rf"{command.split()[0]} cannot read HEAD {status}: "):
+        verify_index(repo)
+
+
+@pytest.mark.parametrize("damage", [
+    damage_head_ref,
+    lambda repo: (repo / ".git/refs/heads/main").write_bytes(b""),
+    lambda repo: (repo / ".git/refs/heads/main").write_bytes(bytes(41)),
+    pytest.param(lambda repo: (repo / ".git/refs/heads/main").chmod(0), marks=pytest.mark.skipif(
+        os.geteuid() == 0, reason="root reads a file without permissions")),
+], ids=["garbage", "empty", "zeros", "unreadable"])
+def test_missing_index_with_a_damaged_head_is_an_error(tmp_path, damage):
+    # git rev-parse gives 1 here, as it does before the first commit.
+    repo = repo_with_index(tmp_path / "repo")
+    (repo / ".git" / "index").unlink()
+    damage(repo)
+    with pytest.raises(GitIndexError, match=r"the file is missing, and git symbolic-ref cannot read HEAD \(exit code 128\): "):
         verify_index(repo)
 
 

@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from precedents.git_engine import commit_precedent
-from tests.git_fault import FAILURES, git, new_repo, wrap_git
+from tests.git_fault import FAILURES, damage_head_ref, git, new_repo, wrap_git
 from tests.test_python_version import minimum_versions, self_hosted_workflows
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -300,6 +300,28 @@ def test_stale_step_fails_on_a_missing_index(tmp_path, identity):
     assert git(repo, "rev-parse", "HEAD") == before
     assert not (repo / ".gitignore").exists()
     assert not (repo / ".git" / "index").exists()
+
+
+def test_stale_step_fails_on_a_missing_index_and_a_damaged_head(tmp_path, identity):
+    repo = precedent_repo(tmp_path, tracked=False, ignored=False)
+    commit_documents(repo)
+    (repo / ".git" / "index").unlink()
+    damage_head_ref(repo)
+    result = run_stale_step(repo)
+    assert result.returncode == 1
+    assert "::error::Cannot read the Git index for metadata.json: the index check failed" in result.stdout
+    assert not (repo / ".gitignore").exists()
+    assert not (repo / ".git" / "index").exists()
+
+
+def test_stale_step_keeps_local_files_that_git_does_not_track(tmp_path, identity):
+    repo = precedent_repo(tmp_path, tracked=False, ignored=False)
+    for name in ("metadata.json", "stats.json"):
+        (repo / name).write_text("local")
+    result = run_stale_step(repo)
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == {".gitignore"}
+    assert [(repo / name).read_text() for name in ("metadata.json", "stats.json")] == ["local"] * 2
 
 
 def test_stale_step_accepts_a_repository_without_a_commit(tmp_path, identity):
