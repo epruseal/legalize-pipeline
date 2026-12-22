@@ -393,7 +393,7 @@ Markdown 변환 규칙:
 - Thread-safe throttle로 API rate limit 관리 (`REQUEST_DELAY_SECONDS`)
 - 여러 워커로 병렬 다운로드 (`CONCURRENT_WORKERS`)
 - Atomic write (tempfile → rename)로 파일 안전성 보장
-- 실패 재시도는 무작위 지연을 더한 지수 백오프 (`MAX_RETRIES`, `BACKOFF_BASE_SECONDS`)
+- 실패 재시도는 지수 백오프 (`MAX_RETRIES`, `BACKOFF_BASE_SECONDS`)
 - XML 요청에 HTTP 200 HTML 점검 페이지가 반환되어도 같은 백오프로 재시도합니다.
   재시도 후에도 복구되지 않으면 `HTML instead of XML (possible service maintenance)` 오류로
   수집을 실패 처리하며, 점검 페이지를 정상 데이터나 무결과 응답으로 저장하지 않습니다.

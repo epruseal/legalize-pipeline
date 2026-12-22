@@ -164,7 +164,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 | `PRECEDENT_KR_REPO` | 판례 데이터 저장소 | `WORKSPACE_ROOT/precedent-kr` |
 | `ADMRULE_KR_REPO` | 행정규칙 데이터 저장소 | `WORKSPACE_ROOT/admrule-kr` |
 | `ORDINANCE_KR_REPO` | 자치법규 데이터 저장소 | `WORKSPACE_ROOT/ordinance-kr` |
-| `LAW_API_REQUEST_DELAY_SECONDS` | API 호출 간격(초) | `core/config.py`의 `REQUEST_DELAY_SECONDS` |
+| `LAW_API_REQUEST_DELAY_SECONDS` | API 호출 간격(초). `REQUEST_DELAY_SECONDS`를 정함 | `core/config.py`에 적힌 값 |
 
 ### core/config.py 주요 설정
 
@@ -172,7 +172,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 
 - `REQUEST_DELAY_SECONDS`: API 호출 간격(초, thread-safe throttle)
 - `MAX_RETRIES`: 첫 요청이 실패한 뒤의 재시도 횟수
-- `BACKOFF_BASE_SECONDS`: 재시도 대기(지수 백오프)의 기준 시간(초)
+- `BACKOFF_BASE_SECONDS`: 재시도 대기 시간의 기준(초)
 - `CONCURRENT_WORKERS`: 병렬 worker 수. `--workers`를 주면 그 값을 씁니다.
 - `BOT_AUTHOR = "legalize-kr-bot <bot@legalize.kr>"`: 자동 커밋 author
 
@@ -203,7 +203,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 3. 러너 Python 버전 확인, venv 생성과 의존성 설치
 4. 데이터 저장소에 push하는 네 워크플로는 git 작성자 설정, `daily-cache-refresh.yml`과 `weekly-cache-release.yml`은 디스크 여유 점검, 주간 릴리스는 `zstd` 버전 확인
 
-`daily-cache-refresh.yml`은 다음 명령을 차례로 실행합니다. 하나가 실패해도 나머지를 실행하고, 마지막 단계에서 워크플로를 실패로 끝냅니다. 요청 예산과 간격은 워크플로 파일의 `env`가 정하며, 그 값 없이 직접 실행하면 코드의 기본값이 적용됩니다.
+`daily-cache-refresh.yml`은 다음 명령을 차례로 실행합니다. 하나가 실패해도 나머지를 실행하고, 마지막 단계에서 워크플로를 실패로 끝냅니다. 워크플로 파일의 `env`가 법령 명령의 요청 간격(`LAW_API_REQUEST_DELAY_SECONDS`)과, 행정규칙과 자치법규 명령이 검사하는 일일 요청 예산(`LAW_API_DAILY_BUDGET`)을 정합니다. 이 값 없이 직접 실행하면 코드의 기본값이 적용됩니다.
 
 ```bash
 python -m laws.fetch_cache --refresh-history --history-name-file laws/data/history_seed_names.txt --law-repo "$LEGALIZE_KR_REPO" --workers 5
