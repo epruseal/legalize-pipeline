@@ -138,9 +138,11 @@ def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | 
             raise RebuildRequired("Administrative rule rebuild required: ambiguous current identity path")
         identities[identity] = path
         owners[path] = identity
-    from .source_run import resolved_path
+    from .source_run import canonical_identity, resolved_path
     paths = {}
     for key, entries in originals.items():
+        if canonical_identity(key[1]) not in (None, key[0]):
+            continue  # A previous ID of a reissued serial (#116) owns no path.
         source_path = resolved_path(key, entries)
         if source_path is not None:
             paths[key] = source_path
@@ -199,7 +201,11 @@ def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *,
                [(identity, blobs) for (identity, revision), blobs in originals.items() if revision == serial])
     records = evidence.get(serial, set())
     if records and {identity for _, identity in records} != {entry["identity"]}:
-        raise RebuildRequired("Administrative rule rebuild required: published serial identity changed")
+        from .source_run import canonical_identity
+        if canonical_identity(serial) != entry["identity"]:
+            raise RebuildRequired("Administrative rule rebuild required: published serial identity changed")
+        # The source reissued the rule ID (#116). Compare only the originals of the canonical ID.
+        matches = [match for match in matches if match[0] == entry["identity"]]
     was_repeal = ("admrules_repeal", entry["identity"]) in records
     if was_repeal != entry["repeal"] and records:
         raise RebuildRequired("Administrative rule rebuild required: published revision kind changed")

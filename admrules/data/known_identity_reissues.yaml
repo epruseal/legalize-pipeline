@@ -1,0 +1,26 @@
+# User-approved exceptions for one 행정규칙일련번호 with two or more 행정규칙ID.
+#
+# The general rule (admrules/identity_reissue.py, rule A) accepts a reissued ID
+# only when all published bodies of the serial share title, organization code,
+# issue number and issue date. An entry here accepts the listed serial without
+# that check. The source detail must still have one of the listed IDs.
+# Add an entry only after a user decision. Remove it when it is no longer needed.
+#
+# Schema per entry (all required, no other fields):
+#   serial: str            - 행정규칙일련번호 as string
+#   identities: list[str]  - the exact set of published 행정규칙ID values
+#   reason: str            - free-form classification
+#   approval: str          - GitHub link to the user decision issue comment
+#   expires_on: str        - "YYYY-MM-DD" ISO date; the entry is ignored from that day
+#
+# Loader: admrules/identity_reissue.py
+
+entries:
+  # Verified 2026-12-22 by one lawService.do detail request (issue #116).
+  # The source wrote issues 516 (2022), 587 (2026-08) and 589 (2026-11) to this
+  # serial. The published ID went 102101, 2119111, 102101. The source now gives 102101.
+  - serial: "1021011000"
+    identities: ["102101", "2119111"]
+    reason: "upstream_serial_overwritten"
+    approval: "https://github.com/epruseal/legalize-pipeline/issues/116#issuecomment-7933830858"
+    expires_on: "2027-03-22"
