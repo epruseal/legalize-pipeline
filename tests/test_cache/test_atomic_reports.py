@@ -56,4 +56,4 @@ def test_failed_replace_preserves_report(tmp_path, monkeypatch, write, value):
 @pytest.mark.parametrize("script", ["baseline.py", "pack.py"])
 def test_direct_script_imports(script, tmp_path):
     path = Path(__file__).resolve().parents[2] / "cache" / script
-    subprocess.run([sys.executable, "-I", str(path), "--help"], cwd=tmp_path, check=True)
+    subprocess.run([sys.executable, "-I", "-B", str(path), "--help"], cwd=tmp_path, check=True)

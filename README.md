@@ -240,7 +240,7 @@ python -m laws.import_laws --from-cache --attachments
 
 기존 판의 첨부 재시도는 이미 게시한 Git 본문을 갱신하지 않습니다. 누락 상태를 반영하려면 새 저장소에서 rebuild가 필요합니다. 시행일 기준본 일일 증분은 게시 판본의 본문을 바꾸는 첨부 변경을 거부합니다("첨부 ON 기준본" 절). 이미 ON 모드로 게시한 판의 파일 교체나 원문 변경도 이 옵션이 자동 허용하지 않습니다.
 
-모의 회귀 검사는 저장소 루트에서 다음 명령으로 실행합니다. `--basetemp`에는 매 실행마다 새 작업 소유 경로를 지정합니다. 시험은 네트워크와 변환기를 모의 구현으로 대체합니다.
+모의 회귀 검사는 저장소 루트에서 다음 명령으로 실행합니다. `--basetemp`에는 매 실행마다 작업 공간 밖의 새 작업 소유 경로를 지정합니다. 시험은 네트워크와 변환기를 모의 구현으로 대체합니다.
 
 ```bash
 python -m pytest tests/test_core/test_attachments.py tests/test_laws tests/test_admrules tests/test_ordinances --basetemp=/path/to/new-owned-test-dir
@@ -383,8 +383,9 @@ Markdown 변환 규칙:
   - 캐시 manifest의 출처 커밋(`cache/pack.git_head`): 폴더나 그 `.git`이 없거나 HEAD가 unborn이면 종전처럼 `null`입니다. 자기 `.git`이 없는 폴더가 다른 저장소 안에 있으면 종전처럼 그 저장소의 HEAD를 적습니다. 그 밖의 실패(신호, 다른 종료 코드, git 실행 실패, 10초 초과)는 `null`이 '저장소 없음'과 구별되지 않으므로 `Cannot read the HEAD commit of <폴더 이름>: git rev-parse<종료 상태>` 등으로 manifest 생성을 멈춥니다.
     - `legalize-kr` 출처는 법령 checkout(`LEGALIZE_KR_REPO`, 기본 `WORKSPACE_ROOT/legalize-kr`)의 HEAD입니다(#93). 종전에는 `--cache-root`의 부모 폴더(주간 릴리스 워크플로에서는 저장소가 아닌 `WORKSPACE_ROOT`)를 읽어 `null`이나 그 상위 저장소의 HEAD를 적었습니다. 그래서 #93 이전 manifest의 `legalize-kr` 값은 법령 저장소의 커밋이 아닙니다. `precedent-kr` 출처의 경로는 #107에서 다룹니다.
   - 법령 경로 이전(`laws/migrate_ministry_paths --execute`): `git status` 실패를 깨끗한 작업 트리로 읽지 않고 멈춥니다.
-  - 일일 워크플로의 셸 단계(#93): 네 `daily-*-update.yml`의 push 단계는 `git log origin/main..HEAD`가 실패하면 '새 커밋 없음'으로 건너뛰지 않고 `::error::Cannot list the commits to push: git log exited with status <상태>`로 단계를 실패시킵니다. `daily-precedent-update.yml`의 stale 파일 제거 단계는 `ls-files --error-unmatch`의 종료 코드 1만 '추적하지 않음'으로 읽고, 그 밖은 `::error::Cannot read the Git index for <파일>: git ls-files exited with status <상태>`와 Git의 stderr를 내고 실패합니다. `<상태>`는 bash의 종료 상태이며 신호는 128+신호 번호입니다. 다만 `git log`가 SIGINT로 끝나면 bash도 SIGINT로 끝나므로 오류 줄 없이 130으로 실패합니다. `daily-precedent-update.yml`의 파일 이름 길이 점검 단계도 `find`가 실패하면 '긴 이름 없음'으로 읽지 않고 `::error::Cannot check the filename lengths: find | awk exited with status <상태>`로 실패합니다(#108). 어느 경우에도 push하지 않습니다. 재현: `tests/test_workflow_git_steps.py`가 YAML의 단계 스크립트를 `bash -e`로 실행합니다.
+  - 일일 워크플로의 셸 단계(#93): 네 `daily-*-update.yml`의 push 단계는 `git log origin/main..HEAD`가 실패하면 '새 커밋 없음'으로 건너뛰지 않고 `::error::Cannot list the commits to push: git log exited with status <상태>`로 단계를 실패시킵니다. `daily-precedent-update.yml`의 stale 파일 제거 단계는 `ls-files --error-unmatch`의 종료 코드 1만 '추적하지 않음'으로 읽고, 그 밖은 `::error::Cannot read the Git index for <파일>: git ls-files exited with status <상태>`와 Git의 stderr를 내고 실패합니다. `<상태>`는 bash의 종료 상태이며 신호는 128+신호 번호입니다. 다만 `git log`가 SIGINT로 끝나면 bash도 SIGINT로 끝나므로 오류 줄 없이 130으로 실패합니다. `daily-precedent-update.yml`의 파일 이름 길이 점검 단계도 `find`가 실패하면 '긴 이름 없음'으로 읽지 않고 `::error::Cannot check the filename lengths: find | awk exited with status <상태>`로 실패합니다(#108). 모든 self-hosted 워크플로의 venv 준비 단계는 러너 `python3`가 최소 버전보다 낮거나 실행되지 않으면 venv를 만들기 전에 `::error::Python <최소 버전> or later is required, but python3 is <실제 버전이나 오류>`로 실패합니다(#99). 어느 경우에도 push하지 않습니다. 재현: `tests/test_workflow_git_steps.py`가 YAML의 단계 스크립트를 `bash -e`로 실행합니다.
   - HEAD 확인(`source_tip`) 자체가 실패하면 그 문구(`Cannot resolve publication HEAD` 등)로 거부합니다. 이 문구는 종료 상태를 담지 않습니다(#80).
+  - 게시 이력과 본문 blob을 읽는 중(`core/publication.py`)에 오류나 `KeyboardInterrupt`가 나면 실행은 그 Git 프로세스를 죽이고 회수를 최대 `EXIT_GRACE`초만 기다립니다. 정리는 원래 예외를 바꾸지 않습니다. 그 시간 안에 끝나지 않는 프로세스(커널 안에서 멈춘 경우 등)는 회수하지 않고 넘어갑니다(#114).
 
 ## 병렬 처리
 
