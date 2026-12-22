@@ -4,7 +4,6 @@ import atexit
 import os
 import shutil
 import stat
-import sys
 import tempfile
 from pathlib import Path
 
@@ -74,11 +73,13 @@ def _workspace_names() -> set[str]:
     if config.CACHE_ROOT.is_dir():
         names.update(str(p) for p in config.CACHE_ROOT.iterdir())
     runner_output = {".git", ".venv", "venv", ".pytest_cache"}
-    if not sys.dont_write_bytecode:
+    # Child processes inherit the variable but not the -B option.
+    if not os.environ.get("PYTHONDONTWRITEBYTECODE"):
         runner_output.add("__pycache__")
     for parent, dirs, files in os.walk(config.PROJECT_ROOT):
         dirs[:] = [d for d in dirs if d not in runner_output]
-        names.update(os.path.join(parent, n) for n in dirs + files if not n.startswith(".coverage"))
+        names.update(os.path.join(parent, n) for n in dirs + files
+                     if n != ".coverage" and not n.startswith(".coverage."))
     return names
 
 
@@ -141,7 +142,8 @@ _STATE = pytest.StashKey()
 
 def pytest_sessionstart(session):
     """Take the snapshot before collection, because test modules can also write."""
-    session.stash[_STATE] = _workspace_state()
+    if not session.config.option.collectonly:
+        session.stash[_STATE] = _workspace_state()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -155,7 +157,9 @@ def _guard_against_shared_cache_pollution(request):
     / `foo법` invariant violation. This fixture compares the state from
     pytest_sessionstart with the state at teardown.
     """
-    snapshots, file_snapshots, names = request.session.stash[_STATE]
+    # pytest loads this file after the session start when the run begins above
+    # the checkout and names no test path.
+    snapshots, file_snapshots, names = request.session.stash.get(_STATE, None) or _workspace_state()
 
     yield
 
@@ -183,7 +187,7 @@ def _guard_against_shared_cache_pollution(request):
 
     if violations:
         raise AssertionError(
-            "Tests mutated the workspace — each test that exercises "
+            "Tests mutated the workspace. Each test that exercises "
             "writing code paths must redirect the relevant path "
             "to a tmp_path. Details:\n  - " + "\n  - ".join(violations)
         )
