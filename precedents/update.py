@@ -6,9 +6,12 @@ window for late-published older judgments, converts to Markdown, and
 commits each with 선고일자 as git date.
 
 Usage:
-    python -m precedents.update                  # Last 30 days
+    python -m precedents.update                  # Last 180 days
     python -m precedents.update --days 7         # Last 7 days
     python -m precedents.update --dry-run        # Report without writing
+
+The CLI prints one stats line. When ``errors`` is not 0, it then exits with
+status 1 (#103).
 """
 
 import argparse
@@ -333,5 +336,9 @@ if __name__ == "__main__":
     print(
         f"found={stats['found']} date_found={stats['date_found']} "
         f"id_window_found={stats['id_window_found']} committed={stats['committed']} "
-        f"no_result={stats['no_result']} errors={stats['errors']}"
+        f"no_result={stats['no_result']} errors={stats['errors']}",
+        flush=True,
     )
+    # #103: any failed candidate fails the run, including transient API failures.
+    if stats["errors"]:
+        raise SystemExit(f"Precedent update incomplete: errors={stats['errors']}")
