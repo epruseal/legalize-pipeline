@@ -566,6 +566,7 @@ def test_historical_backfill_requires_rebuild_before_writing(
     import laws.cache as law_cache
     import laws.converter as conv
     import laws.git_engine as law_git_engine
+    import laws.import_laws as law_import
     import laws.update as update_mod
     from laws.audit_history_vs_git import MissingHistoryMst
 
@@ -602,6 +603,7 @@ def test_historical_backfill_requires_rebuild_before_writing(
     monkeypatch.setattr(update_mod, "KR_DIR", kr_dir)
     monkeypatch.setattr(update_mod, "LAW_API_KEY", "test-key")
     monkeypatch.setattr(conv, "KR_DIR", kr_dir, raising=False)
+    monkeypatch.setattr(law_import, "KR_DIR", kr_dir)
     monkeypatch.setattr(law_git_engine, "LAW_REPO", repo)
     monkeypatch.setattr(law_cache, "CACHE_DIR", tmp_path / ".cache")
     monkeypatch.setattr(update_mod, "search_laws", lambda **kwargs: {"laws": [], "totalCnt": 0})

@@ -13,10 +13,11 @@ def _git(repo, *args):
     subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
 
 
-def _frontmatter(mst: str, prom: str, num: str, *, quoted: bool) -> str:
+def _frontmatter(mst: str, prom: str, num: str, *, quoted: bool, law_id: str = "") -> str:
     q = "'" if quoted else ""
     return (
         "---\n"
+        + (f"법령ID: '{law_id}'\n" if law_id else "") +
         f"법령MST: {mst}\n"
         f"공포일자: {q}{prom}{q}\n"
         f"공포번호: {q}{num}{q}\n"
@@ -26,18 +27,19 @@ def _frontmatter(mst: str, prom: str, num: str, *, quoted: bool) -> str:
 
 @pytest.fixture
 def law_repo(tmp_path, monkeypatch):
-    """A git repo standing in for legalize-kr, wired into laws.git_engine."""
+    """A git repo standing in for legalize-kr, wired into laws.git_engine and laws.import_laws."""
     repo = tmp_path / "legalize-kr"
     (repo / "kr" / "민법").mkdir(parents=True)
     _git(repo.parent, "init", "-q", "-b", "main", str(repo))
     _git(repo, "config", "user.name", "t")
     _git(repo, "config", "user.email", "t@t")
     monkeypatch.setattr(git_engine, "LAW_REPO", repo)
+    monkeypatch.setattr(import_laws, "KR_DIR", repo / "kr")
     return repo
 
 
-def _commit_version(repo, rel, mst, prom, num, *, quoted=False):
-    (repo / rel).write_text(_frontmatter(mst, prom, num, quoted=quoted), encoding="utf-8")
+def _commit_version(repo, rel, mst, prom, num, *, quoted=False, law_id=""):
+    (repo / rel).write_text(_frontmatter(mst, prom, num, quoted=quoted, law_id=law_id), encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", f"법령MST: {mst}")
 
@@ -66,8 +68,8 @@ def test_head_law_version_returns_none_for_unknown_path(law_repo):
 ])
 def test_backfill_guard_uses_date_number_and_serial(law_repo, head_num, candidate_date, num, mst, blocked):
     path = "kr/민법/법률.md"
-    _commit_version(law_repo, path, "300", "2024-01-15", head_num, quoted=True)
-    candidate = {"공포일자": candidate_date, "공포번호": num}
+    _commit_version(law_repo, path, "300", "2024-01-15", head_num, quoted=True, law_id="001234")
+    candidate = {"법령ID": "001234", "공포일자": candidate_date, "공포번호": num}
     if blocked:
         with pytest.raises(RebuildRequired, match=f"MST {mst} predates published MST 300"):
             require_monotonic_revision(path, candidate, mst)
