@@ -1,0 +1,264 @@
+"""Run the Git shell steps of the workflows with real Git and failed Git commands (#93).
+
+Each test reads the step script from the workflow YAML and runs it with ``bash -e``.
+GitHub Actions uses that command for a ``run`` step without ``shell`` on Linux.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tests.git_fault import FAILURES, git, new_repo, wrap_git
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+PUSH_WORKFLOWS = ["daily-admrule-update.yml", "daily-laws-update.yml",
+                  "daily-ordinance-update.yml", "daily-precedent-update.yml"]
+STALE_STEP = "Remove stale metadata.json and stats.json from precedent repo"
+# Exit status of bash for each failure action in FAILURES.
+FAILURE_STATUS = {"kill -KILL $$": "137", "kill -TERM $$": "143", "exit 128": "128"}
+assert sorted(FAILURE_STATUS) == sorted(action for action, _ in FAILURES)
+# A git log that prints one line and then fails must not push either.
+LOG_FAILURE_STATUS = {**FAILURE_STATUS, "echo 0123abc partial; exit 128": "128"}
+
+
+def load(name: str) -> dict:
+    return yaml.load((WORKFLOWS / name).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+
+def steps(name: str) -> list[dict]:
+    (job,) = load(name)["jobs"].values()
+    return job["steps"]
+
+
+def step_script(name: str, *, title: str | None = None, command: str | None = None) -> str:
+    """Return the run script of the one step with this name or command."""
+    (step,) = [s for s in steps(name)
+               if (title is not None and s.get("name") == title)
+               or (command is not None and command in s.get("run", ""))]
+    # The test runs `bash -e`, the command of a run step without `shell`.
+    assert "shell" not in step
+    return step["run"]
+
+
+def run_step(script: str, cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", "-e", "-c", script], cwd=cwd, capture_output=True, text=True)
+
+
+@pytest.fixture
+def identity(monkeypatch):
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "test@example.invalid")
+
+
+def clone_with_origin(tmp_path: Path) -> tuple[Path, Path]:
+    """Return a clone that tracks origin/main and its bare origin, both at one commit."""
+    seed = new_repo(tmp_path / "seed", commit="initial")
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(origin)], check=True)
+    work = tmp_path / "work"
+    subprocess.run(["git", "clone", "-q", str(origin), str(work)], check=True)
+    return work, origin
+
+
+def origin_tip(origin: Path) -> str:
+    return git(origin, "rev-parse", "refs/heads/main")
+
+
+# --- push step -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("workflow", PUSH_WORKFLOWS)
+def test_push_step_skips_without_new_commits(tmp_path, identity, workflow):
+    work, origin = clone_with_origin(tmp_path)
+    before = origin_tip(origin)
+    result = run_step(step_script(workflow, command="git push"), work)
+    assert result.returncode == 0, result.stderr
+    assert "No new commits to push" in result.stdout
+    assert origin_tip(origin) == before
+
+
+@pytest.mark.parametrize("workflow", PUSH_WORKFLOWS)
+def test_push_step_pushes_new_commits(tmp_path, identity, workflow):
+    work, origin = clone_with_origin(tmp_path)
+    git(work, "commit", "-q", "--allow-empty", "-m", "update")
+    result = run_step(step_script(workflow, command="git push"), work)
+    assert result.returncode == 0, result.stderr
+    assert "No new commits to push" not in result.stdout
+    assert origin_tip(origin) == git(work, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("action", LOG_FAILURE_STATUS)
+@pytest.mark.parametrize("workflow", PUSH_WORKFLOWS)
+def test_push_step_fails_when_git_log_fails(tmp_path, identity, monkeypatch, workflow, action):
+    # #93: before, an empty output from a failed `git log` read as "no new commits".
+    work, origin = clone_with_origin(tmp_path)
+    git(work, "commit", "-q", "--allow-empty", "-m", "update")
+    before = origin_tip(origin)
+    wrap_git(tmp_path, monkeypatch, '*" log origin/main..HEAD "*', action)
+    result = run_step(step_script(workflow, command="git push"), work)
+    assert result.returncode != 0
+    assert "No new commits to push" not in result.stdout
+    assert f"::error::Cannot list the commits to push: git log exited with status {LOG_FAILURE_STATUS[action]}" in result.stdout
+    assert origin_tip(origin) == before
+
+
+@pytest.mark.parametrize("workflow", PUSH_WORKFLOWS)
+def test_push_step_fails_on_a_damaged_remote_reference(tmp_path, identity, workflow):
+    work, origin = clone_with_origin(tmp_path)
+    git(work, "commit", "-q", "--allow-empty", "-m", "update")
+    before = origin_tip(origin)
+    git(work, "pack-refs", "--all")
+    (work / ".git" / "packed-refs").write_text("garbage\n")
+    result = run_step(step_script(workflow, command="git push"), work)
+    assert result.returncode != 0
+    assert "No new commits to push" not in result.stdout
+    assert "::error::Cannot list the commits to push: git log exited with status 128" in result.stdout
+    assert origin_tip(origin) == before
+
+
+# --- stale metadata step ---------------------------------------------------------------
+
+
+def precedent_repo(tmp_path: Path, *, tracked: bool, ignored: bool) -> Path:
+    repo = new_repo(tmp_path / "precedent-kr", commit="initial")
+    if ignored:
+        (repo / ".gitignore").write_text("metadata.json\nstats.json\n")
+        git(repo, "add", ".gitignore")
+    if tracked:
+        for name in ("metadata.json", "stats.json"):
+            (repo / name).write_text("{}\n")
+        git(repo, "add", "-f", "metadata.json", "stats.json")
+    if ignored or tracked:
+        git(repo, "commit", "-q", "-m", "fixture")
+    return repo
+
+
+def tracked(repo: Path) -> set[str]:
+    return set(git(repo, "ls-files").splitlines())
+
+
+def stale_script() -> str:
+    return step_script("daily-precedent-update.yml", title=STALE_STEP)
+
+
+def test_stale_step_removes_tracked_files(tmp_path, identity):
+    repo = precedent_repo(tmp_path, tracked=True, ignored=False)
+    before = git(repo, "rev-parse", "HEAD")
+    result = run_step(stale_script(), repo)
+    assert result.returncode == 0, result.stderr
+    assert git(repo, "rev-parse", "HEAD^") == before
+    assert tracked(repo) == {".gitignore"}
+    assert (repo / ".gitignore").read_text().splitlines() == ["metadata.json", "stats.json"]
+
+
+def test_stale_step_keeps_an_untracked_and_ignored_repository(tmp_path, identity):
+    repo = precedent_repo(tmp_path, tracked=False, ignored=True)
+    before = git(repo, "rev-parse", "HEAD")
+    result = run_step(stale_script(), repo)
+    assert result.returncode == 0, result.stderr
+    assert "metadata.json/stats.json already absent and gitignored" in result.stdout
+    assert git(repo, "rev-parse", "HEAD") == before
+
+
+def test_stale_step_ignores_untracked_files(tmp_path, identity):
+    repo = precedent_repo(tmp_path, tracked=False, ignored=False)
+    before = git(repo, "rev-parse", "HEAD")
+    result = run_step(stale_script(), repo)
+    assert result.returncode == 0, result.stderr
+    assert git(repo, "rev-parse", "HEAD^") == before
+    assert tracked(repo) == {".gitignore"}
+
+
+@pytest.mark.parametrize("action", FAILURE_STATUS)
+def test_stale_step_fails_when_ls_files_fails(tmp_path, identity, monkeypatch, action):
+    # #93: before, every `ls-files` failure read as "not tracked".
+    repo = precedent_repo(tmp_path, tracked=True, ignored=False)
+    before = git(repo, "rev-parse", "HEAD")
+    wrap_git(tmp_path, monkeypatch, '*" ls-files --error-unmatch "*', action)
+    result = run_step(stale_script(), repo)
+    assert result.returncode != 0
+    assert ("::error::Cannot read the Git index for metadata.json: "
+            f"git ls-files exited with status {FAILURE_STATUS[action]}") in result.stdout
+    assert git(repo, "rev-parse", "HEAD") == before
+    assert {"metadata.json", "stats.json"} <= tracked(repo)
+
+
+def test_stale_step_fails_on_a_damaged_index(tmp_path, identity):
+    # The files are tracked and also in .gitignore. Before #93, a failed ls-files made the
+    # step report "already absent and gitignored" and end with 0.
+    repo = precedent_repo(tmp_path, tracked=True, ignored=True)
+    before = git(repo, "rev-parse", "HEAD")
+    ignore = (repo / ".gitignore").read_text()
+    (repo / ".git" / "index").write_bytes(b"garbage")
+    result = run_step(stale_script(), repo)
+    assert result.returncode != 0
+    assert ("::error::Cannot read the Git index for metadata.json: "
+            "git ls-files exited with status 128") in result.stdout
+    assert "index file" in result.stdout  # Git's own message
+    assert "already absent" not in result.stdout
+    assert git(repo, "rev-parse", "HEAD") == before
+    assert (repo / ".gitignore").read_text() == ignore
+
+
+# --- manifest source -------------------------------------------------------------------
+
+
+def manifest_step() -> tuple[dict, dict]:
+    workflow = load("weekly-cache-release.yml")
+    (step,) = [s for s in workflow["jobs"]["release"]["steps"] if s.get("name") == "Generate manifest"]
+    assert "shell" not in step
+    return workflow["env"], step
+
+
+@pytest.mark.parametrize("law_repo", ["workflow", "elsewhere", "unset"])
+def test_manifest_records_the_law_checkout_head(tmp_path, monkeypatch, law_repo):
+    # #93: the manifest read legalize-kr from WORKSPACE_ROOT, which is not a repository.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    github_workspace = tmp_path / "workspace"
+    env, step = manifest_step()
+    values = {key: value.replace("${{ github.workspace }}", str(github_workspace))
+              for key, value in env.items() if "secrets." not in value}
+    workspace_root = Path(values["WORKSPACE_ROOT"])
+    # The workflow puts the law checkout at WORKSPACE_ROOT/legalize-kr.
+    assert Path(values["LEGALIZE_KR_REPO"]) == workspace_root / "legalize-kr"
+    default_law = new_repo(workspace_root / "legalize-kr", commit="default law")
+    law = default_law
+    if law_repo == "elsewhere":
+        law = new_repo(tmp_path / "other-law", commit="other law")
+        values["LEGALIZE_KR_REPO"] = str(law)
+    elif law_repo == "unset":
+        del values["LEGALIZE_KR_REPO"]
+    persistent = tmp_path / "persistent-cache"
+    (persistent / "detail").mkdir(parents=True)
+    (persistent / "detail" / "1.xml").write_text("x")
+    (workspace_root / ".cache").symlink_to(persistent)
+    (github_workspace / "staging").mkdir()
+    (github_workspace / "staging" / "cache-x.tar.zst.part000").write_text("part")
+    # The workflow venv: its `python` runs this Python. A wrapper keeps the venv of this
+    # Python. A symbolic link would run the base interpreter without the venv packages.
+    bin_dir = workspace_root / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    (bin_dir / "python").chmod(0o755)
+    (bin_dir / "activate").write_text(f'PATH="{bin_dir}:$PATH"\n')
+    pipeline = Path(__file__).resolve().parents[1]
+    assert step["working-directory"] == "${{ env.PIPELINE_REPO }}"
+    environment = {k: v for k, v in os.environ.items() if k != "LEGALIZE_KR_REPO"}
+    # The workflow checkout has no .env. A local .env must not set LEGALIZE_KR_REPO here.
+    # python-dotenv reads PYTHON_DOTENV_DISABLED from version 1.2.0.
+    environment.update(values, GITHUB_WORKSPACE=str(github_workspace), PYTHON_DOTENV_DISABLED="1")
+    result = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=pipeline, env=environment,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads((github_workspace / "staging" / "manifest.json").read_text())
+    head = git(law, "rev-parse", "HEAD")
+    assert manifest["source_commits"]["legalize-kr"] == head
+    if law_repo == "elsewhere":
+        assert head != git(default_law, "rev-parse", "HEAD")
+    assert f"| legalize-kr | `{head}` |" in (github_workspace / "staging" / "manifest.md").read_text()
