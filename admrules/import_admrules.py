@@ -15,8 +15,8 @@ from core.attachments import AttachmentCacheError, add_rendering_argument, apply
 from core.atomic_io import atomic_write_text
 from core.recovery import RecoveryStateError, defer_revision, pending
 from core.frontmatter import load_front_matter
-from core.git_engine import lost_documents
 from core.publication import PublicationReadError, source_tip
+from core.revision_guard import RevisionGuard
 
 from . import cache
 from .config import ADMRULE_REPO
@@ -95,12 +95,10 @@ def _sort_key(entry: dict) -> tuple[str, int, str]:
     return date, serial_key, entry.get("sort_path", entry["rel_path"])
 
 
-def _remove_stale_path(repo_dir: Path, rel_path: str) -> bool:
-    target = repo_dir / rel_path
-    if not target.exists():
-        return False
-    target.unlink()
-    return True
+def _document_key(fields: dict) -> tuple[str, tuple]:
+    """Return the identity and the version of a published document, with its source date."""
+    source = {**fields, "발령일자": fields.get("발령일자원문") or fields.get("발령일자", "")}
+    return admrule_identity(fields), _sort_key({"metadata": source, "rel_path": ""})[:2]
 
 
 def _frontmatter_from_markdown(path: Path) -> dict:
@@ -316,6 +314,7 @@ def import_from_cache(
         mismatch_count = 0
         shown = []
         latest_paths: dict[str, str] = _current_paths_by_identity(repo_dir)
+        guard = RevisionGuard(repo_dir, _document_key, commit=commit and bool(entries))
         for entry in entries:
             entry["markdown"] = (spool / f"{entry.pop('spool')}.md").read_bytes().decode("utf-8")
             try:
@@ -337,6 +336,9 @@ def import_from_cache(
                 if published(repo_dir, "admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]):
                     counters["skipped"] += 1
                     continue
+                if guard.blocks(entry["identity"], entry["serial"]):
+                    counters["errors"] += 1
+                    continue
                 if previous_path:
                     previous = _frontmatter_from_markdown(repo_dir / previous_path)
                     if admrule_identity(previous) != entry["identity"]:
@@ -346,24 +348,7 @@ def import_from_cache(
                         if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):
                             defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                         continue
-                if entry["repeal"]:
-                    previous_path = latest_paths.pop(entry["identity"], None)
-                    # Read the lost documents before the next line deletes one more file. A repeal does not
-                    # delete a newer revision, as in the order check above.
-                    lost = lost_documents(repo_dir, entry["identity"], admrule_identity) if commit else {}
-                    lost_paths = [path for path, fields in lost.items()
-                                  if _sort_key({"metadata": fields, "rel_path": path})[:2] <= _sort_key(entry)[:2]]
-                    deleted_path = previous_path if previous_path and _remove_stale_path(repo_dir, previous_path) else None
-                    if deleted_path or lost_paths:
-                        counters["deleted"] += 1
-                    if commit:
-                        date = format_date(metadata.get("발령일자", "")) or "2000-01-01"
-                        if commit_admrule_deletion(repo_dir, deleted_path, build_commit_msg(metadata), date,
-                                                   entry["serial"], skip_dedup=skip_dedup, lost_paths=lost_paths):
-                            counters["committed"] += 1
-                    continue
-
-                if original_publications is not None:
+                if original_publications is not None and not entry["repeal"]:
                     reset_path_registry()
                     reserve_publication_paths(repo_dir, original_publications)
                     owners = {path: identity for identity, path, _ in _current_documents(repo_dir)}
@@ -371,30 +356,40 @@ def import_from_cache(
                         if revision in (selected_serials or set()) and owners.get(path, identity) == identity:
                             reserve_path(path, identity)
                     rel_path = publication_path(metadata, verified_paths)
-                stale_paths = []
-                if previous_path and previous_path != rel_path and _remove_stale_path(repo_dir, previous_path):
-                    stale_paths.append(previous_path)
-                latest_paths[entry["identity"]] = rel_path
-                target = repo_dir / rel_path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_text(target, entry["markdown"])
-                counters["written"] += 1
-                if commit:
-                    date = format_date(metadata.get("발령일자", "")) or "2000-01-01"
-                    if commit_admrule(
-                        repo_dir,
-                        rel_path,
-                        build_commit_msg(metadata),
-                        date,
-                        entry["serial"],
-                        skip_dedup=skip_dedup,
-                        stale_paths=stale_paths,
-                    ):
-                        if original_publications is not None:
-                            actual = subprocess.check_output(["git", "-C", str(repo_dir), "show", "HEAD:" + rel_path])
-                            if actual != entry["markdown"].encode("utf-8"):
-                                raise RebuildRequired("Administrative rule rebuild required: committed body differs from rendered bytes")
-                        counters["committed"] += 1
+                with guard.revision(entry["identity"], _sort_key(entry)[:2], previous_path,
+                                    None if entry["repeal"] else rel_path) as stale_paths:
+                    if entry["repeal"]:
+                        latest_paths.pop(entry["identity"], None)
+                        if stale_paths:
+                            counters["deleted"] += 1
+                        if commit:
+                            date = format_date(metadata.get("발령일자", "")) or "2000-01-01"
+                            if commit_admrule_deletion(repo_dir, stale_paths, build_commit_msg(metadata), date,
+                                                       entry["serial"], skip_dedup=skip_dedup):
+                                counters["committed"] += 1
+                        continue
+
+                    latest_paths[entry["identity"]] = rel_path
+                    target = repo_dir / rel_path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_text(target, entry["markdown"])
+                    counters["written"] += 1
+                    if commit:
+                        date = format_date(metadata.get("발령일자", "")) or "2000-01-01"
+                        if commit_admrule(
+                            repo_dir,
+                            rel_path,
+                            build_commit_msg(metadata),
+                            date,
+                            entry["serial"],
+                            skip_dedup=skip_dedup,
+                            stale_paths=stale_paths,
+                        ):
+                            if original_publications is not None:
+                                actual = subprocess.check_output(["git", "-C", str(repo_dir), "show", "HEAD:" + rel_path])
+                                if actual != entry["markdown"].encode("utf-8"):
+                                    raise RebuildRequired("Administrative rule rebuild required: committed body differs from rendered bytes")
+                            counters["committed"] += 1
 
             except (RebuildRequired, RecoveryStateError, PublicationReadError):
                 raise

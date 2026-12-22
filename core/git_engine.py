@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 import datetime as dt
-import io
 import logging
 import os
 import re
@@ -62,51 +61,6 @@ def file_is_tracked(repo_dir: Path, file_path: Path) -> bool:
     except GitIndexError as exc:
         raise PublicationReadError(str(exc)) from exc
     return result.returncode == 0
-
-
-def _publication_output(repo_dir: Path, *args: str, stdin: bytes | None = None) -> bytes:
-    result = subprocess.run(["git", *args], cwd=repo_dir, input=stdin, capture_output=True)
-    if result.returncode:
-        from .publication import PublicationReadError
-        raise PublicationReadError(f"Cannot read publication HEAD: git {args[0]}{exit_status(result.returncode)}")
-    return result.stdout
-
-
-_LOST_BATCH = 500  # Number of documents in one read. This limits the memory when the work tree is empty.
-
-
-def lost_documents(repo_dir: Path, identity: str, identity_of: Callable[[dict], str]) -> dict[str, dict]:
-    """Return the path and the front matter of each document of ``identity`` that HEAD has and the work tree does not (#141).
-
-    A collector deletes a document before it commits the repeal. When that commit fails, the next repeal
-    does not see the document in the work tree, but it must still delete it from HEAD. A document that
-    only the index lost is still in the work tree, so it is not in the result.
-    Each call reads the repository, because each commit and each failure can change the result.
-    """
-    from .publication import PublicationReadError, document_fields, source_tip
-    repo_dir = Path(repo_dir)
-    documents: dict[str, dict] = {}
-    if not identity or not source_tip(repo_dir):
-        return documents
-    # Each record is ":<old mode> <new mode> <old blob> <new blob> D", then the path.
-    # Select the documents here. An inherited pathspec setting can change the result of a pattern.
-    output = _publication_output(repo_dir, "diff-index", "-z", "--no-renames", "--diff-filter=D", "HEAD").split(b"\0")
-    found = [(os.fsdecode(path), record.split()[2]) for record, path in zip(output[::2], output[1::2])]
-    found = [(path, blob) for path, blob in found
-             if os.path.basename(path) == "본문.md" and not os.path.lexists(repo_dir / path)]
-    for start in range(0, len(found), _LOST_BATCH):
-        batch = found[start:start + _LOST_BATCH]
-        blobs = io.BytesIO(_publication_output(repo_dir, "cat-file", "--batch",
-                                               stdin=b"".join(blob + b"\n" for _, blob in batch)))
-        for path, blob in batch:
-            header = blobs.readline().split()
-            if header[:2] != [blob, b"blob"]:
-                raise PublicationReadError("Cannot read publication HEAD: git cat-file gave no document")
-            fields = document_fields(blobs.read(int(header[2])), cached=False)
-            blobs.read(1)
-            if identity_of(fields) == identity:
-                documents[path] = fields
-    return documents
 
 
 def commit_exists(repo_dir: Path, grep_key: str) -> bool:

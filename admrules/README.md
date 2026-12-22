@@ -41,9 +41,14 @@ the ID is missing. Repeal codes `200404` and `200410` delete the latest file
 for that identity. `200407` (`폐지제정`) writes a replacement body.
 If the code is absent, the converter compares the exact names `폐지` and `타법폐지`.
 Earlier text remains in Git history.
-If the commit of a repeal fails in an import with `--limit`, run the same command again in the same checkout.
-The repeal then also deletes the files of that identity that `HEAD` has and the work tree does not.
-It does not delete a newer revision, and it does not commit other missing files.
+
+If the commit of a revision fails, the import puts its files and its index entries back.
+It then skips the later revisions of that identity, counts each one as an error, and logs its serial.
+Run the same command again in the same checkout to publish the skipped revisions.
+If the process was killed, the next import finds the files that `HEAD` has and the work tree does not.
+It deletes such a file from `HEAD` only with a revision of the same identity.
+It does not delete a newer revision, and it does not commit or restore other missing files.
+Commit your own changes to a document before an import. A published revision or a killed import overwrites them.
 A full rebuild with `--commit` cannot continue in that checkout. Start it again in a fresh Git repository.
 
 ## 발령일 동률 순서

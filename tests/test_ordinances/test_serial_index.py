@@ -49,7 +49,7 @@ def test_index_matches_history(tmp_path, case):
         (tmp_path / 'a').write_text('본문')
         assert engine.commit_ordinance(tmp_path, 'a', marker + '1\n' + key, '2026-01-01', '1', '101', index=index)
     if case == 'repeal':
-        assert engine.commit_ordinance_deletion(tmp_path, None, marker + '1\n' + key, '2026-01-01', '101', index=index, preserve_message=True)
+        assert engine.commit_ordinance_deletion(tmp_path, [], marker + '1\n' + key, '2026-01-01', '101', index=index, preserve_message=True)
     expected = not git.commit_exists(tmp_path, key)
     if case == 'race':
         expected = False
@@ -66,7 +66,7 @@ def test_index_matches_history(tmp_path, case):
         return original(args, **kwargs)
 
     with patch.object(subprocess, 'check_output', read), patch.object(git, 'commit_exists', wraps=git.commit_exists) as grep:
-        result = engine.commit_ordinance_deletion(tmp_path, None, key, '2026-01-01', serial, index=index)
+        result = engine.commit_ordinance_deletion(tmp_path, [], key, '2026-01-01', serial, index=index)
         assert grep.called == (not expected)
     assert result == expected
     if case == 'race':
@@ -136,7 +136,7 @@ def test_history_visibility(tmp_path, monkeypatch, change, repeal):
     assert expected == (change == 'probe_error')
     with patch.object(git, 'commit_exists', wraps=git.commit_exists) as grep:
         if repeal:
-            actual = engine.commit_ordinance_deletion(linked, None, key, '2026-01-01', '302', index=index)
+            actual = engine.commit_ordinance_deletion(linked, [], key, '2026-01-01', '302', index=index)
         else:
             (linked / 'body').write_text('본문')
             actual = engine.commit_ordinance(linked, 'body', key, '2026-01-01', '1', '302', index=index)

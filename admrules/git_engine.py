@@ -28,16 +28,13 @@ def commit_admrule(
 
 def commit_admrule_deletion(
     repo_dir: Path,
-    file_path: str | None,
+    file_paths: list[str],
     message: str,
     date: str,
     serial_no: str,
     *,
     skip_dedup: bool = False,
-    lost_paths: list[str] | None = None,
 ) -> bool:
-    """Commit a repeal, with the deletion of its document and of ``lost_paths`` (see ``lost_documents``)."""
-    paths = [Path(path) for path in (file_path, *(lost_paths or [])) if path]
     key = None
     if not skip_dedup:
         from core.publication import published
@@ -47,12 +44,12 @@ def commit_admrule_deletion(
             return False
     return commit_with_historical_date(
         repo_dir,
-        paths,
+        [Path(path) for path in file_paths],
         message,
         date,
         author=BOT_AUTHOR,
         dedup_grep_key=key,
-        allow_empty=not paths,
+        allow_empty=not file_paths,
     )
 
 

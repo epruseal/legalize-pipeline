@@ -182,7 +182,7 @@ def test_import_from_cache_commits_repeal_without_cached_predecessor(tmp_path, m
 
     assert counters["deleted"] == 0
     assert counters["committed"] == 1
-    assert commits == [(None, "12345")]
+    assert commits == [([], "12345")]
 
 
 def test_import_from_cache_deduplicates_legacy_id_and_history_serial(tmp_path, monkeypatch):
