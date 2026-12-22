@@ -163,12 +163,21 @@ def commit_with_historical_date(
         logger.info("Commit already exists for %s, skipping", dedup_grep_key)
         return False
 
-    if not rel_paths and allow_empty:
+    if not rel_paths and not allow_empty:
+        # The path commit below without a path commits the full index.
+        logger.info("No paths to commit, skipping")
+        return False
+
+    if not rel_paths:
         env = historical_commit_env(date, author=author)
         _run_git(
             "commit",
             *(["--cleanup=verbatim"] if preserve_message else []),
             "--allow-empty",
+            # Commit the tree of HEAD. Without --only, Git commits the index: files that the index lost
+            # are deleted, and changes that are staged for another document are added (#141).
+            # The index stays as it is: this does not restore the lost files.
+            "--only",
             "-m",
             message,
             "--author",
