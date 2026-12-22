@@ -1,7 +1,10 @@
 """A source that reissues the rule ID of one serial (#116)."""
 
+import gc
 import json
 import logging
+import re
+import weakref
 from datetime import date, timedelta
 from types import SimpleNamespace
 
@@ -9,7 +12,7 @@ import pytest
 import requests
 
 from admrules import api_client, cache, identity_reissue, source_run, update
-from admrules.converter import xml_to_markdown
+from admrules.converter import get_admrule_path, xml_to_markdown
 from admrules.import_admrules import build_commit_msg, import_from_cache, metadata_from_raw, verify_original
 from admrules.snapshot import RebuildRequired
 from core import http, publication, quota_budget
@@ -28,6 +31,18 @@ def detail(serial, **kwargs) -> bytes:
 
 def reissue(raw: bytes, identity: str = NEW) -> bytes:
     return raw.replace(f'<행정규칙ID>{OLD}</행정규칙ID>'.encode(), f'<행정규칙ID>{identity}</행정규칙ID>'.encode())
+
+
+def xml(raw: bytes, **fields) -> bytes:
+    """Replace the value of single elements."""
+    for tag, value in fields.items():
+        raw, count = re.subn(f'<{tag}>.*?</{tag}>'.encode(), f'<{tag}>{value}</{tag}>'.encode(), raw)
+        assert count == 1, tag
+    return raw
+
+
+def base_path(raw):
+    return get_admrule_path(metadata_from_raw(raw), registry={})
 
 
 def commit_body(repo, path, raw):
@@ -56,8 +71,8 @@ def reissued(tmp_path, monkeypatch):
     suffix.unlink()
     commit_body(repo, base, reissue(first))
     case = SimpleNamespace(repo=repo, base=base, first=first, response=reissue(first), calls=[],
-                           current=source_row('1', 행정규칙ID=NEW), tmp=tmp_path)
-    monkeypatch.setattr(update, 'fetch_all_current', lambda **kwargs: [case.current])
+                           current=source_row('1', 행정규칙ID=NEW), tmp=tmp_path, responses={}, rows=[])
+    monkeypatch.setattr(update, 'fetch_all_current', lambda **kwargs: [case.current, *case.rows])
     monkeypatch.setattr(api_client, 'LAW_API_KEY', 'mock')
     monkeypatch.setattr(api_client._throttle, 'wait', lambda: None)
     monkeypatch.setattr(http.time, 'sleep', lambda _: None)
@@ -66,7 +81,7 @@ def reissued(tmp_path, monkeypatch):
         case.calls.append(params['ID'])
         response = requests.Response()
         response.status_code = 200
-        response._content = case.response
+        response._content = case.responses.get(params['ID'], case.response)
         return response
 
     monkeypatch.setattr(http.requests, 'get', request)
@@ -105,7 +120,7 @@ def test_rule_a_accepts_source_id(reissued, caplog):
     receipts = list((cache.CACHE_DIR / 'source-evidence').glob('*/1.json'))
     assert len(receipts) == 1
     receipt = json.loads(receipts[0].read_bytes())
-    assert receipt['identity'] == OLD and receipt['path'] == reissued.base.relative_to(reissued.repo).as_posix()
+    assert receipt['identity'] == NEW and receipt['path'] == reissued.base.relative_to(reissued.repo).as_posix()
     assert f'serial=1 canonical={NEW} previous={OLD}' in caplog.text
     publication._SESSION_RECORDS.clear()
     assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
@@ -130,11 +145,12 @@ def test_rule_a_reads_unmarked_bodies(reissued):
         update.run(repo=reissued.repo, commit=True)
 
 
-@pytest.mark.parametrize('change', [
-    {'name': '다른 규정'}, {'issue': '20240202'},
-])
-def test_rule_a_rejects_other_edition_from_source(reissued, change):
-    reissued.response = reissue(detail('1', **{'issue': '20240101', **change}))
+FIELDS = {'행정규칙명': '다른 규정', '소관부처코드': '1320001', '발령번호': '2024-2', '발령일자': '20240202'}
+
+
+@pytest.mark.parametrize('field', FIELDS)
+def test_rule_a_rejects_other_edition_from_source(reissued, field):
+    reissued.response = xml(reissued.response, **{field: FIELDS[field]})
     head = git(reissued.repo, 'rev-parse', 'HEAD')
     with pytest.raises(RebuildRequired, match='Invalid source detail'):
         update.run(repo=reissued.repo, commit=True)
@@ -151,14 +167,145 @@ def test_rule_a_rejects_third_id(reissued):
     assert git(reissued.repo, 'rev-parse', 'HEAD') == head
 
 
-def test_source_returning_to_old_id_keeps_head(reissued):
-    """Out of scope: HEAD still holds the canonical body of the other ID, so the run stops."""
+def test_selected_return_to_old_id_keeps_head(reissued):
+    """Out of scope (#123): HEAD still holds the body of the other ID, so the run stops."""
     reissued.response = reissued.first
     reissued.current = source_row('1', 행정규칙ID=OLD)
     head = git(reissued.repo, 'rev-parse', 'HEAD')
     with pytest.raises(RebuildRequired):
         update.run(repo=reissued.repo, commit=True)
     assert git(reissued.repo, 'rev-parse', 'HEAD') == head
+
+
+def publish_revision_two(case, **kwargs):
+    """Publish serial 2 as the current revision of NEW. Serial 1 is then not selected."""
+    second = xml(reissue(detail('2', issue='20240601', **kwargs)), 발령번호='2024-9')
+    commit_body(case.repo, case.repo / base_path(second), second)
+    cache.put_detail('2', second)
+    case.responses['2'] = second
+    case.current = source_row('2', 행정규칙ID=NEW)
+    return second
+
+
+def test_nonselected_return_to_old_id_passes(reissued, caplog):
+    """The source ID is canonical in both directions. HEAD has no body of this serial."""
+    publish_revision_two(reissued)
+    reissued.response = xml(reissued.first, 현행여부='N')
+    head = git(reissued.repo, 'rev-parse', 'HEAD')
+    with caplog.at_level(logging.INFO, logger='admrules.identity_reissue'):
+        assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
+    assert f'serial=1 canonical={OLD} previous={NEW}' in caplog.text
+    assert git(reissued.repo, 'rev-parse', 'HEAD') == head
+
+
+def test_reselected_revision_returns_to_its_vacant_path(reissued):
+    """The previous ID owns no path, so it does not block the path of the canonical ID."""
+    second = publish_revision_two(reissued, name='새 이름')
+    reissued.base.unlink()
+    git(reissued.repo, 'add', '-A')
+    git(reissued.repo, 'commit', '-q', '--amend', '--no-edit')
+    reissued.responses['2'] = xml(second, 현행여부='N')
+    reissued.current = source_row('1', 행정규칙ID=NEW)
+    assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
+    assert list(reissued.repo.rglob('본문.md')) == [reissued.base]
+    assert reissued.base.read_bytes() == xml_to_markdown(reissued.response).encode()
+
+
+@pytest.fixture
+def single(reissued):
+    """Each ID has one original. The cache already has the body with the new ID."""
+    repo = reissued.tmp / 'single'
+    init_repo(repo)
+    base = repo / base_path(reissued.first)
+    commit_body(repo, base, reissued.first)
+    commit_body(repo, base, reissue(reissued.first))
+    cache.put_detail('1', reissue(reissued.first))
+    reissued.repo, reissued.base = repo, base
+    state = publication.publication_state(repo)
+    assert len(state.originals[OLD, '1']) == len(state.originals[NEW, '1']) == 1
+    return reissued
+
+
+@pytest.mark.parametrize('selected', [True, False])
+@pytest.mark.parametrize('change', [None, {'행정규칙ID': '789'}, {'발령번호': '2024-77'}])
+def test_single_originals_need_a_live_response(single, selected, change):
+    """The cached detail is not sufficient. This run must request the source detail."""
+    if not selected:
+        publish_revision_two(single)
+        single.response = xml(single.response, 현행여부='N')
+        cache.put_detail('1', single.response)
+    single.response = xml(single.response, **(change or {}))
+    head = git(single.repo, 'rev-parse', 'HEAD')
+    if change is None:
+        assert update.run(repo=single.repo, commit=True)['errors'] == 0
+        assert len(list((cache.CACHE_DIR / 'source-evidence').glob('*/1.json'))) == 1
+    else:
+        with pytest.raises(RebuildRequired, match='Invalid source detail'):
+            update.run(repo=single.repo, commit=True)
+    assert single.calls.count('1') == 1
+    assert git(single.repo, 'rev-parse', 'HEAD') == head
+
+
+def test_single_originals_compare_the_original_bytes(single):
+    single.response = single.response.replace('본문 1'.encode(), '바뀐 본문'.encode())
+    head = git(single.repo, 'rev-parse', 'HEAD')
+    with pytest.raises(RebuildRequired, match='original publication body differs: count=1 serials=1'):
+        update.run(repo=single.repo, commit=True)
+    assert git(single.repo, 'rev-parse', 'HEAD') == head
+
+
+def test_malformed_exception_list_stops_the_run(single):
+    (single.tmp / 'exceptions.yaml').write_text('entries: 3\n')
+    identity_reissue.load_exceptions.cache_clear()
+    with pytest.raises(identity_reissue.IdentityReissueSchemaError):
+        update.run(repo=single.repo, commit=True)
+
+
+def test_both_ids_have_two_originals(reissued):
+    """Rule A does not depend on the number of originals of each ID."""
+    commit_body(reissued.repo, reissued.base, xml(reissued.response, 현행여부='N'))
+    commit_body(reissued.repo, reissued.base, reissued.response)
+    state = publication.publication_state(reissued.repo)
+    assert len(state.originals[OLD, '1']) == len(state.originals[NEW, '1']) == 2
+    head = git(reissued.repo, 'rev-parse', 'HEAD')
+    assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
+    assert git(reissued.repo, 'rev-parse', 'HEAD') == head
+
+
+def test_receipt_uses_the_path_of_the_canonical_id(reissued):
+    """Another rule owns the base path. The receipt names the published suffix path."""
+    owner = xml(detail('9', issue='20230101'), 행정규칙ID='555', 발령번호='2023-7')
+    repo = reissued.tmp / 'suffix'
+    init_repo(repo)
+    base = base_path(reissued.first)
+    first = get_admrule_path(metadata_from_raw(reissued.first), registry={base: '555'})
+    second = get_admrule_path(metadata_from_raw(reissued.first), registry={base: '555', first: '555'})
+    assert len({base, first, second}) == 3
+    commit_body(repo, repo / base, owner)
+    commit_body(repo, repo / second, reissued.first)
+    (repo / second).unlink()
+    commit_body(repo, repo / first, reissued.first)
+    commit_body(repo, repo / first, reissued.response)
+    cache.put_detail('9', owner)
+    reissued.responses['9'] = owner
+    reissued.rows = [source_row('9', 행정규칙ID='555')]
+    assert update.run(repo=repo, commit=True)['errors'] == 0
+    receipt = json.loads(next((cache.CACHE_DIR / 'source-evidence').glob('*/1.json')).read_bytes())
+    assert (receipt['identity'], receipt['path']) == (NEW, first)
+
+
+def test_source_run_does_not_keep_the_publication_state(reissued):
+    class Tracked(dict):
+        """A plain dict cannot have a weak reference."""
+
+    state = publication._publications(str(reissued.repo), publication.source_tip(reissued.repo))
+    state.fields, state.originals = Tracked(state.fields), Tracked(state.originals)
+    references = [weakref.ref(state), weakref.ref(state.fields), weakref.ref(state.originals)]
+    run = source_run.SourceRun(state, reissued.repo)
+    assert run.reissued
+    del state
+    gc.collect()
+    assert [reference() for reference in references] == [None] * 3
 
 
 def publish_other_edition(case):
@@ -177,8 +324,19 @@ def test_edition_needs_all_four_fields(reissued):
         '금융감독원 규정', '1320000', '2024-1', '2024-01-01')
 
 
-def test_rule_a_rejects_published_editions_that_differ(reissued):
-    publish_other_edition(reissued)
+@pytest.mark.parametrize('dates', [('19650101', '19680101'), ('19650101', '19700101'), ('20240230', '20240231')])
+def test_edition_separates_corrected_issue_dates(dates):
+    """The renderer writes 1970-01-01 for each of these dates."""
+    bodies = [xml_to_markdown(detail('1', issue=value)).encode() for value in dates]
+    assert all('발령일자: 1970-01-01'.encode() in body for body in bodies)
+    first, second = map(identity_reissue.edition, bodies)
+    assert first and second and first != second
+
+
+@pytest.mark.parametrize('field', FIELDS)
+def test_rule_a_rejects_published_editions_that_differ(reissued, field):
+    reissued.response = xml(reissued.response, **{field: FIELDS[field]})
+    commit_body(reissued.repo, reissued.base, reissued.response)
     with pytest.raises(RebuildRequired, match='Ambiguous source identity'):
         update.run(repo=reissued.repo, commit=True)
     assert reissued.calls == []
@@ -212,28 +370,36 @@ def overwritten(tmp_path, reissued):
     return reissued
 
 
-def test_rule_b_overwritten_serial(overwritten):
+def test_rule_b_overwritten_serial(overwritten, caplog):
     head = git(overwritten.repo, 'rev-parse', 'HEAD')
     with pytest.raises(RebuildRequired, match='Ambiguous source identity'):
         update.run(repo=overwritten.repo, commit=True)
     write_exception(overwritten)
     publication._SESSION_RECORDS.clear()
-    assert update.run(repo=overwritten.repo, commit=True)['errors'] == 0
+    with caplog.at_level(logging.INFO, logger='admrules.identity_reissue'):
+        assert update.run(repo=overwritten.repo, commit=True)['errors'] == 0
+    assert f'serial=1 canonical={NEW} previous={OLD}' in caplog.text
+    receipts = list((cache.CACHE_DIR / 'source-evidence').glob('*/1.json'))
+    assert [json.loads(receipt.read_bytes())['identity'] for receipt in receipts] == [NEW]
     assert git(overwritten.repo, 'rev-parse', 'HEAD') == head
     assert overwritten.calls == ['1']
     assert [p.relative_to(overwritten.repo) for p in overwritten.repo.rglob('본문.md')] == [
         overwritten.base.relative_to(overwritten.repo)]
 
 
-@pytest.mark.parametrize('kind', ['expired', 'identities', 'serial'])
-def test_rule_b_rejects_unmatched_entry(reissued, kind):
+@pytest.mark.parametrize('entry', [
+    {'expires': date.today().isoformat()}, {'serial': '2'}, {'identities': (OLD, '789')},
+    {'identities': (OLD, NEW, '789')},
+])
+def test_rule_b_rejects_unmatched_entry(reissued, entry):
     publish_other_edition(reissued)
-    if kind == 'expired':
-        write_exception(reissued, expires=date.today().isoformat())
-    elif kind == 'identities':
-        write_exception(reissued, identities=(OLD, '789'))
-    else:
-        write_exception(reissued, serial='2')
+    write_exception(reissued, **entry)
+    with pytest.raises(RebuildRequired, match='Ambiguous source identity'):
+        update.run(repo=reissued.repo, commit=True)
+
+
+def test_unmatched_entry_does_not_fall_back_to_rule_a(reissued):
+    write_exception(reissued, identities=(OLD, '789'))
     with pytest.raises(RebuildRequired, match='Ambiguous source identity'):
         update.run(repo=reissued.repo, commit=True)
 
@@ -241,56 +407,108 @@ def test_rule_b_rejects_unmatched_entry(reissued, kind):
 def test_rule_b_rejects_source_id_outside_list(reissued):
     publish_other_edition(reissued)
     write_exception(reissued)
-    reissued.response = reissue(reissued.response, '789')
+    reissued.response = xml(reissued.response, 행정규칙ID='789')
     reissued.current = source_row('1', 행정규칙ID='789')
     head = git(reissued.repo, 'rev-parse', 'HEAD')
-    with pytest.raises(RuntimeError, match='Invalid source detail|identity mismatch'):
+    with pytest.raises(RebuildRequired, match='Invalid source detail: 789/1'):
         update.run(repo=reissued.repo, commit=True)
     assert git(reissued.repo, 'rev-parse', 'HEAD') == head
 
 
 def test_repeal_evidence_is_not_a_reissue(reissued):
-    state = publication.publication_state(reissued.repo)
-    evidence = {'1': {('admrules', OLD), ('admrules_repeal', NEW)}}
-    assert identity_reissue.reissued_identities(reissued.repo, state.originals, state.fields, evidence, '1') is None
+    """The history also has a marked deletion of the old ID."""
+    repo = reissued.tmp / 'repeal'
+    init_repo(repo)
+    base = repo / base_path(reissued.first)
+    suffix = base.parents[1] / f'{base.parent.name}_1' / '본문.md'
+    commit_body(repo, suffix, reissued.first)
+    suffix.unlink()
+    commit_body(repo, base, reissued.first)
+    base.unlink()
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', build_commit_msg(metadata_from_raw(reissued.first)))
+    commit_body(repo, base, reissued.response)
+    evidence = publication.revision_evidence(publication.publication_state(repo))['1']
+    assert evidence == {('admrules', OLD), ('admrules', NEW), ('admrules_repeal', OLD)}
+    head = git(repo, 'rev-parse', 'HEAD')
+    with pytest.raises(RebuildRequired, match='Ambiguous source identity'):
+        update.run(repo=repo, commit=True)
+    assert git(repo, 'rev-parse', 'HEAD') == head and reissued.calls == []
 
 
-def entry_for(case, raw, path=None):
-    return {'serial': '1', 'identity': metadata_from_raw(raw)['행정규칙ID'], 'repeal': False,
-            'rel_path': path or case.base.relative_to(case.repo).as_posix(),
-            'markdown': xml_to_markdown(raw)}
+def test_id_without_an_original_is_not_a_reissue(reissued):
+    git(reissued.repo, 'commit', '-q', '--amend', '-m', '현행 스냅샷: 표식 없음')
+    publication._SESSION_RECORDS.clear()
+    with pytest.raises(RebuildRequired, match='Ambiguous source identity'):
+        update.run(repo=reissued.repo, commit=True)
 
 
-def test_verify_original_uses_canonical_publication(reissued):
+def test_verify_original_needs_the_settled_id(reissued):
+    """Without a source detail of this run, two IDs for one serial stay a conflict."""
     state = publication.publication_state(reissued.repo)
     evidence = publication.revision_evidence(state)
-    verify_original(reissued.repo, entry_for(reissued, reissued.response), state.originals, evidence)
-    changed = reissue(detail('1', issue='20240101')).replace('본문 1'.encode(), '바뀐 본문'.encode())
-    with pytest.raises(RebuildRequired, match='original publication body differs'):
-        verify_original(reissued.repo, entry_for(reissued, changed), state.originals, evidence, selected=True)
+    entry = {'serial': '1', 'identity': NEW, 'repeal': False, 'markdown': xml_to_markdown(reissued.response),
+             'rel_path': reissued.base.relative_to(reissued.repo).as_posix()}
     with pytest.raises(RebuildRequired, match='published serial identity changed'):
-        verify_original(reissued.repo, entry_for(reissued, reissue(reissued.first, '789')),
-                        state.originals, evidence)
+        verify_original(reissued.repo, entry, state.originals, evidence)
+    run = source_run.SourceRun(state, reissued.repo)
+    token = source_run.active.set(run)
+    try:
+        with pytest.raises(RebuildRequired, match='published serial identity changed'):
+            verify_original(reissued.repo, entry, state.originals, evidence)
+        run.capture('1', reissued.response)
+        verify_original(reissued.repo, entry, state.originals, evidence)
+        with pytest.raises(RebuildRequired, match='published serial identity changed'):
+            verify_original(reissued.repo, {**entry, 'identity': OLD}, state.originals, evidence)
+        changed = {**entry, 'markdown': entry['markdown'].replace('본문 1', '바뀐 본문')}
+        with pytest.raises(RebuildRequired, match='original publication body differs'):
+            verify_original(reissued.repo, changed, state.originals, evidence, selected=True)
+    finally:
+        source_run.active.reset(token)
+
+
+LINK = 'https://github.com/example/repo/issues/1#issuecomment-1'
+ENTRY = {'serial': '"1"', 'identities': '["1", "2"]', 'reason': 'r', 'approval': f'"{LINK}"',
+         'expires_on': '"2030-01-01"'}
+
+
+def entry_yaml(**change):
+    return '  - {' + ', '.join(f'{key}: {value}' for key, value in {**ENTRY, **change}.items()) + '}\n'
 
 
 @pytest.mark.parametrize('body,error', [
     ('entries:\n  - serial: "1"\n', 'exactly the fields'),
-    ('entries:\n  - {serial: "x", identities: ["1", "2"], reason: r, approval: "https://github.com/a", '
-     'expires_on: "2030-01-01"}\n', 'digits only'),
-    ('entries:\n  - {serial: "1", identities: ["1"], reason: r, approval: "https://github.com/a", '
-     'expires_on: "2030-01-01"}\n', 'two or more'),
-    ('entries:\n  - {serial: "1", identities: ["1", "2"], reason: r, approval: "none", '
-     'expires_on: "2030-01-01"}\n', 'approval'),
-    ('entries:\n  - {serial: "1", identities: ["1", "2"], reason: r, approval: "https://github.com/a", '
-     'expires_on: "2030-13-01"}\n', 'ISO date'),
-    ('entries:\n' + '  - {serial: "1", identities: ["1", "2"], reason: r, approval: "https://github.com/a", '
-     'expires_on: "2030-01-01"}\n' * 2, 'duplicate'),
+    ('entries:\n' + entry_yaml(note='x'), 'exactly the fields'),
+    ('entries:\n' + entry_yaml(serial='"x"'), 'digits only'),
+    ('entries:\n' + entry_yaml(serial='1'), "field 'serial'"),
+    ('entries:\n' + entry_yaml(reason='" "'), "field 'reason'"),
+    ('entries:\n' + entry_yaml(identities='["1"]'), 'two or more'),
+    ('entries:\n' + entry_yaml(identities='["1", "1"]'), 'two or more'),
+    ('entries:\n' + entry_yaml(identities='["1", 2]'), 'two or more'),
+    ('entries:\n' + entry_yaml(identities='"12"'), 'two or more'),
+    ('entries:\n' + entry_yaml(approval='"none"'), 'approval'),
+    ('entries:\n' + entry_yaml(approval='"https://github.com/"'), 'approval'),
+    ('entries:\n' + entry_yaml(approval='"https://github.com/example/repo/issues/1"'), 'approval'),
+    ('entries:\n' + entry_yaml(expires_on='"2030-13-01"'), 'YYYY-MM-DD'),
+    ('entries:\n' + entry_yaml(expires_on='"20300101"'), 'YYYY-MM-DD'),
+    ('entries:\n' + entry_yaml(expires_on='2030-01-01'), "field 'expires_on'"),
+    ('entries:\n' + entry_yaml() * 2, 'duplicate serial'),
+    ('entries:\n' + entry_yaml().replace('}', ', expires_on: "2099-01-01"}'), 'repeated mapping key'),
+    ('entries: [\n', 'failed to parse'),
+    ('entries:\n', 'top-level'),
+    ('entry: []\n', 'top-level'),
 ])
 def test_exception_schema(tmp_path, body, error):
     path = tmp_path / 'bad.yaml'
     path.write_text(body, encoding='utf-8')
     with pytest.raises(identity_reissue.IdentityReissueSchemaError, match=error):
         identity_reissue.load_exceptions.__wrapped__(path)
+
+
+def test_exception_schema_accepts_a_complete_entry(tmp_path):
+    path = tmp_path / 'good.yaml'
+    path.write_text('entries:\n' + entry_yaml(), encoding='utf-8')
+    assert set(identity_reissue.load_exceptions.__wrapped__(path)) == {'1'}
 
 
 def test_shipped_exception_list():
@@ -300,3 +518,5 @@ def test_shipped_exception_list():
     entry = entries['1021011000']
     assert entry['identities'] == frozenset({'102101', '2119111'})
     assert entry['approval'].endswith('issues/116#issuecomment-7933830858')
+    assert identity_reissue.exception_entry('1021011000', date(2027, 3, 21)) == entry
+    assert identity_reissue.exception_entry('1021011000', date(2027, 3, 22)) is None

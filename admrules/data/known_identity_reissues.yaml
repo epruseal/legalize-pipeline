@@ -10,7 +10,7 @@
 #   serial: str            - 행정규칙일련번호 as string
 #   identities: list[str]  - the exact set of published 행정규칙ID values
 #   reason: str            - free-form classification
-#   approval: str          - link to the user decision comment
+#   approval: str          - GitHub link to the user decision issue comment
 #   expires_on: str        - "YYYY-MM-DD" ISO date; the entry is ignored from that day
 #
 # Loader: admrules/identity_reissue.py
