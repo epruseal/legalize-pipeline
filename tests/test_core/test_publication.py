@@ -1,5 +1,6 @@
 """Check actual publications instead of message-only revision markers."""
 import errno
+import gc
 import os
 import signal
 import subprocess
@@ -411,12 +412,18 @@ def interrupt_read():
 
     SIGALRM stands in for Ctrl-C, so only this process gets it. The timer starts in the read call. A slow
     start of the process thus cannot move the interrupt to a point before the read (#114).
+
+    In CPython 3.12 and later, a signal that stops a blocked read first runs a due garbage collection. If
+    the collection deletes a ``Popen`` of an earlier test, the handler runs in ``Popen.__del__``, and
+    Python drops the interrupt. The fixture thus keeps the collector off and collects the garbage before
+    the timer starts (#138).
     """
     def setup(process):
         stdout = process.stdout
 
         def armed(read):
             def call(*args):
+                gc.collect()
                 signal.setitimer(signal.ITIMER_REAL, 0.2)
                 return read(*args)
             return call
@@ -431,10 +438,14 @@ def interrupt_read():
         raise setup.interrupt
 
     setup.interrupt = KeyboardInterrupt()
+    collecting = gc.isenabled()
+    gc.disable()
     previous = signal.signal(signal.SIGALRM, handler)
     yield setup
     signal.setitimer(signal.ITIMER_REAL, 0)
     signal.signal(signal.SIGALRM, previous)
+    if collecting:
+        gc.enable()
 
 
 def pipes_closed(process):
