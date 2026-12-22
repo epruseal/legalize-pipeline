@@ -95,7 +95,13 @@ jobs:
         if: ${{ inputs.limit == '' }}
         working-directory: ${{ env.ADMRULE_KR_REPO }}
         run: |
-          if [ -n "$(git log origin/main..HEAD --oneline)" ]; then
+          # A failed git log prints nothing. Do not read that as "no new commits".
+          commits=$(git log origin/main..HEAD --oneline) || {
+            status=$?
+            echo "::error::Cannot list the commits to push: git log exited with status $status"
+            exit 1
+          }
+          if [ -n "$commits" ]; then
             for attempt in 1 2 3; do
               git push && exit 0
               if [ "$attempt" = 3 ]; then

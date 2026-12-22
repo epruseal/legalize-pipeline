@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from cache.pack import collect_files, git_head
+from cache.pack import collect_files, collect_source_commits, git_head
 from core.publication import PublicationReadError
 from tests.git_fault import FAILURES, damage_head_ref, git, new_repo, wrap_git
 
@@ -79,3 +79,26 @@ def test_git_head_refuses_a_signal_on_an_unborn_head_too(tmp_path: Path, monkeyp
     wrap_git(tmp_path, monkeypatch, '*" rev-parse HEAD "*', action)
     with pytest.raises(RuntimeError, match=rf"^Cannot read the HEAD commit of repo: git rev-parse {status}$"):
         git_head(repo)
+
+
+def test_collect_source_commits_reads_legalize_kr_from_the_law_checkout(tmp_path: Path, monkeypatch):
+    # #93: legalize-kr came from the parent of the cache root, not from the law checkout.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    workspace = new_repo(tmp_path / "workspace", commit="workspace")
+    (workspace / ".cache").mkdir()
+    law = new_repo(tmp_path / "law", commit="law")
+    commits = collect_source_commits(workspace / ".cache", law)
+    assert commits["legalize-kr"] == git(law, "rev-parse", "HEAD")
+    assert commits["legalize-kr"] != git(workspace, "rev-parse", "HEAD")
+    assert collect_source_commits(workspace / ".cache", tmp_path / "missing")["legalize-kr"] is None
+
+
+@pytest.mark.parametrize("action,status", FAILURES)
+def test_collect_source_commits_refuses_a_failed_law_head_read(tmp_path: Path, monkeypatch, action, status):
+    # Only the law checkout fails, so the error cannot come from the pipeline HEAD read.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    (tmp_path / "workspace" / ".cache").mkdir(parents=True)
+    law = new_repo(tmp_path / "law", commit="law")
+    wrap_git(tmp_path, monkeypatch, f'*" -C {law} rev-parse HEAD "*', action)
+    with pytest.raises(RuntimeError, match=rf"^Cannot read the HEAD commit of law: git rev-parse {status}$"):
+        collect_source_commits(tmp_path / "workspace" / ".cache", law)
