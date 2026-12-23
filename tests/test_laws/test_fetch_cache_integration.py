@@ -194,7 +194,7 @@ def test_main_exits_when_skip_history_detail_fetch_has_errors(monkeypatch):
     monkeypatch.setattr(
         fetch_cache,
         "fetch_all_msts",
-        lambda: [{"법령일련번호": "1", "법령명한글": "실패법"}],
+        lambda: ([{"법령일련번호": "1", "법령명한글": "실패법"}], True),
     )
     monkeypatch.setattr(
         fetch_cache,

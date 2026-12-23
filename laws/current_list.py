@@ -28,7 +28,11 @@ MAX_PAGES = 200
 OLDER = "older than the published version, needs a rebuild"
 
 
-class CurrentListError(RuntimeError):
+class LawListError(RuntimeError):
+    """An upstream law list is incomplete. The run publishes the received laws, then fails."""
+
+
+class CurrentListError(LawListError):
     """The upstream list of current laws is unreadable or incomplete."""
 
 

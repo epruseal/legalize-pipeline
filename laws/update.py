@@ -34,6 +34,7 @@ from .converter import (
 from .failures import clear_failed
 from .git_engine import commit_law
 from core.git_engine import commit_exists, require_own_repository
+from core.listing import ListCount
 from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, migrate_law_path, pending_law_metadata, require_monotonic_revision
 from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
 from core.publication import PublicationReadError, document_fields, publication_state
@@ -222,11 +223,13 @@ def update(
     # Bounded-iteration invariant: abort if pagination exceeds max_pages to
     # catch pagination regressions loudly (mirror of fetch_cache.py's invariant).
     all_laws: list[dict] = []
+    count = ListCount("법령일련번호")
     page = 1
     while True:
         result = search_laws(query="", page=page, display=100, date_from=since, date_to=today)
-        all_laws.extend(result["laws"])
-        if page * 100 >= result["totalCnt"]:
+        all_laws.extend(law for law in result["laws"] if law.get("법령일련번호"))
+        count.add(result["laws"], result["totalCnt"])
+        if page * 100 >= count.total or not result["laws"]:
             break
         if page >= max_pages:
             raise RuntimeError(
@@ -236,6 +239,11 @@ def update(
                 f"raise --max-pages explicitly if this is intentional."
             )
         page += 1
+    list_error = None
+    if not count.complete:
+        # Publish the received laws first. The next runs search the same days again (#212).
+        list_error = current_list.LawListError(f"The list of the date search is incomplete: {count}")
+        logger.error("%s", list_error)
 
     # lsHistory augmentation: lawSearch.do omits 타법개정 MSTs (whose 제개정구분 is
     # empty on the server), so for each law surfaced by the search, refresh its
@@ -310,7 +318,6 @@ def update(
     # The search window misses a law that comes into force late, and a law of a long outage (#182).
     # The comparison is last, so that a held law also stops the candidates of the other sources.
     comparison = None
-    list_error = None
     if compare_current and law_type_filter:
         logger.info("Skip the current law comparison: --law-type selects a part of the laws")
     elif compare_current and not publication_state(KR_DIR.parent).records:
@@ -322,7 +329,7 @@ def update(
         except current_list.CurrentListError as exc:
             # Publish the other candidates first. The search window can pass them before the next good run.
             logger.error("Cannot compare the current laws: %s", exc)
-            list_error = exc
+            list_error = list_error or exc
         else:
             seen_msts = {law.get("법령일련번호", "") for law in all_laws}
             all_laws.extend(version.row for mst, version in comparison.versions.items() if mst not in seen_msts)
@@ -607,7 +614,7 @@ def main():
         )
     except PublicationReadError:
         raise
-    except (RecoveryPending, current_list.CurrentListError):
+    except (RecoveryPending, current_list.LawListError):
         if not args.dry_run:
             from .generate_metadata import save_if_published
             save_if_published(KR_DIR.parent)

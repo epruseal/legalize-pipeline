@@ -10,6 +10,7 @@ from pathlib import Path
 import requests
 
 from core.counter import Counter
+from core.listing import ListCount
 from core.quota_budget import ensure_headroom, record_requests
 
 from . import (
@@ -85,8 +86,8 @@ def fetch_all_current(
     list_workers: int = 1,
     check_quota: bool = False,
     require_complete: bool = False,
-) -> list[dict]:
-    """Fetch ordinance list pages and filter selected types client-side.
+) -> tuple[list[dict], bool]:
+    """Fetch ordinance list pages and filter selected types client-side. Tell if the list is complete.
 
     The law.go.kr ordinance ``knd`` parameter has shown inconsistent behavior
     during probes. Fetching unfiltered pages once and classifying by
@@ -94,6 +95,7 @@ def fetch_all_current(
     fallback policy.
     """
     entries: list[dict] = []
+    count = ListCount("자치법규일련번호")
     wanted = set(ordinance_types or API_TYPES)
 
     def fetch_page(page: int) -> dict:
@@ -112,6 +114,7 @@ def fetch_all_current(
             or len(result["ordinances"]) != min(display, total - (page - 1) * display)
         ):
             raise RuntimeError(f"Incomplete ordinance inventory on page {page}")
+        count.add(result["ordinances"], result["totalCnt"])
         entries.extend(
             entry
             for entry in result["ordinances"]
@@ -123,20 +126,26 @@ def fetch_all_current(
             org or "*",
             sborg or "*",
             page,
-            min(page * display, total),
-            total,
+            count.received,
+            count.total,
         )
+
+    def finish() -> tuple[list[dict], bool]:
+        complete = count.complete and (count.total > 0 or bool(org or sborg or date_range))  # The full list is never empty.
+        if not complete:
+            logger.error("The ordinance list is incomplete: %s", count)
+        return entries, complete
 
     first = fetch_page(1)
     record_requests(1, corpus="ordinances")
     total = first["totalCnt"]
     append_page(first, 1)
     if max_entries is not None and len(entries) >= max_entries:
-        return entries[:max_entries]
+        return entries[:max_entries], True
 
     total_pages = math.ceil(total / display)
     if total_pages <= 1:
-        return entries
+        return finish()
 
     if check_quota:
         ensure_headroom(expected_requests=total_pages - 1, corpus="ordinances")
@@ -147,15 +156,15 @@ def fetch_all_current(
             for page, result in zip(pages, pool.map(fetch_page, pages), strict=True):
                 append_page(result, page)
         record_requests(total_pages - 1, corpus="ordinances")
-        return entries
+        return finish()
 
     for page in range(2, total_pages + 1):
         result = fetch_page(page)
         record_requests(1, corpus="ordinances")
         append_page(result, page)
         if max_entries is not None and len(entries) >= max_entries:
-            return entries[:max_entries]
-    return entries
+            return entries[:max_entries], True
+    return finish()
 
 
 def fetch_history_for_entries(
@@ -163,12 +172,16 @@ def fetch_history_for_entries(
     ordinance_types: list[str] | None = None,
     *,
     display: int = 100,
-) -> list[dict]:
-    """Fetch full ``nw=2`` history for the identities represented by entries."""
+) -> tuple[list[dict], set[str]]:
+    """Fetch full ``nw=2`` history for the identities represented by entries.
+
+    Also return the identities with an incomplete list. The caller must not publish them (#212).
+    """
     wanted = set(ordinance_types or API_TYPES)
     history_entries: list[dict] = []
     seen_queries: set[tuple[str, str]] = set()
     seen_serials: set[str] = set()
+    incomplete: set[str] = set()
     for entry in entries:
         ordinance_id = str(entry.get("자치법규ID", ""))
         query = str(entry.get("자치법규명", ""))
@@ -185,6 +198,7 @@ def fetch_history_for_entries(
         search_query = query.translate(str.maketrans("", "", "‘’“”"))
 
         page = 1
+        count = ListCount("자치법규일련번호")
         while True:
             result = search_ordinances(query=search_query, page=page, display=display, nw="2")
             record_requests(1, corpus="ordinances")
@@ -198,12 +212,15 @@ def fetch_history_for_entries(
                 ):
                     seen_serials.add(serial)
                     history_entries.append(candidate)
-            total = result["totalCnt"]
-            logger.info("ordin history ID=%s page=%s: %s/%s", ordinance_id, page, min(page * display, total), total)
-            if page * display >= total:
+            count.add(result["ordinances"], result["totalCnt"])
+            logger.info("ordin history ID=%s page=%s: %s/%s", ordinance_id, page, count.received, count.total)
+            if page * display >= count.total or not result["ordinances"]:
                 break
             page += 1
-    return history_entries
+        if not count.complete:
+            logger.error("Hold ordinance ID=%s (%s): the history list is incomplete: %s", ordinance_id, query, count)
+            incomplete.add(ordinance_id)
+    return history_entries, incomplete
 
 
 def _fetch_detail_task(
@@ -391,13 +408,14 @@ def main() -> None:
     full_history = args.history and args.limit is None and not (args.skip_list or args.org or args.sborg or args.types)
     if not args.skip_quota_check:
         ensure_headroom(expected_requests=0 if args.history and args.skip_list else 1, corpus="ordinances")
+    complete = True
     if args.history and args.skip_list:
         entries = cache.get_history_entries()
         if not entries:
             raise SystemExit("persisted ordinance history list is missing or empty")
         logger.info("reusing persisted ordinance history list: entries=%s", len(entries))
     else:
-        entries = fetch_all_current(
+        entries, complete = fetch_all_current(
             args.types,
             org=args.org,
             sborg=args.sborg,
@@ -464,8 +482,8 @@ def main() -> None:
         if source_failures:
             if not args.skip_quota_check:
                 ensure_headroom(expected_requests=1, corpus="ordinances")
-            current = fetch_all_current(display=args.display, list_workers=args.workers,
-                                        check_quota=not args.skip_quota_check, require_complete=True)
+            current, _ = fetch_all_current(display=args.display, list_workers=args.workers,
+                                           check_quota=not args.skip_quota_check, require_complete=True)
             if not args.skip_quota_check:
                 # An estimate: a successor, a control, an ID lookup and one history list page.
                 ensure_headroom(expected_requests=4 * len(source_failures), corpus="ordinances")
@@ -490,6 +508,8 @@ def main() -> None:
         errors,
     )
     _exit_if_errors(errors)
+    if not complete:
+        raise SystemExit("ordinance list is incomplete. The received details are in the cache.")
 
 
 if __name__ == "__main__":

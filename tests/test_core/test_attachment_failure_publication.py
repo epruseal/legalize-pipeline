@@ -80,8 +80,8 @@ def daily(request, tmp_path, monkeypatch, attachment_store):
         storage.put_detail("601", ordinance("601", "나 조례", [GOOD]), historical=True)
         rows = [{"자치법규ID": serial, "자치법규일련번호": serial, "자치법규명": name, "공포일자": "20210930"}
                 for serial, name in (("501", "가 조례"), ("601", "나 조례"))]
-        monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kw: rows)
-        monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: rows)
+        monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kw: (rows, True))
+        monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: (rows, set()))
         monkeypatch.setattr(update, "fetch_details", lambda *args, **kw: Counter())
 
         def run():

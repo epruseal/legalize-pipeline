@@ -41,6 +41,7 @@ from .converter import (
     revision_value,
     reset_path_registry,
 )
+from .fetch_cache import fetch_all_msts
 from .git_engine import commit_law, head_law_version
 
 logger = logging.getLogger(__name__)
@@ -299,20 +300,11 @@ def build_commit_msg(law_name: str, law_type: str, mst: str, meta: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def fetch_all_laws() -> list[dict]:
-    """Fetch all law entries via search API (metadata only)."""
-    all_laws = []
-    page = 1
-
-    while True:
-        result = search_laws(query="", page=page, display=100)
-        all_laws.extend(result["laws"])
-        total = result["totalCnt"]
-        logger.info(f"Search page {page}: {len(all_laws)}/{total}")
-
-        if page * 100 >= total:
-            break
-        page += 1
-
+    """Fetch all law entries via search API (metadata only). Raise for an incomplete list."""
+    all_laws, complete = fetch_all_msts()
+    if not complete:
+        # A law that a later run imports would not be in the order of the 공포일자 (#212).
+        raise RuntimeError("The law list is incomplete, so nothing is imported. Run the command again.")
     return all_laws
 
 

@@ -57,8 +57,8 @@ def prepare(tmp_path, monkeypatch):
     cache.put_detail("12345", SAMPLE_XML.encode(), historical=True)
     subprocess.run(["git", "-C", str(repo), "add", *[str(path.relative_to(repo)) for path in old]], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "previous publications"], check=True)
-    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: rows)
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: (rows, True))
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: (rows, set()))
     monkeypatch.setattr(update, "_date_range", lambda days: "20261001~20261017")
     requests = []
 

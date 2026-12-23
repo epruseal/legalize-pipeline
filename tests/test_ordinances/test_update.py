@@ -21,8 +21,8 @@ def test_preparation_excludes_deferred_and_no_result(tmp_path, monkeypatch, fail
             return 0, 3, 0
 
     entries = [{"자치법규일련번호": serial} for serial in ["1", "2", "3"]]
-    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: entries)
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: entries)
+    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: (entries, True))
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: (entries, set()))
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
     monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), set()))
     monkeypatch.setattr(update, "_deferred_serials", lambda serials: {"2"})
@@ -58,16 +58,16 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
         update,
         "fetch_all_current",
         lambda types, **kwargs: calls.append(("fetch", types, kwargs))
-        or [{"자치법규ID": "1", "자치법규일련번호": "current", "자치법규명": "현재 조례", "공포일자": "20260101"}],
+        or ([{"자치법규ID": "1", "자치법규일련번호": "current", "자치법규명": "현재 조례", "공포일자": "20260101"}], True),
     )
     monkeypatch.setattr(
         update,
         "fetch_history_for_entries",
         lambda entries, types: calls.append(("history", entries, types))
-        or [
+        or ([
             {"자치법규ID": "1", "자치법규일련번호": "old", "자치법규명": "이전 조례", "공포일자": "20200101"},
             {"자치법규ID": "1", "자치법규일련번호": "current", "자치법규명": "현재 조례", "공포일자": "20260101"},
-        ],
+        ], set()),
     )
     monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False: calls.append(("details", entries, workers, limit, refresh_cached)) or Counter())
     monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), set()))
@@ -87,6 +87,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
         "fetch_errors": 0,
         "deferred": 0,
         "unresolved": 0,
+        "list_errors": 0,
         "written": 4,
         "committed": 5,
         "skipped": 6,
@@ -110,17 +111,17 @@ def test_run_imports_only_uncommitted_serials_for_existing_identity(tmp_path, mo
     monkeypatch.setattr(
         update,
         "fetch_all_current",
-        lambda types, **kwargs: [
+        lambda types, **kwargs: ([
             {"자치법규ID": "1", "자치법규일련번호": "new", "자치법규명": "현재 조례", "공포일자": "20260102"},
-        ],
+        ], True),
     )
     monkeypatch.setattr(
         update,
         "fetch_history_for_entries",
-        lambda entries, types: [
+        lambda entries, types: ([
             {"자치법규ID": "1", "자치법규일련번호": "old-missing", "자치법규명": "이전 조례", "공포일자": "20200101"},
             {"자치법규ID": "1", "자치법규일련번호": "new", "자치법규명": "현재 조례", "공포일자": "20260102"},
-        ],
+        ], set()),
     )
     monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False: Counter())
     monkeypatch.setattr(update, "_committed_metadata", lambda repo: ({"already"}, {"1"}))
@@ -179,8 +180,8 @@ def _prepare_update(tmp_path, monkeypatch):
     monkeypatch.setattr(api_client, "_request", lambda url, params, **kwargs: SimpleNamespace(content=cache.get_detail(params["MST"], historical=True)))
     cache.put_detail("12345", SAMPLE_XML.encode(), historical=True)
     entry = {"자치법규ID": "2000111", "자치법규일련번호": "12345", "공포일자": "20261011"}
-    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: [entry])
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: [entry])
+    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: ([entry], True))
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: ([entry], set()))
     monkeypatch.setattr(update, "_date_range", lambda days: "20261001~20261011")
     return repo
 
@@ -270,8 +271,8 @@ def test_partial_import_recovers_without_reimporting_successful_revisions(tmp_pa
         {"자치법규ID": "2000111", "자치법규일련번호": "12345", "공포일자": "20261011"},
         {"자치법규ID": "2000112", "자치법규일련번호": "12346", "공포일자": "20261011"},
     ]
-    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: entries)
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: entries)
+    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: (entries, True))
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: (entries, set()))
     fixed_xml = SAMPLE_XML.replace("2000111", "2000112").replace("12345", "12346")
     cache.put_detail("12346", fixed_xml.encode(), historical=True)
     from ordinances import import_ordinances
@@ -474,7 +475,7 @@ def listed_update(tmp_path, monkeypatch):
         "666": {"expires_on": "2000-01-01", "expected_error": "broken", "reason": "test"},
     }
     monkeypatch.setattr(detail_failure_allowlist, "load_allowlist", lambda: failures)
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: entries)
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: (entries, set()))
     calls = []
 
     def fail(identity, *, mst, refresh=False, **kwargs):
@@ -505,7 +506,7 @@ def _old_revision(monkeypatch):
 
     old = {"자치법규ID": "2000111", "자치법규일련번호": "777", "공포일자": "20200101"}
     current = {"자치법규ID": "2000111", "자치법규일련번호": "12345", "공포일자": "20261011"}
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: [old, current])
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: ([old, current], set()))
     return SAMPLE_XML.replace("12345", "777").replace("20210930", "20200101").encode()
 
 
@@ -542,7 +543,7 @@ def test_update_does_not_trust_an_outdated_unresolved_record(listed_update, monk
     entries.append(row)
     update.cache.save_unresolved({"777": {"id": "87" if change == "id" else "88", "checked_at": "2026-12-23"}})
     if change == "current":
-        monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: [row])
+        monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: ([row], True))
     if change == "deferred":
         monkeypatch.setattr(update.deferred_revisions, "load_entries", lambda: {"777": row})
     stats = update.run(repo=repo, commit=True)
@@ -592,7 +593,7 @@ def test_update_publishes_normal_revision_beside_listed_gap(tmp_path, monkeypatc
         {"자치법규ID": "99", "자치법규일련번호": "555"},
         {"자치법규ID": "2000111", "자치법규일련번호": "12345"},
     ]
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: entries)
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: (entries, set()))
     monkeypatch.setattr(detail_failure_allowlist, "is_listed", lambda serial: serial == "555")
     stats = update.run(repo=repo, commit=True)
     assert stats["missing"] == stats["fetch_errors"] == stats["errors"] == 0

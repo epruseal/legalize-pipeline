@@ -127,6 +127,18 @@ def test_unexpected_precedent_response_hides_the_key(source, caplog, call, body,
     assert "Failed prec_id 123" in caplog.text and "synthetic" not in caplog.text and "other-value" not in caplog.text
 
 
+@pytest.mark.parametrize("call", ["laws_search", "ordinances_search"])
+@pytest.mark.parametrize("total", ["", "<totalCnt/>", "<totalCnt> </totalCnt>"])
+def test_list_response_without_a_total_is_an_error(source, call, total):
+    source.body["text"] = f"<LawSearch>{total}<msg>{'가' * 240} ?OC=other-value {KEY * 5}</msg></LawSearch>"
+    with pytest.raises(RuntimeError, match="Unexpected response") as error:
+        CALLS[call]()
+    assert "가" in str(error.value) and len(str(error.value)) <= 300
+    assert "synthetic" not in str(error.value) and "other-value" not in str(error.value)
+    source.body["text"] = "<LawSearch><totalCnt>0</totalCnt><page>1</page></LawSearch>"
+    assert CALLS[call]()["totalCnt"] == 0
+
+
 def test_wrong_admrule_serial_hides_the_key(source, monkeypatch):
     monkeypatch.setattr(admrules.cache, "LAW_API_KEY", KEY, raising=False)
     source.body["text"] = f"<AdmRulService><ID>?OC=other-value {KEY}</ID></AdmRulService>"

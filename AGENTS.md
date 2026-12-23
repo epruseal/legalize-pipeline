@@ -32,6 +32,7 @@ core/                  # 파이프라인 공통 인프라
   atomic_io.py         # 원자적 파일 쓰기 (tempfile + rename)
   throttle.py          # 스레드 안전 rate limiter
   counter.py           # 스레드 안전 진행 카운터
+  listing.py           # 목록의 받은 행 수와 totalCnt 비교
   attachments.py       # 별표와 별지 원문 링크 키, 첨부 캐시, 수집, kordoc 변환, 본문 덧붙임
   frontmatter.py       # 작업 트리 반복 스캔용 YAML front matter 파싱 캐시 (결과는 사본으로 반환)
   git_index.py         # Git index 체크섬 대조, 잘린 index와 커밋이 있는데 없는 index 거부 (python3 -m core.git_index)
