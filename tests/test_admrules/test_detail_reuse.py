@@ -35,7 +35,12 @@ def started(repo):
     return run, source_run.active.set(run)
 
 
-def test_unchanged_detail_is_read_and_rendered_once(settled, monkeypatch):
+@pytest.mark.parametrize("selection", ["stored", "absent"])
+def test_unchanged_detail_is_read_and_rendered_once(settled, monkeypatch, selection):
+    if selection == "absent":  # The first update has no selection, and the window list is empty.
+        (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).unlink()
+        rows = update.fetch_all_current()
+        monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: rows if kwargs.get("history") is False else [])
     reads, renders = Counter(), Counter()
     read, render = cache.get_detail, xml_to_markdown
 
@@ -61,8 +66,8 @@ def test_run_reads_the_same_documents_from_head(settled):
             run.detail(serial)  # The third document has an unknown body.
         assert {(identity, path): {key: fields.get(key) for key in keep}
                 for identity, path, fields in _current_documents(settled.repo)} == plain
-        blobs = source_run.document_blobs(settled.repo)
-        assert all(blobs(path) == source_run.blob_id((settled.repo / path).read_bytes()) for _, path in plain)
+        current = source_run.CurrentDocuments(settled.repo)
+        assert all(current.text(path) == (settled.repo / path).read_text() for _, path in plain)
     finally:
         source_run.active.reset(token)
     assert len(plain) == 3
@@ -165,3 +170,99 @@ def test_run_reads_the_original_of_a_returning_document(settled, tmp_path, monke
             snapshot.reconcile_published_selection(repo, selection)
     finally:
         source_run.active.reset(token)
+
+
+def test_damaged_attachment_of_a_new_rule_stops_before_a_request(settled, monkeypatch):
+    """A rule without a document needs its rendered body at once. A new response must not hide the damage."""
+    new = detail("4", name="새 규칙").replace(b"123", b"504")
+    cache.put_detail("4", new)
+    rows = [*update.fetch_all_current(), {**source_row("4"), "행정규칙ID": "504"}]
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: rows)
+    settled.response, render = new.replace("본문 4".encode(), "고친 본문".encode()), xml_to_markdown
+
+    def damaged(raw, *args):
+        if raw == new:
+            raise AttachmentCacheError("damaged")
+        return render(raw, *args)
+
+    monkeypatch.setattr(source_run, "xml_to_markdown", damaged)
+    head = git(settled.repo, "rev-parse", "HEAD")
+    with pytest.raises(AttachmentCacheError):
+        update.run(repo=settled.repo, commit=True)
+    assert settled.calls == [] and git(settled.repo, "rev-parse", "HEAD") == head
+
+
+def test_refreshed_detail_is_checked_in_its_own_request(settled, monkeypatch):
+    """A response with another ID starts the collection again, also when a later request fails."""
+    from admrules import api_client
+
+    def request(serial, *, refresh=False, listing=None):
+        if serial == "2":
+            raise RuntimeError("second request failed")
+        source_run.active.get().capture(serial, detail(serial).replace(b"123", b"999"))
+
+    monkeypatch.setattr(api_client, "get_admrule_detail", request)
+    _, token = started(settled.repo)
+    documents = {identity: (path, {}) for identity, path, _ in _current_documents(settled.repo)}  # No rule needs a body.
+    try:
+        with pytest.raises(api_client.SourceChanged, match="identity mismatch: 123/1"):
+            snapshot._refresh_changed_details({"123": "1", "502": "2"}, settled.repo, documents, set(), 1, set(), {"123", "502"})
+    finally:
+        source_run.active.reset(token)
+
+
+def test_run_does_not_read_a_document_of_the_work_tree(settled, monkeypatch):
+    """Git does not report a file with the skip-worktree flag. The documents of the run are those of HEAD."""
+    git(settled.repo, "-c", "core.quotePath=false", "update-index", "--skip-worktree", settled.new.relative_to(settled.repo).as_posix())
+    settled.new.write_text("---\n손상: [\n---\n")
+    rows = [{**row, "행정규칙명": "목록의 새 이름"} if row["행정규칙일련번호"] == "1" else row for row in update.fetch_all_current()]
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: rows)
+    head = git(settled.repo, "rev-parse", "HEAD")
+    assert update.run(repo=settled.repo, commit=True)["errors"] == 0
+    assert settled.calls == ["1"] and git(settled.repo, "rev-parse", "HEAD") == head
+
+
+def test_full_fetch_accepts_the_line_ends_of_the_work_tree(settled):
+    """Without a run, the documents are the files. The comparison reads each line end as LF."""
+    path = settled.new.relative_to(settled.repo).as_posix()
+    settled.new.write_bytes(settled.new.read_bytes().replace(b"\n", b"\r\n"))
+    documents = {"123": (path, {})}
+    assert snapshot._refresh_changed_details({"123": "1"}, settled.repo, documents, set(), 1, set(), set()) == 0
+    assert settled.calls == []
+
+
+def test_document_keeps_each_field_except_the_attachment_list(settled):
+    """A document can give the kind of its revision in a field that the renderer does not write."""
+    settled.new.write_text("---\n행정규칙ID: '123'\n제개정구분명: 폐지\n첨부파일:\n- 제목: 가\n---\n본문\n")
+    git(settled.repo, "commit", "-qam", "옛 문서")
+    _, token = started(settled.repo)
+    try:
+        fields = next(fields for identity, _, fields in _current_documents(settled.repo) if identity == "123")
+    finally:
+        source_run.active.reset(token)
+    assert fields == {"행정규칙ID": "123", "제개정구분명": "폐지"} and snapshot._listed_repeal(fields)
+
+
+def test_changed_rendering_cannot_give_a_document(settled, monkeypatch):
+    """The attachment cache can change between the comparison and the write."""
+    run, token = started(settled.repo)
+    try:
+        assert run.detail("1").blob
+        monkeypatch.setattr(source_run, "xml_to_markdown", lambda raw, *args: xml_to_markdown(raw) + "\n## 첨부\n")
+        with pytest.raises(RebuildRequired, match="Changed source rendering: 1"):
+            run.detail("1").render()
+    finally:
+        source_run.active.reset(token)
+
+
+def test_carriage_return_in_a_title_needs_no_change(settled, monkeypatch):
+    """HEAD has the exact rendered bytes, so a carriage return in them is not a difference."""
+    odd = detail("4", name="앞&#13;뒤").replace(b"123", b"504")
+    cache.put_detail("4", odd)
+    settled.response = odd
+    import_from_cache(settled.repo, serials=["4"], commit=True)
+    rows = [*update.fetch_all_current(), {**source_row("4"), "행정규칙ID": "504", "행정규칙명": "앞\r뒤"}]
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: rows)
+    head = git(settled.repo, "rev-parse", "HEAD")
+    assert update.run(repo=settled.repo, commit=True)["errors"] == 0
+    assert settled.calls == [] and git(settled.repo, "rev-parse", "HEAD") == head

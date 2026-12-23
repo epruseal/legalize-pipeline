@@ -4,7 +4,7 @@ import argparse
 import logging
 import re
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
@@ -147,11 +147,7 @@ def _frontmatter_from_markdown(path: Path) -> dict:
     return document_front_matter(path.read_bytes())
 
 
-# The fields of a current document that an update reads. Keep no other field of each document in memory.
-_DOCUMENT_FIELDS = ("행정규칙ID", "행정규칙일련번호", "발령일자", "발령일자원문", "시행일자", "제개정구분", "제개정구분코드", "본문출처")
-
-
-def document_front_matter(content: bytes) -> dict:
+def document_front_matter(content: bytes, load: Callable = load_front_matter) -> dict:
     try:
         text = content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError:
@@ -161,7 +157,7 @@ def document_front_matter(content: bytes) -> dict:
     frontmatter, sep, _ = text[4:].partition("\n---")
     if not sep:
         return {}
-    data = load_front_matter(frontmatter) or {}
+    data = load(frontmatter) or {}
     return data if isinstance(data, dict) else {}
 
 
