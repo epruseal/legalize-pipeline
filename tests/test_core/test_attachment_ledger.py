@@ -50,6 +50,8 @@ def env(request, tmp_path, monkeypatch, attachment_store):
         return attachments.FetchResult("ok", 1, b"%PDF " + key.encode(), "pdf")
 
     def convert(kordoc, path, *args):
+        if "convert" in e.reasons:
+            raise e.reasons["convert"]
         e.converted.append(path.parent.name)
         return ("ok", "변환 본문\n")
 
@@ -325,16 +327,19 @@ def test_archived_and_new_source_with_one_serial(env, capsys):
 
 
 @pytest.mark.parametrize("command", ["fetch", "convert", "update"])
-def test_retry_makes_the_document_a_target_again(env, command, capsys):
-    """Criterion 10. An interruption after the fetch leaves the document to the next preparation."""
-    env.store.fetch_failed("11")
-    if command == "update":
-        env.reasons["11"] = KeyboardInterrupt()
-        with pytest.raises(KeyboardInterrupt):
-            attachments.prepare_attachments(env.module.CORPUS, ["501"], attachments.PreparationOptions(retry_failed=True))
-        env.reasons.clear()
+def test_interrupted_retry_makes_the_document_a_target_again(env, command, capsys):
+    """Criterion 10. The ledger drops the document before the command changes an attachment."""
+    if command == "convert":
+        env.store.convert_failed("11")
     else:
-        assert env.module.main([command, "--id", "501", "--retry-failed"]) == 0
+        env.store.fetch_failed("11")
+    env.reasons.update({"11": KeyboardInterrupt(), "convert": KeyboardInterrupt()})
+    with pytest.raises(KeyboardInterrupt):
+        if command == "update":
+            attachments.prepare_attachments(env.module.CORPUS, ["501"], attachments.PreparationOptions(retry_failed=True))
+        else:
+            env.module.main([command, "--id", "501", "--retry-failed"])
+    env.reasons.clear()
     assert listed(env, capsys) == ["501"]
     assert env.run() == 0
     assert env.done() == {"501", "601"}
