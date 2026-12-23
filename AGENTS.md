@@ -50,6 +50,7 @@ laws/                  # 법령 파이프라인 (python -m laws.update)
   import_laws.py       # 전체 import (API/캐시/CSV 모드)
   rebuild.py           # Git 히스토리 재구성 (orphan branch)
   update.py            # 증분 업데이트 (최근 N일)
+  current_list.py      # 현행 목록과 게시 이력 비교 (update가 사용)
   generate_metadata.py # metadata.json, stats.json 생성
   validate.py          # 유효성 검증 (frontmatter, Unicode, 파일 일치)
   attachments.py       # 첨부 원문 수집과 변환 명령 (python -m laws.attachments fetch|convert|status)
@@ -138,7 +139,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 | 모드 | 엔트리포인트 | 용도 |
 |---|---|---|
 | 전체 import | `python -m laws.import_laws` | 모든 법령 + 개정 이력 수집 |
-| 증분 업데이트 | `python -m laws.update --days 7` | 최근 변경 법령만 |
+| 증분 업데이트 | `python -m laws.update --days 7` | 최근 변경 법령과 게시하지 못한 현행 법령 |
 | 캐시 수집 | `python -m laws.fetch_cache` | API → 로컬 캐시 (병렬) |
 | 캐시 import | `python -m laws.import_laws --from-cache` | 캐시 → Markdown (오프라인) |
 | CSV import | `python -m laws.import_laws --csv path` | CSV 폴백 (본문 없음) |
