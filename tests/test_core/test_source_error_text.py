@@ -9,6 +9,7 @@ import requests
 import admrules.api_client
 import admrules.cache
 import laws.api_client
+import laws.current_list
 import laws.failures
 import laws.import_laws
 import laws.update
@@ -83,16 +84,20 @@ def test_failed_search_keeps_the_key_out_of_the_ledger(source, monkeypatch, tmp_
     names = tmp_path / "names.txt"
     names.write_text("가법\n", encoding="utf-8")
     source("검증 실패", f"/DRF/lawSearch.do?OC=other-value {KEY}")
-    for section, name, values in laws.import_laws._run_search_api_recovery(names):
-        assert section == "search_misses"
-        laws.failures.mark_search_miss(name, **values)
+    monkeypatch.setattr(laws.import_laws, "require_clean_documents", lambda: None)
+    diagnostics = laws.import_laws._run_search_api_recovery(names)
+    laws.import_laws.import_from_cache(search_diagnostics=diagnostics)
     assert laws.failures.get_search_misses()["가법"]["detail"].endswith("검증 실패 - /DRF/lawSearch.do?OC=*** ***")
     assert KEY not in laws.failures.FAILED_FILE.read_text(encoding="utf-8")
 
 
-def test_absent_precedent_hides_the_key_when_the_cache_write_fails(source, monkeypatch):
+@pytest.mark.parametrize("body,message", [
+    (f"<Law>일치하는 판례가 없습니다. ?OC=other-value {KEY}</Law>", "일치하는 판례가 없습니다. ?OC=*** ***"),
+    (f'<Law xmlns="{KEY}/?OC=other-value"/>', "unexpected root <{***/?OC=***"),
+], ids=["text", "namespace"])
+def test_absent_precedent_hides_the_key_when_the_cache_write_fails(source, monkeypatch, body, message):
     """The traceback of the write error also shows the error that was handled at that time."""
-    source.body["text"] = f"<Law>일치하는 판례가 없습니다. ?OC=other-value {KEY}</Law>"
+    source.body["text"] = body
 
     def full(prec_id):
         raise OSError(28, "No space left on device")
@@ -102,17 +107,36 @@ def test_absent_precedent_hides_the_key_when_the_cache_write_fails(source, monke
         precedents.fetch_cache._fetch_detail_task("123", Counter())
     absent = error.value.__context__
     assert isinstance(absent, precedents.api_client.NoResultError) and absent.prec_id == "123"
-    assert absent.message == "일치하는 판례가 없습니다. ?OC=*** ***"
+    assert absent.message.startswith(message)
     text = "".join(traceback.format_exception(error.value))
     assert absent.message in text and KEY not in text and "other-value" not in text
 
 
 def test_wrong_admrule_serial_hides_the_key(source, monkeypatch):
-    monkeypatch.setattr(admrules.cache, "LAW_API_KEY", KEY)
+    monkeypatch.setattr(admrules.cache, "LAW_API_KEY", KEY, raising=False)
     source.body["text"] = f"<AdmRulService><ID>?OC=other-value {KEY}</ID></AdmRulService>"
     with pytest.raises(RuntimeError, match="serial mismatch: requested=123") as error:
         admrules.api_client.get_admrule_detail("123")
     assert KEY not in str(error.value) and "other-value" not in str(error.value) and "OC=***" in str(error.value)
+
+
+@pytest.mark.parametrize("call", ["admrules_search", "admrules_detail"])
+def test_unexpected_admrule_root_hides_the_key(source, call):
+    source.body["text"] = f'<Other xmlns="{KEY}/?OC=other-value"/>'
+    with pytest.raises(RuntimeError, match="(?i)unexpected admrule") as error:
+        CALLS[call]()
+    assert KEY not in str(error.value) and "other-value" not in str(error.value) and "OC=***" in str(error.value)
+
+
+def test_current_law_list_hides_the_key(source, monkeypatch):
+    monkeypatch.setattr(laws.current_list, "LAW_API_KEY", KEY, raising=False)
+    source.body["text"] = ("<LawSearch><totalCnt>1</totalCnt><page>1</page><law><법령일련번호>1</법령일련번호><법령ID/>"
+                           f"<법령명한글>?OC=other-value {KEY}</법령명한글></law></LawSearch>")
+    with pytest.raises(laws.current_list.CurrentListError, match="without its identity") as error:
+        laws.current_list.fetch_current_laws()
+    held = laws.current_list._Held(f"the detail of MST 1 has 법령ID ?OC=other-value {KEY}")
+    for text in (str(error.value), str(held)):
+        assert KEY not in text and "other-value" not in text and "OC=***" in text
 
 
 def test_law_update_keeps_the_key_out_of_the_log_and_the_ledger(source, monkeypatch, tmp_path, caplog):

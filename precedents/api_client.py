@@ -136,7 +136,7 @@ def get_precedent_detail(prec_id: str | int, *, refresh: bool = False, write_cac
     if root.tag != "PrecService":
         # Upstream returns <Law>일치하는 판례가 없습니다...</Law> for some IDs.
         # Treat any non-PrecService root as a no-result response and do not cache.
-        raise NoResultError(prec_id, _redact_key((root.text or "").strip(), LAW_API_KEY) or f"unexpected root <{root.tag}>")
+        raise NoResultError(prec_id, _redact_key((root.text or "").strip() or f"unexpected root <{root.tag}>", LAW_API_KEY))
 
     if write_cache:
         cache.put_detail(prec_id, raw)
