@@ -156,9 +156,6 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     # History keeps each published revision. Import only the others (#180).
     serials = [serial for serial in dict.fromkeys([*serials, *selection["rules"].values()]) if serial not in evidence]
     exempt = _require_published_details(cache, evidence)
-    for serial in evidence:
-        if serial not in exempt and cache.get_validated_detail(serial) is None:
-            raise RebuildRequired(f"Administrative rule rebuild required: published detail input is absent: count=1 serials={serial}")
     if first_handoff:
         verify_history(repo, originals, evidence, selected=set(selection["rules"].values()), exempt=exempt)
     # Keep the candidate tree and the import spool on the data disk. /tmp can be RAM-backed.

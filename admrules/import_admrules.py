@@ -234,7 +234,7 @@ def _other_status_only(original: bytes, rendered: bytes) -> bool:
 
 
 def verify_history(repo: Path, originals: dict, evidence: dict, *, selected: set[str], exempt: set[str]) -> None:
-    """Compare the cached detail of each past revision with its publication, at the first compiler handoff.
+    """Validate the cached detail of each past revision and compare it with its publication, at the first compiler handoff.
 
     A daily update does not repeat this check (#180). It checks each selected revision in every run.
     """

@@ -391,6 +391,25 @@ def test_recover_published_details_skips_listed_serials(tmp_path, monkeypatch):
     assert recovered == [["2"]]
 
 
+@pytest.mark.parametrize("first_handoff", [True, False])
+def test_only_the_first_handoff_reads_the_past_details(tmp_path, monkeypatch, first_handoff):
+    """A daily update does not read the XML of a past revision. A file with another serial then does not stop it (#180)."""
+    from admrules import cache
+    from tests.test_admrules.test_snapshot import detail
+
+    repo, head, selection, _ = _published_without_detail(tmp_path, monkeypatch)
+    cache.put_detail("1", detail("9", issue="20240101"))
+    read, get_detail = [], cache.get_detail
+    monkeypatch.setattr(cache, "get_detail", lambda serial: read.append(serial) or get_detail(serial))
+    if first_handoff:
+        with pytest.raises(RuntimeError, match="serial mismatch: requested=1"):
+            update._publish_incremental(repo, [], selection, first_handoff=True)
+    else:
+        assert update._publish_incremental(repo, [], selection)["errors"] == 0
+        assert set(read) == {"2"}
+    assert _head(repo) == head
+
+
 @pytest.mark.parametrize('count', [50, 51, 52])
 def test_history_mismatch_limit_only_bounds_display(tmp_path, monkeypatch, count):
     from admrules import cache
