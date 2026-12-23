@@ -1,7 +1,8 @@
 """Incremental updater for new/amended laws.
 
 Uses search API to find recently changed laws, then fetches and commits
-only the new versions directly (no full history traversal).
+only the new versions directly (no full history traversal). It also compares
+the upstream list of current laws with Git and publishes the missing versions.
 
 Usage (from legalize-pipeline root):
     python -m laws.update                    # Update recent laws (default 14 days)
@@ -18,6 +19,7 @@ from core.attachments import AttachmentCacheError, PreparationOptions, add_prepa
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from .api_client import get_law_detail, get_law_history, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
+from . import current_list
 from .checkpoint import get_last_update, get_processed_msts, mark_processed, set_last_update
 from .config import KR_DIR, LAW_API_KEY
 from .converter import (
@@ -33,7 +35,7 @@ from .git_engine import commit_law
 from core.git_engine import commit_exists, require_own_repository
 from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, migrate_law_path, pending_law_metadata, require_monotonic_revision
 from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
-from core.publication import PublicationReadError, document_fields
+from core.publication import PublicationReadError, document_fields, publication_state
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +190,7 @@ def update(
     attachment_preparation: PreparationOptions | None = None,
     compiler_manifest=None,
     compiler_attachments: str | None = None,
+    compare_current: bool = False,
 ) -> int:
     """Query API for recently amended laws and import their latest versions."""
     from core.compiler_handoff import require_compiler_handoff
@@ -303,16 +306,39 @@ def update(
             f"cache history backfill: +{backfilled} valid-detail MSTs absent from Git"
         )
 
+    # The search window misses a law that comes into force late, and a law of a long outage (#182).
+    # The comparison is last, so that a held law also stops the candidates of the other sources.
+    comparison = None
+    list_error = None
+    if compare_current and law_type_filter:
+        logger.info("Skip the current law comparison: --law-type selects a part of the laws")
+    elif compare_current and not publication_state(KR_DIR.parent).records:
+        # Each version of each law is unpublished. The comparison would request all of them and keep them in memory.
+        logger.warning("Skip the current law comparison: the repository has no published law. Run laws.import_laws first.")
+    elif compare_current:
+        try:
+            comparison = current_list.compare(current_list.fetch_current_laws())
+        except current_list.CurrentListError as exc:
+            # Publish the other candidates first. The search window can pass them before the next good run.
+            logger.error("Cannot compare the current laws: %s", exc)
+            list_error = exc
+        else:
+            seen_msts = {law.get("법령일련번호", "") for law in all_laws}
+            all_laws.extend(version.row for mst, version in comparison.versions.items() if mst not in seen_msts)
+    held = comparison.held if comparison else {}
+    selected = comparison.versions if comparison else {}
+
     # Checkpoints are only a cursor for the search window. Commit existence
     # must come from Git so a freshly cloned/generated result repo converges
     # even if the local checkpoint is stale or ahead.
-    new_laws = list(all_laws)
-    new_laws.sort(key=lambda x: entry_sort_key(
-        x.get("공포일자", ""),
-        x.get("법령명한글", ""),
-        x.get("공포번호", ""),
-        x.get("법령일련번호", ""),
-    ))
+    def order(law: dict):
+        version = selected.get(law.get("법령일련번호", ""))
+        if version:
+            law = {**law, **version.sort_fields}
+        return entry_sort_key(law.get("공포일자", ""), law.get("법령명한글", ""),
+                              law.get("공포번호", ""), law.get("법령일련번호", ""))
+
+    new_laws = sorted(all_laws, key=order)
 
     logger.info(f"Found {len(all_laws)} results, {len(new_laws)} commit candidates")
 
@@ -325,17 +351,28 @@ def update(
         name = law.get("법령명한글", "")
 
         file_path = None
+        version = selected.get(mst)
+        # A row of a version list from the other sources has no 법령ID.
+        law_id = version.row["법령ID"] if version else law.get("법령ID", "")
         try:
+            if version and law_id in held:
+                logger.warning("Hold MST=%s (%s): %s", mst, name, held[law_id])
+                continue
+            if version and not dry_run:
+                # Publish the detail that the comparison checked. A second request can give a different answer.
+                current_list.store_detail(mst, version.raw_xml)
             # A matching MST commit is immutable. Check before resolving paths or
             # rewriting Markdown so duplicate search results cannot leave dirty,
             # uncommitted files behind when commit_law's defensive dedup skips.
-            detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
+            detail = get_law_detail(mst, write_cache=False) if dry_run or held else get_law_detail(mst)
             meta = detail["metadata"]
             from .import_laws import _published_or_exact, finalize_revision, require_clean_documents
             law_type = meta.get("법령구분", "")
 
             fetched_name = meta.get("법령명한글", name)
             law_id = meta.get("법령ID", "")
+            if held and not dry_run and law_id not in held:
+                current_list.store_detail(mst, detail["raw_xml"])
             meta["제개정구분"] = law.get("제개정구분명", meta.get("제개정구분", ""))
             if not meta.get("공포번호"):
                 meta["공포번호"] = law.get("공포번호", "")
@@ -349,6 +386,10 @@ def update(
                 selected_candidates |= selected_type
                 continue
             if not selected_type:
+                continue
+            if law_id in held:
+                # A newer version would make the unavailable version impossible to append.
+                logger.warning("Hold MST=%s (%s): %s", mst, fetched_name, held[law_id])
                 continue
             selected_candidates = True
             if attachment_preparation is not None and not dry_run:
@@ -378,6 +419,8 @@ def update(
                 logger.info(f"  [{i}/{len(new_laws)}] [DRY-RUN] MST={mst} {prom_date} {fetched_name} -> {file_path}")
                 continue
 
+            if comparison:
+                comparison.record(mst)
             abs_path.parent.mkdir(parents=True, exist_ok=True)
             abs_path.write_text(content, encoding="utf-8")
 
@@ -437,6 +480,8 @@ def update(
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
                         step="update", law_name=name)
             errors += 1
+            if comparison and law_id:
+                held.setdefault(law_id, f"MST {mst} failed: {e}")
         finally:
             # Skipped candidates leave through continue, so the progress line is here.
             if i % 50 == 0:
@@ -445,9 +490,13 @@ def update(
     if not dry_run and selected_candidates:
         set_last_update(format_date(today))
 
+    if comparison and not dry_run:
+        current_list.report_unpublished(comparison)
     logger.info(f"Update done: committed={committed}, errors={errors}")
     if not dry_run:
         require_resolved(KR_DIR.parent, committed=committed)
+    if list_error is not None:
+        raise list_error
     return committed
 
 
@@ -499,6 +548,14 @@ def main():
             f"(default: {DEFAULT_RECENT_DAYS})."
         ),
     )
+    parser.add_argument(
+        "--no-compare-current",
+        action="store_true",
+        help=(
+            "Do not compare the upstream list of current laws with Git. Only use when "
+            "troubleshooting: laws that come into force after the search window stay unpublished."
+        ),
+    )
     from core.compiler_handoff import add_compiler_arguments
     add_compiler_arguments(parser)
     add_preparation_arguments(parser)
@@ -525,13 +582,14 @@ def main():
             backfill_discovered_history=not args.no_backfill_discovered_history,
             backfill_missing_from_cache=args.backfill_missing_from_cache,
             cache_backfill_recent_days=args.cache_backfill_recent_days,
+            compare_current=not args.no_compare_current,
             attachment_preparation=attachment_preparation,
             compiler_manifest=args.compiler_manifest,
             compiler_attachments=args.compiler_attachments,
         )
     except PublicationReadError:
         raise
-    except RecoveryPending:
+    except (RecoveryPending, current_list.CurrentListError):
         if not args.dry_run:
             from .generate_metadata import save_if_published
             save_if_published(KR_DIR.parent)
