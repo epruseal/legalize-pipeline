@@ -7,6 +7,7 @@ ledger has no local path and no time, so it is also valid for a copy of the cach
 
 import argparse
 import hashlib
+import math
 import re
 import sys
 import time
@@ -16,11 +17,11 @@ from pathlib import Path
 from .atomic_io import atomic_write_bytes
 from .attachments import (
     AttachmentCacheError, Corpus, Fetcher, PreparationOptions, _count_status, _existing_cache_root, _Preparer,
-    attachment_key, default_cache_root, key_dir,
+    attachment_key, candidate_link, default_cache_root, key_dir,
 )
 from .enforcement_update import EnforcementUpdateError, SourceDigests, check_input_domain, list_sources
 
-_LINE = re.compile(r"([^\t\n]+)\t([0-9a-f]{64}|-)")
+_LINE = re.compile(r"((?:detail/|retired/)?[^/\t\n]+\.xml)\t([0-9a-f]{64}|-)")
 # The first run reads every source file for hours. Keep its progress.
 SAVE_SECONDS = 300
 
@@ -38,19 +39,30 @@ class Ledger:
         self.size = raw.rfind(b"\n") + 1
         self.partial = self.size < len(raw)
         self.digests: dict[str, str] = {}
-        for number, line in enumerate(raw[:self.size].decode("utf-8", "replace").split("\n")[:-1], 1):
-            match = _LINE.fullmatch(line)
+        for number, line in enumerate(raw[:self.size].split(b"\n")[:-1], 1):
+            try:
+                match = _LINE.fullmatch(line.decode("utf-8"))
+            except UnicodeDecodeError:
+                match = None
             if match is None:
                 raise AttachmentCacheError(f"{self.path}: line {number} is damaged")
             self.digests[match.group(1)] = match.group(2)
 
     def add(self, source: str, digest: str) -> None:
+        line = _line(source, digest)
         with open(self.path, "r+b" if self.partial else "ab") as file:
             if self.partial:
                 file.seek(self.size)
                 file.truncate()
                 self.partial = False
-            file.write(f"{source}\t{digest}\n".encode())
+            file.write(line)
+
+
+def _line(source: str, digest: str) -> bytes:
+    line = f"{source}\t{digest}"
+    if _LINE.fullmatch(line) is None:
+        raise AttachmentCacheError(f"The ledger cannot hold the source name {source!r}")
+    return f"{line}\n".encode()
 
 
 def _ledger_path(corpus: Corpus) -> Path:
@@ -90,11 +102,13 @@ def _targets(corpus: Corpus, ledger: Ledger, *, save: bool) -> dict[str, Path]:
     return targets
 
 
-def _read(corpus: Corpus, path: Path) -> tuple[str, list[str]]:
-    """Return the digest and the attachment keys of one source file."""
+def _read(corpus: Corpus, path: Path) -> tuple[str, list[str], int]:
+    """Return the digest, the attachment keys and the number of link errors of one source file."""
     raw = path.read_bytes()
-    keys = (attachment_key(attachment) for attachment in corpus.attachments_in(raw, path.stem))
-    return hashlib.sha256(raw).hexdigest(), [key for key in dict.fromkeys(keys) if key is not None]
+    attachments = corpus.attachments_in(raw, path.stem)
+    keys = [attachment_key(attachment) for attachment in attachments]
+    link_errors = sum(key is None and candidate_link(attachment) != "" for key, attachment in zip(keys, attachments))
+    return hashlib.sha256(raw).hexdigest(), [key for key in dict.fromkeys(keys) if key is not None], link_errors
 
 
 def _error(source: str, exc: Exception) -> None:
@@ -110,19 +124,20 @@ def _write_new_ledger(corpus: Corpus) -> int:
     errors = 0
     for source, path in sources.items():
         try:
-            digest, keys = _read(corpus, path)
+            digest, keys, _ = _read(corpus, path)
             for key in keys:
                 if key not in ready:
                     counts: Counter = Counter()
                     _count_status(key_dir(root, key), key, counts, Counter())
                     ready[key] = not (counts["미수집"] or counts["미변환"])
+            line = _line(source, digest)
         except Exception as exc:  # A broken cache file must not stop the other documents.
             _error(source, exc)
             errors += 1
             continue
         if all(ready[key] for key in keys):
-            lines.append(f"{source}\t{digest}\n")
-    atomic_write_bytes(_ledger_path(corpus), "".join(lines).encode())
+            lines.append(line)
+    atomic_write_bytes(_ledger_path(corpus), b"".join(lines))
     print(f"documents={len(sources)} done={len(lines)} errors={errors}")
     return 1 if errors else 0
 
@@ -136,7 +151,8 @@ def _prepare_new(corpus: Corpus, options: PreparationOptions, delay: float) -> i
     with _Preparer(corpus, default_cache_root(), options, Fetcher(delay=delay)) as preparer:
         for source, path in targets.items():
             try:
-                digest, keys = _read(corpus, path)
+                digest, keys, link_errors = _read(corpus, path)
+                _line(source, digest)
             except Exception as exc:  # A broken cache file must not stop the other documents.
                 _error(source, exc)
                 documents["errors"] += 1
@@ -151,7 +167,7 @@ def _prepare_new(corpus: Corpus, options: PreparationOptions, delay: float) -> i
                     if outcomes[key] == "not_tried":
                         stopped = True
                         break
-            except AttachmentCacheError as exc:
+            except (AttachmentCacheError, OSError) as exc:
                 _error(source, exc)
                 documents["errors"] += 1
                 continue
@@ -162,8 +178,9 @@ def _prepare_new(corpus: Corpus, options: PreparationOptions, delay: float) -> i
             else:
                 ledger.add(source, digest)
                 documents["done"] += 1
+                failures["링크오류"] += link_errors
     states = Counter(outcomes.values())
-    details = ", ".join(f"{label}={count}" for label, count in sorted(failures.items()))
+    details = ", ".join(f"{label}={count}" for label, count in sorted((+failures).items()))
     print(f"new={len(targets)} done={documents['done']} pending={documents['pending']} errors={documents['errors']} "
           f"not_tried={len(targets) - documents.total()} fetched={states['fetched']} "
           f"pending_attachments={states['pending']} failures=({details or 'none'})")
@@ -172,6 +189,8 @@ def _prepare_new(corpus: Corpus, options: PreparationOptions, delay: float) -> i
 
 def run(corpus: Corpus, args: argparse.Namespace) -> int:
     """Run the prepare-new command."""
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise SystemExit("--timeout must be positive and finite")
     try:
         if args.all:
             return _write_new_ledger(corpus)

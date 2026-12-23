@@ -1467,7 +1467,11 @@ def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:
     print(f"documents={len(ids)} keys={len(keys)} link_errors={link_errors}")
     outcomes: Counter = Counter()
     if args.command != "status" and args.retry_failed:
-        _forget_prepared(corpus, ids)
+        try:
+            _forget_prepared(corpus, ids)
+        except AttachmentCacheError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
 
     if args.command == "status":
         reasons: Counter = Counter()

@@ -7,7 +7,7 @@ from core.attachments import Corpus, run_cli
 from core.xml import parse_xml
 
 from . import cache
-from .api_client import _attachments_from_xml, repair_law_xml
+from .api_client import _attachments_from_xml, _raise_if_api_error, repair_law_xml
 
 
 def attachments_for(mst: str) -> list[dict] | None:
@@ -25,6 +25,7 @@ def attachments_in(raw: bytes, mst: str) -> list[dict]:
         if repaired == raw:
             raise
         root = ElementTree.fromstring(repaired)
+    _raise_if_api_error(root, f"MST {mst}")
     return _attachments_from_xml(root, include_unlinked=True)
 
 

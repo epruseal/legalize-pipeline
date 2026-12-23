@@ -2,12 +2,15 @@
 
 import os
 import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from core import attachment_ledger, attachments, enforcement_update
 from tests.test_core.test_enforcement_attachments import law, rule
+
+ERROR_RESPONSE = (Path(__file__).parents[1] / "fixtures/error_response.xml").read_bytes()
 
 
 @pytest.fixture(params=["laws", "admrules"])
@@ -25,7 +28,7 @@ def env(request, tmp_path, monkeypatch, attachment_store):
     monkeypatch.setattr(storage, "CACHE_DIR", cache)
     monkeypatch.setattr(attachments, "DEFAULT_DELAY", 0)
     e = SimpleNamespace(corpus=corpus, cache=cache, folder=folder, store=attachment_store, requests=[], reasons={},
-                        converted=[], reads=[], now="2026-12-01T00:00:00Z",
+                        converted=[], reads=[], hashed=[], now="2026-12-01T00:00:00Z",
                         ledger=attachment_store.root / f"prepared-{corpus}.tsv")
 
     def put(serial, keys, body="본문", path=None):
@@ -52,6 +55,8 @@ def env(request, tmp_path, monkeypatch, attachment_store):
 
     original = attachment_ledger._read
     monkeypatch.setattr(attachment_ledger, "_read", lambda c, path: e.reads.append(path.name) or original(c, path))
+    fingerprint = enforcement_update._fingerprint
+    monkeypatch.setattr(enforcement_update, "_fingerprint", lambda path: e.hashed.append(path.name) or fingerprint(path))
     monkeypatch.setattr(attachments.Fetcher, "download", download)
     monkeypatch.setattr(attachments, "kordoc_version", lambda executable: "test")
     monkeypatch.setattr(attachments, "_run_kordoc", convert)
@@ -83,9 +88,10 @@ def test_only_new_and_corrected_documents_are_prepared(env, capsys):
     assert env.requests == ["21", "22"] and env.converted == ["21", "22"]
     assert env.reads == ["502.xml", "601.xml"]
     assert "new=2 done=2 pending=0 errors=0 not_tried=0 fetched=2" in capsys.readouterr().out
-    env.reads.clear(), env.requests.clear()
+    assert env.hashed == ["501.xml", "502.xml", "601.xml"]
+    env.reads.clear(), env.requests.clear(), env.hashed.clear()
     assert env.run() == 0
-    assert env.reads == env.requests == [] and env.done() == {"501", "502", "601"}
+    assert env.reads == env.requests == env.hashed == [] and env.done() == {"501", "502", "601"}
 
 
 def test_interrupted_run_continues(env):
@@ -134,6 +140,31 @@ def test_transient_failure_waits_for_the_next_run(env, capsys):
     assert "failures=(수집실패:http_503=1)" in capsys.readouterr().out
 
 
+def test_pending_attachment_that_arrives_later_completes_the_document(env):
+    """Criterion 4."""
+    env.put("701", ["31"])
+    env.reasons["31"] = "http_503"
+    assert env.run() == 0 and env.done() == {"501", "601"}
+    env.reasons.clear()
+    assert env.run() == 0
+    assert env.requests == ["31", "31"] and env.done() == {"501", "601", "701"}
+
+
+def test_link_error_is_final_and_counted(env, capsys):
+    env.put("701", [None])
+    assert env.run() == 0
+    assert "failures=(링크오류=1)" in capsys.readouterr().out and env.done() == {"501", "601", "701"}
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_unusable_time_limit_is_refused(env, value):
+    """A conversion without time would write a final failure."""
+    env.put("701", ["31"])
+    with pytest.raises(SystemExit):
+        env.run("--timeout", value)
+    assert env.requests == []
+
+
 def test_no_response_ends_the_requests(env, monkeypatch, capsys):
     monkeypatch.setattr(attachments, "MAX_NO_RESPONSE", 2)
     for number in range(4):
@@ -144,18 +175,35 @@ def test_no_response_ends_the_requests(env, monkeypatch, capsys):
     assert "new=4 done=0 pending=2 errors=0 not_tried=2" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("damage", ["document", "attachment"])
+@pytest.mark.parametrize("damage", ["document", "error_response", "converted.md", "file.bin", "lock"])
 def test_damage_is_an_error_and_the_others_continue(env, capsys, damage):
-    env.put("701", ["31"])
+    path = env.put("701", ["31"])
     env.put("702", ["32"])
     if damage == "document":
-        (env.folder / "701.xml").write_bytes(b"<broken")
+        path.write_bytes(b"<broken")
+    elif damage == "error_response":
+        path.write_bytes(ERROR_RESPONSE)
+    elif damage == "lock":
+        (env.store.dir("31") / ".lock").mkdir(parents=True)  # The key cannot be locked.
     else:
         env.store.converted("31", "변환 본문\n")
-        env.store.write("31", "converted.md", b"changed")
+        env.store.write("31", damage, b"changed")
     assert env.run() == 1
     assert "701.xml" in capsys.readouterr().err
     assert env.requests == ["32"] and env.done() == {"501", "601", "702"}
+    if damage in ("converted.md", "file.bin"):
+        assert (env.store.dir("31") / damage).read_bytes() == b"changed"  # The evidence stays.
+    env.run("--all")  # This check reads what the compiler reads, so it does not read file.bin.
+    assert env.done() == {"501", "601", "702"} | ({"701"} if damage == "file.bin" else set())
+
+
+def test_source_name_that_the_ledger_cannot_hold(env, capsys):
+    env.put("7\t01", ["31"])
+    env.put("702", ["32"])
+    assert env.run() == 1
+    assert "cannot hold the source name" in capsys.readouterr().err
+    assert env.requests == ["32"] and env.done() == {"501", "601", "702"}
+    assert env.run("--all") == 1 and env.done() == {"501", "601", "702"}
 
 
 def test_unfinished_last_line_is_dropped(env):
@@ -169,16 +217,20 @@ def test_unfinished_last_line_is_dropped(env):
     assert text.startswith(complete) and text.count(b"\n") == 3 and text.endswith(b"\n")
 
 
-@pytest.mark.parametrize("state", ["missing", "damaged"])
-@pytest.mark.parametrize("options", [[], ["--list"]])
+@pytest.mark.parametrize("state, options", [
+    (state, options)
+    for state in (None, b"damaged", b"detail/\xff.xml\t" + b"a" * 64, b"../701.xml\t" + b"a" * 64)
+    for options in (["prepare-new"], ["prepare-new", "--list"], ["fetch", "--id", "701", "--retry-failed"])
+    if state or options[0] != "fetch"  # fetch does not need a ledger.
+])
 def test_unusable_ledger_stops_before_the_requests(env, state, options, capsys):
     """Criterion 5."""
     env.put("701", ["31"])
-    if state == "missing":
+    if state is None:
         env.ledger.unlink()
     else:
-        env.ledger.write_bytes(b"damaged\n" + env.ledger.read_bytes())
-    assert env.run(*options) == 1
+        env.ledger.write_bytes(state + b"\n" + env.ledger.read_bytes())
+    assert env.module.main(options) == 1
     assert env.requests == [] and str(env.ledger) in capsys.readouterr().err
 
 

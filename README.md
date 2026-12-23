@@ -233,16 +233,16 @@ python -m laws.import_laws --from-cache --attachments
 ```bash
 python -m laws.attachments prepare-new
 python -m admrules.attachments prepare-new
-python -m laws.attachments prepare-new --list   # 대상 번호만 출력. 아무것도 바꾸지 않음
+python -m laws.attachments prepare-new --list   # 대상만 출력. 아무것도 바꾸지 않음
 python -m laws.attachments prepare-new --all    # 요청과 변환 없이 모든 상세를 확인해 장부를 새로 만듦
 ```
 
 - 장부는 첨부 캐시 루트의 `prepared-<코퍼스>.tsv`입니다. 첨부 준비를 마친 상세의 원천 상대 경로와 sha256을 한 줄에 적습니다. 지금 내용이 장부와 다르거나 장부에 없는 상세가 대상입니다. 같은 경로가 여러 번 있으면 마지막 줄을 쓰고, sha256 자리의 `-`는 기록을 지웠다는 뜻입니다.
-- 바뀐 상세는 `core/enforcement_update.py`의 `SourceDigests`로 찾습니다. 크기, 수정 시각, 상태 변경 시각과 inode가 같으면 저장한 sha256을 씁니다. 이 값은 같은 폴더의 `source-digests-<코퍼스>.json`에 있고 지워도 다시 만듭니다. 처음 실행은 모든 상세를 읽습니다. 끊겨도 저장한 값은 다시 계산하지 않습니다.
+- 바뀐 상세는 `core/enforcement_update.py`의 `SourceDigests`로 찾습니다. 크기, 수정 시각, 상태 변경 시각과 inode가 같으면 저장한 sha256을 씁니다. 이 값은 같은 폴더의 `source-digests-<코퍼스>.json`에 있고 지워도 다시 만듭니다. 처음 실행은 모든 상세를 읽습니다. 끊겨도 저장한 값은 다시 계산하지 않습니다. `--list`는 값을 저장하지 않으므로, 첫 `prepare-new` 전에 돌리면 매번 모든 상세를 읽습니다.
 - 첨부가 모두 `변환됨`, `변환실패`, `수집실패`, `링크오류` 가운데 하나이면 장부에 적습니다. 일시 오류로 기다리는 첨부가 있는 상세는 적지 않고 다음 실행이 다시 봅니다. 일시 오류의 기준, 3일의 기다림과 무응답 한도는 아래 자동 첨부 준비와 같습니다. 한 실행에서 같은 첨부는 한 번만 시도합니다.
 - 읽을 수 없는 상세와 손상된 첨부는 오류로 알리고 나머지를 계속합니다. 오류가 있을 때만 종료 코드가 1입니다. 기다리는 첨부가 남은 것과 무응답 한도에서 멈춘 것은 오류가 아닙니다.
-- 장부가 없거나 줄이 손상됐으면 요청하기 전에 멈춥니다. 끝까지 적히지 않은 마지막 줄은 버립니다.
-- 처음 장부는 `--all`로 만듭니다. 장부에 로컬 경로와 시각이 없으므로, 캐시의 사본에서 만든 장부를 원래 캐시에도 쓸 수 있습니다. `--all`은 첨부의 `meta.json`, `convert.json`, `converted.md`만 읽습니다.
+- 장부가 없거나 줄이 손상됐으면 요청하기 전에 멈춥니다. 끝까지 적히지 않은 마지막 줄은 무시하고, 다음에 장부를 쓸 때 잘라 냅니다.
+- 처음 장부는 `--all`로 만듭니다. 장부에 로컬 경로와 시각이 없으므로, 캐시의 사본에서 만든 장부를 원래 캐시에도 쓸 수 있습니다. `--all`은 첨부의 `meta.json`, `convert.json`, `converted.md`만 읽습니다. 다음 두 경우에는 `--all`을 다시 돌립니다. 사본으로 장부를 만드는 동안 원래 캐시에서 `--retry-failed`를 돌린 경우와, 상세에서 첨부 링크를 읽는 코드가 바뀐 경우입니다. 장부는 상세의 내용만 비교하므로 두 변화를 알지 못합니다.
 - `fetch`, `convert`의 `--retry-failed`와 update의 `--retry-failed-attachments`는 고른 상세를 장부에서 먼저 지웁니다. 그래서 도중에 끊겨도 `prepare-new`가 다시 확인합니다. 장부에 적은 뒤 밖에서 지워지거나 손상된 첨부는 찾지 못합니다. 빌드가 알린 첨부를 고친 뒤 그 상세를 `--retry-failed`로 다시 고릅니다.
 - 다른 수집, 첨부 명령과 동시에 돌리지 않습니다. 정기 실행에서는 수집과 같은 잠금 안에서 돌립니다.
 - 재현: `python -m pytest tests/test_core/test_attachment_ledger.py --basetemp=<새 전용 경로>`.

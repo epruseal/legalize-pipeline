@@ -66,7 +66,7 @@ precedents/            # 판례 파이프라인 (python -m precedents.fetch_cach
 .github/workflows/     # CI/CD (daily-laws-update.yml, daily-precedent-update.yml 등)
 ```
 
-`admrules/attachments.py`와 `ordinances/attachments.py`는 행정규칙과 자치법규에 같은 첨부 명령을 제공합니다.
+`admrules/attachments.py`와 `ordinances/attachments.py`는 행정규칙과 자치법규에 같은 첨부 명령을 제공합니다. `prepare-new`는 법령과 행정규칙에만 있습니다.
 첨부 명령의 순서(fetch, convert, 빌드), 저장소 모드 불변식, kordoc 설치는 `README.md`의 첨부 원문 절에 있습니다.
 
 ### 런타임 워크스페이스
