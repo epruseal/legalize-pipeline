@@ -44,6 +44,8 @@ Python rebuild는 history MST와 detail MST의 합집합을 기존 순서로 정
 
 모든 명령은 `python -m laws.*` 형식으로 실행합니다.
 
+`laws.import_laws`, `laws.update`, `laws.rebuild`와 `laws.migrate_ministry_paths --execute`의 대상(`LEGALIZE_KR_REPO`)은 자기 Git 저장소의 최상위 폴더여야 합니다. 아니면 원천에 요청하거나 파일을 쓰기 전에 오류로 끝납니다(#168). `--dry-run`은 확인하지 않습니다.
+
 ### 전체 import (최초 실행)
 
 ```bash
@@ -112,7 +114,7 @@ python -m laws.audit_cache_vs_repo --json
 
 ### 증분 업데이트 (수동 실행)
 
-정기 실행의 명령과 시각은 상위 `AGENTS.md`의 "정기 워크플로" 절에 있습니다.
+정기 실행의 명령과 시각은 상위 `AGENTS.md`의 "정기 워크플로" 절에 있습니다. `LAW_OC`가 비어 있으면 수집하지 않고 종료 코드 1로 끝나며, 데이터 저장소, metadata와 checkpoint를 바꾸지 않습니다. `--dry-run`도 같습니다(#143).
 
 ```bash
 # 최근 14일

@@ -161,7 +161,7 @@ python -m precedents.fetch_cache --limit 100
 python -m precedents.fetch_cache --workers 3
 ```
 
-정기 갱신(`python -m precedents.update`, `daily-precedent-update.yml`)은 실패한 후보가 하나라도 있으면 통계 줄 뒤 종료 코드 1로 끝나고 워크플로는 push하지 않습니다. 자세한 판정은 `precedents/README.md`의 "정기 갱신" 절을 따릅니다.
+정기 갱신(`python -m precedents.update`, `daily-precedent-update.yml`)은 실패한 후보가 하나라도 있으면 통계 줄 뒤 종료 코드 1로 끝납니다. 워크플로는 그 실행의 성공 커밋을 검사한 뒤 push하고 실패로 끝납니다. 자세한 판정은 `precedents/README.md`의 "정기 갱신" 절을 따릅니다.
 
 ### 4. 이미지 파이프라인
 
@@ -312,10 +312,10 @@ LEGALIZE-KR-WORKSPACE-ROOT/
 
 파싱이 끝내 실패하면 두 경고 모두 나오지 않습니다. 복구 후 재시도도 실패하면 NUL을 제거한 첫 파서 입력의 오류 위치를 보고합니다. NUL 문제로 상세 실패 허용 목록에 있던 일련번호는 목록에서 제거했습니다. 연혁 수집에서 해당 상세 XML의 파싱이 다시 실패하면 알려진 실패가 아니라 오류로 집계합니다.
 
-## 캐시 다운로드
+## 기존 캐시 압축 파일
 
-사전 수집된 캐시 데이터는 [`legalize-kr/legalize-pipeline` 릴리즈 페이지](https://github.com/legalize-kr/legalize-pipeline/releases)에서
-`cache-YYYYMMDD.tar.zst.part*` 형태의 분할 압축 파일로 배포됩니다.
+캐시 압축 파일의 주간 배포는 끝났습니다. 공유 캐시는 `daily-cache-refresh.yml`이 매일 갱신합니다.
+이전에 배포한 `cache-YYYYMMDD.tar.zst.part*` 분할 압축 파일은 [`legalize-kr/legalize-pipeline` 릴리스 페이지](https://github.com/legalize-kr/legalize-pipeline/releases)에서 받을 수 있습니다.
 
 ```bash
 # 메타 워크스페이스 루트에서 모든 part 파일을 받은 뒤
@@ -384,7 +384,7 @@ Markdown 변환 규칙:
   - 법령 감사(`laws/audit_history_vs_git`): `rev-parse --verify --quiet HEAD`의 종료 코드 1은 unborn과 손상되거나 읽을 수 없는 ref에 같습니다. 게시 HEAD 확인이 unborn을 확인한 때만 빈 이력입니다.
   - 행정규칙 원 게시 대조(`admrules/snapshot.reconcile_published_selection`): 이력이 가리킨 blob을 읽지 못하면 재빌드 안내 대신 `Cannot read original publication: git cat-file<종료 상태>`로 거부합니다. 표기 형식만 다른 원 게시가 여럿이면 문구는 `Cannot read original publication blob`입니다. 본문이 다르면 종전처럼 재빌드를 안내합니다.
   - 캐시 manifest의 출처 커밋(`cache/pack.git_head`): 폴더나 그 `.git`이 없거나 HEAD가 unborn이면 종전처럼 `null`입니다. 자기 `.git`이 없는 폴더가 다른 저장소 안에 있으면 종전처럼 그 저장소의 HEAD를 적습니다. 그 밖의 실패(신호, 다른 종료 코드, git 실행 실패, 10초 초과)는 `null`이 '저장소 없음'과 구별되지 않으므로 `Cannot read the HEAD commit of <폴더 이름>: git rev-parse<종료 상태>` 등으로 manifest 생성을 멈춥니다.
-    - `legalize-kr` 출처는 법령 checkout(`LEGALIZE_KR_REPO`, 기본 `WORKSPACE_ROOT/legalize-kr`)의 HEAD입니다(#93). 종전에는 `--cache-root`의 부모 폴더(주간 릴리스 워크플로에서는 저장소가 아닌 `WORKSPACE_ROOT`)를 읽어 `null`이나 그 상위 저장소의 HEAD를 적었습니다. 그래서 #93 이전 manifest의 `legalize-kr` 값은 법령 저장소의 커밋이 아닙니다.
+    - `legalize-kr` 출처는 법령 checkout(`LEGALIZE_KR_REPO`, 기본 `WORKSPACE_ROOT/legalize-kr`)의 HEAD입니다(#93). 종전에는 `--cache-root`의 부모 폴더(지금은 없앤 주간 릴리스 워크플로에서는 저장소가 아닌 `WORKSPACE_ROOT`)를 읽어 `null`이나 그 상위 저장소의 HEAD를 적었습니다. 그래서 #93 이전 manifest의 `legalize-kr` 값은 법령 저장소의 커밋이 아닙니다.
     - `precedent-kr`는 늘 `null`(`manifest.md`에서는 `N/A`)입니다(#107). 판례 캐시에 대응하는 `precedent-kr` 커밋을 기록하지 않는다는 뜻이며, 저장소가 없거나 읽지 못했다는 뜻이 아닙니다. 판례 캐시의 원천은 국가법령정보센터 API이고 `precedent-kr`는 그 변환 결과입니다. `daily-cache-refresh.yml`은 `precedent-kr` 없이 판례 캐시를 갱신하므로, 러너에 남은 checkout이나 새 checkout의 HEAD는 캐시의 출처가 아닙니다.
   - 법령 경로 이전(`laws/migrate_ministry_paths --execute`): `git status` 실패를 깨끗한 작업 트리로 읽지 않고 멈춥니다.
   - 일일 워크플로의 셸 단계(#93): 네 `daily-*-update.yml`의 push 단계는 `git log origin/main..HEAD`가 실패하면 '새 커밋 없음'으로 건너뛰지 않고 `::error::Cannot list the commits to push: git log exited with status <상태>`로 단계를 실패시킵니다. `daily-precedent-update.yml`의 stale 파일 제거 단계는 `ls-files --error-unmatch`의 종료 코드 1만 '추적하지 않음'으로 읽고, 0과 1이 아니면 `::error::Cannot read the Git index for <파일>: git ls-files exited with status <상태>`와 Git의 stderr를 내고 실패합니다. 0이나 1이면 파일을 바꾸기 전에 `python3 -m core.git_index`로 위와 같은 index 대조를 하고, 실패하면 `::error::Cannot read the Git index for <파일>: the index check failed`로 실패합니다(#110). 커밋이 있는 저장소에 index 파일이 없을 때도 같습니다(#137). 이 단계는 `.gitignore`와 자기가 지운 파일만 경로로 지정해 커밋하므로, index에 다른 파일이 빠져 있어도 그 파일을 지우지 않습니다. `<상태>`는 bash의 종료 상태이며 신호는 128+신호 번호입니다. 다만 `git log`가 SIGINT로 끝나면 bash도 SIGINT로 끝나므로 오류 줄 없이 130으로 실패합니다. `daily-precedent-update.yml`의 파일 이름 길이 점검 단계도 `find`가 실패하면 '긴 이름 없음'으로 읽지 않고 `::error::Cannot check the filename lengths: find | awk exited with status <상태>`로 실패합니다(#108). 모든 self-hosted 워크플로의 venv 준비 단계는 러너 `python3`가 최소 버전보다 낮거나 실행되지 않으면 venv를 만들기 전에 `::error::Python <최소 버전> or later is required, but python3 is <실제 버전이나 오류>`로 실패합니다(#99). 어느 경우에도 push하지 않습니다. 재현: `tests/test_workflow_git_steps.py`가 YAML의 단계 스크립트를 `bash -e`로 실행합니다.

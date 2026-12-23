@@ -1,11 +1,11 @@
-"""Run the shell steps of the workflows with real and failed commands (#93, #99, #108, #110, #137).
+"""Run the shell steps of the workflows with real and failed commands (#93, #99, #108, #110, #118, #137).
 
 Each test reads the step script from the workflow YAML and runs it with ``bash -e``.
 GitHub Actions uses that command for a ``run`` step without ``shell`` on Linux.
 """
 
-import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -407,6 +407,94 @@ def test_length_step_fails_on_an_unreadable_directory(tmp_path):
     assert "locked" in result.stderr  # find's own message
 
 
+# --- result of the precedent job --------------------------------------------------------
+
+
+UPDATE_STEP = "Run precedent update"
+
+
+def run_precedent_job(tmp_path: Path, monkeypatch, update_status: int) -> tuple[bool, list[str], str, Path, Path]:
+    """Run the steps from the update step to the last step with the step conditions of Actions.
+
+    The update is a fake ``python`` that commits one document and exits with ``update_status``.
+    This function applies only the default condition ``success()``, ``always()`` and
+    ``continue-on-error``. It refuses every other condition and expression.
+    Return the success of the job, the names of the steps that ran, the output, the clone and its origin.
+    """
+    work, origin = clone_with_origin(tmp_path)
+    activate = tmp_path / "root" / ".venv" / "bin" / "activate"
+    activate.parent.mkdir(parents=True)
+    activate.write_text(f"python() {{ (cd '{work}' && echo new > new.md && git add new.md && git commit -qm new)"
+                        f" && return {update_status}; }}\n")
+    for name, value in {"WORKSPACE_ROOT": str(tmp_path / "root"), "PRECEDENT_KR_REPO": str(work),
+                        "PIPELINE_REPO": str(WORKFLOWS.parents[1])}.items():
+        monkeypatch.setenv(name, value)
+    job = steps("daily-precedent-update.yml")
+    names = [step.get("name") for step in job]
+    outcomes: dict[str, str] = {}
+
+    def expand(match: re.Match) -> str:
+        if default := re.fullmatch(r"inputs\.\w+ \|\| '(\d+)'", match[1]):
+            return default[1]
+        kind, step_id, field = match[1].split(".")
+        assert (kind, field) == ("steps", "outcome")
+        return outcomes[step_id]
+
+    success, ran, output = True, [], ""
+    for step in job[names.index(UPDATE_STEP):]:
+        condition = step.get("if", "success()")
+        assert condition in ("success()", "always()")
+        assert "shell" not in step
+        outcome = "skipped"
+        if success or condition == "always()":
+            folder = {"${{ env.PIPELINE_REPO }}": WORKFLOWS.parents[1], "${{ env.PRECEDENT_KR_REPO }}": work,
+                      None: tmp_path}[step.get("working-directory")]
+            result = run_step(re.sub(r"\$\{\{ (.+?) \}\}", expand, step["run"]), folder)
+            outcome = "failure" if result.returncode else "success"
+            ran.append(step["name"])
+            output += result.stdout + result.stderr
+            success = success and (outcome == "success" or step.get("continue-on-error") == "true")
+        if "id" in step:
+            outcomes[step["id"]] = outcome
+    return success, ran, output, work, origin
+
+
+UPDATE_ERROR = "::error::The precedent update failed"
+
+
+@pytest.mark.parametrize("status", [0, 1, 137])
+def test_precedent_job_pushes_the_commits_of_a_failed_update(tmp_path, identity, monkeypatch, status):
+    # #118: before, a failed update skipped the push, and the next checkout dropped the good commits.
+    success, ran, output, work, origin = run_precedent_job(tmp_path, monkeypatch, status)
+    assert success == (status == 0), output
+    assert (UPDATE_ERROR in output) == (status != 0)
+    assert {LENGTH_STEP, STALE_STEP} <= set(ran)
+    assert origin_tip(origin) == git(work, "rev-parse", "HEAD")
+    # The stale step runs before the push, so its commit is there too.
+    assert set(git(origin, "ls-tree", "--name-only", "main").splitlines()) == {".gitignore", "new.md"}
+
+
+@pytest.mark.parametrize("check", [LENGTH_STEP, STALE_STEP])
+@pytest.mark.parametrize("status", [0, 1])
+def test_precedent_job_does_not_push_when_a_check_fails(tmp_path, identity, monkeypatch, status, check):
+    if check == LENGTH_STEP:
+        fake_find(tmp_path, monkeypatch, f"echo ./{'a' * 256}")
+    else:
+        wrap_git(tmp_path, monkeypatch, '*" ls-files --error-unmatch "*', "exit 128")
+    success, ran, output, work, origin = run_precedent_job(tmp_path, monkeypatch, status)
+    assert not success
+    assert (UPDATE_ERROR in output) == (status != 0)
+    assert check in ran and "Push changes" not in ran
+    assert git(work, "log", "-1", "--format=%s") == "new"
+    assert git(origin, "log", "-1", "--format=%s", "main") == "initial"
+
+
+def test_only_the_precedent_update_continues_after_a_failure():
+    # The other push workflows stop at a failed update. A failed setup step stops this one too.
+    assert [(name, step["name"]) for name in PUSH_WORKFLOWS for step in steps(name) if "continue-on-error" in step] \
+        == [("daily-precedent-update.yml", UPDATE_STEP)]
+
+
 # --- venv step --------------------------------------------------------------------------
 
 
@@ -465,61 +553,3 @@ def test_venv_step_accepts_the_minimum_python(venv_step, tmp_path, workflow, ver
     assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
     assert calls == [f"python3 -m venv {tmp_path}/root/.venv", "activate",
                      "pip install -r pipeline/requirements.txt"]
-
-
-# --- manifest source -------------------------------------------------------------------
-
-
-def manifest_step() -> tuple[dict, dict]:
-    workflow = load("weekly-cache-release.yml")
-    (step,) = [s for s in workflow["jobs"]["release"]["steps"] if s.get("name") == "Generate manifest"]
-    assert "shell" not in step
-    return workflow["env"], step
-
-
-@pytest.mark.parametrize("law_repo", ["workflow", "elsewhere", "unset"])
-def test_manifest_records_the_law_checkout_head(tmp_path, monkeypatch, law_repo):
-    # #93: the manifest read legalize-kr from WORKSPACE_ROOT, which is not a repository.
-    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
-    github_workspace = tmp_path / "workspace"
-    env, step = manifest_step()
-    values = {key: value.replace("${{ github.workspace }}", str(github_workspace))
-              for key, value in env.items() if "secrets." not in value}
-    workspace_root = Path(values["WORKSPACE_ROOT"])
-    # The workflow puts the law checkout at WORKSPACE_ROOT/legalize-kr.
-    assert Path(values["LEGALIZE_KR_REPO"]) == workspace_root / "legalize-kr"
-    default_law = new_repo(workspace_root / "legalize-kr", commit="default law")
-    law = default_law
-    if law_repo == "elsewhere":
-        law = new_repo(tmp_path / "other-law", commit="other law")
-        values["LEGALIZE_KR_REPO"] = str(law)
-    elif law_repo == "unset":
-        del values["LEGALIZE_KR_REPO"]
-    persistent = tmp_path / "persistent-cache"
-    (persistent / "detail").mkdir(parents=True)
-    (persistent / "detail" / "1.xml").write_text("x")
-    (workspace_root / ".cache").symlink_to(persistent)
-    (github_workspace / "staging").mkdir()
-    (github_workspace / "staging" / "cache-x.tar.zst.part000").write_text("part")
-    # The workflow venv: its `python` runs this Python. A wrapper keeps the venv of this
-    # Python. A symbolic link would run the base interpreter without the venv packages.
-    bin_dir = workspace_root / ".venv" / "bin"
-    bin_dir.mkdir(parents=True)
-    (bin_dir / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
-    (bin_dir / "python").chmod(0o755)
-    (bin_dir / "activate").write_text(f'PATH="{bin_dir}:$PATH"\n')
-    pipeline = Path(__file__).resolve().parents[1]
-    assert step["working-directory"] == "${{ env.PIPELINE_REPO }}"
-    environment = {k: v for k, v in os.environ.items() if k != "LEGALIZE_KR_REPO"}
-    # The workflow checkout has no .env. A local .env must not set LEGALIZE_KR_REPO here.
-    # python-dotenv reads PYTHON_DOTENV_DISABLED from version 1.2.0.
-    environment.update(values, GITHUB_WORKSPACE=str(github_workspace), PYTHON_DOTENV_DISABLED="1")
-    result = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=pipeline, env=environment,
-                            capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    manifest = json.loads((github_workspace / "staging" / "manifest.json").read_text())
-    head = git(law, "rev-parse", "HEAD")
-    assert manifest["source_commits"]["legalize-kr"] == head
-    if law_repo == "elsewhere":
-        assert head != git(default_law, "rev-parse", "HEAD")
-    assert f"| legalize-kr | `{head}` |" in (github_workspace / "staging" / "manifest.md").read_text()

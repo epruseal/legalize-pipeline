@@ -30,7 +30,7 @@ from .converter import (
 )
 from .failures import clear_failed
 from .git_engine import commit_law
-from core.git_engine import commit_exists
+from core.git_engine import commit_exists, require_own_repository
 from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, migrate_law_path, pending_law_metadata, require_monotonic_revision
 from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
 from core.publication import PublicationReadError, document_fields
@@ -198,10 +198,9 @@ def update(
     from core.recovery import pending
     pending(KR_DIR.parent)
     if not LAW_API_KEY:
+        # Stop before main() writes metadata.json (#143).
         logger.error("No API key (LAW_OC) configured. Cannot update.")
-        if not dry_run:
-            require_resolved(KR_DIR.parent)
-        return 0
+        raise SystemExit(1)
 
     reset_path_registry()
     if not dry_run:
@@ -504,6 +503,8 @@ def main():
     add_compiler_arguments(parser)
     add_preparation_arguments(parser)
     args = parser.parse_args()
+    if not args.dry_run:
+        require_own_repository(KR_DIR.parent)
     from core.compiler_handoff import require_compiler_handoff
     require_compiler_handoff(KR_DIR.parent, "laws", manifest=args.compiler_manifest,
                              attachments=args.compiler_attachments,

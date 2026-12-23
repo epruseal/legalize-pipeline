@@ -58,11 +58,14 @@ class RevisionGuard:
     """Guard the revisions of one import. Without ``commit``, only delete the replaced files.
 
     ``current`` gives the path of each identity in the work tree. The guard keeps it correct after each revision.
+    ``older`` gives the paths of the older documents of an identity in the work tree. A revision deletes them too (#169).
     """
 
-    def __init__(self, repo_dir: Path, key_of: Callable[[dict], tuple[str, tuple]], current: dict[str, str], *, commit: bool):
+    def __init__(self, repo_dir: Path, key_of: Callable[[dict], tuple[str, tuple]], current: dict[str, str], *, commit: bool,
+                 older: dict[str, list[str]] | None = None):
         self.repo_dir = Path(repo_dir)
         self.current = current
+        self._older = older or {}
         self.commit = commit
         self.tip = source_tip(self.repo_dir) if commit else ""
         self._lost: dict[str, dict[str, tuple]] = {}
@@ -94,7 +97,7 @@ class RevisionGuard:
         # Do not delete a newer document. Another document can also have the path of a lost document now.
         lost = [path for path, lost_version in self._lost.get(identity, {}).items()
                 if lost_version <= version and not os.path.lexists(self.repo_dir / path)]
-        stale = [path for path in dict.fromkeys([previous_path, *lost]) if path and path != new_path]
+        stale = [path for path in dict.fromkeys([previous_path, *self._older.get(identity, ()), *lost]) if path and path != new_path]
         if not self.commit:
             self._set_current(identity, new_path)
             yield self._delete(stale)
@@ -119,6 +122,7 @@ class RevisionGuard:
             except Exception:
                 logger.exception("Cannot put back the files of a failed revision: ID=%s", identity)
             raise
+        self._older.pop(identity, None)
         # The commit deleted the lost documents, but not a newer one.
         self._lost[identity] = {path: lost for path, lost in self._lost.get(identity, {}).items() if lost > version}
         for path in paths:

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -17,13 +18,13 @@ ADD = '*" add "*'
 INCOMPLETE = "Precedent update incomplete"
 
 
-def _xml(serial: str) -> bytes:
+def _xml(serial: str, *, case: str = "", day: str = "") -> bytes:
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <PrecService>
   <판례정보일련번호>{serial}</판례정보일련번호>
   <사건명>테스트</사건명>
-  <사건번호>2024다{serial}</사건번호>
-  <선고일자>2024010{serial[-1]}</선고일자>
+  <사건번호>2024다{case or serial}</사건번호>
+  <선고일자>2024010{day or serial[-1]}</선고일자>
   <법원명>대법원</법원명>
   <법원종류코드>400201</법원종류코드>
   <사건종류명>민사</사건종류명>
@@ -62,12 +63,13 @@ def cache_root(tmp_path, monkeypatch):
     return root
 
 
-def _cli(repo: Path, *args: str, serials=("1", "2"), fail=(), no_result=(), merge_streams=False):
+def _cli(repo: Path, *args: str, serials=("1", "2"), fail=(), no_result=(), cases=None, merge_streams=False):
     spec = {
         "serials": list(serials),
         "fail": list(fail),
         "no_result": list(no_result),
-        "xml": {s: _xml(s).decode("utf-8") for s in serials},
+        "xml": {s: _xml(s, **({"case": cases.get(s, "1"), "day": "1"} if cases is not None else {})).decode("utf-8")
+                for s in serials},
         "args": ["--output-dir", str(repo), *args],
     }
     env = os.environ.copy()
@@ -145,6 +147,50 @@ def test_failed_detail_api_call_fails_and_the_rest_is_committed(tmp_path, cache_
     result = _cli(repo, fail=["1"])
     _assert_failed(result, _stats(committed=1, errors=1), 1)
     assert _serial_commits(repo) == ["판례일련번호: 2"]
+
+
+def _documents(repo: Path) -> dict[str, str]:
+    """Return the serial of each committed document by its name without the common part."""
+    names = git(repo, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+    return {Path(name).stem.removeprefix("대법원_2024-01-01_"):
+            re.search(r"^판례일련번호: '?(\d+)", git(repo, "show", f"HEAD:{name}"), re.M)[1] for name in names}
+
+
+# Each run is (serials, options). ``commit_fails`` is a serial. All the documents have the same name,
+# but serial 3 is the merged case "1, 2", so its name is the name that serial 2 gets as a suffix.
+@pytest.mark.parametrize("runs, expected", [
+    # Serial 1 reserves the name and fails, so serial 2 gets the suffix. Then serial 1 is gone.
+    ([(["1", "2"], {"commit_fails": "1"}), (["1", "2"], {"no_result": ["1"]})], {"2024다1_2": "2"}),
+    # Serial 1 fails before it reserves the name, so serial 2 gets the name.
+    ([(["1", "2"], {"fail": ["1"]}), (["1", "2"], {})], {"2024다1": "2", "2024다1_1": "1"}),
+    # Serial 2 has the name. Serial 1 comes first, reserves the name and fails.
+    ([(["2"], {}), (["1", "2"], {"commit_fails": "1"}), (["2"], {})], {"2024다1": "2"}),
+    # Serial 1 fails, and serial 2 gets the suffix twice. Then serial 1 is gone.
+    ([(["3"], {}), (["1", "2"], {"commit_fails": "1"}), (["2"], {})], {"2024다1_2": "3", "2024다1_2_2": "2"}),
+    # #176: no failure. The order is the string order, so serial 10 comes before serial 9.
+    ([(["9"], {}), (["9", "10"], {})], {"2024다1": "9", "2024다1_10": "10"}),
+    # #176: the source publishes the smaller serial later.
+    ([(["2"], {}), (["1", "2"], {})], {"2024다1": "2", "2024다1_1": "1"}),
+    # Serial 1 has the name and serial 3 has the suffixed name. Serial 2 must not replace serial 3.
+    ([(["1", "3"], {}), (["2"], {})], {"2024다1": "1", "2024다1_2": "3", "2024다1_2_2": "2"}),
+], ids=["commit-fails", "detail-fails", "published-then-fails", "suffix-twice", "more-digits", "smaller-later",
+        "suffix-taken"])
+def test_a_document_keeps_its_published_path(tmp_path, cache_root, monkeypatch, runs, expected):
+    # #118: the workflow pushes the commits of a failed run, so the next run must accept its paths.
+    repo = new_repo(tmp_path / "repo", commit="initial")
+    for index, (serials, options) in enumerate(runs):
+        options = dict(options)
+        commit_fails = options.pop("commit_fails", None)
+        with monkeypatch.context() as patch:
+            if commit_fails:
+                (tmp_path / str(index)).mkdir()
+                wrap_git(tmp_path / str(index), patch, f'*"판례일련번호: {commit_fails} "*', "exit 1")
+            result = _cli(repo, serials=serials, cases={"3": "1, 2"}, **options)
+        assert result.returncode == int("commit_fails" in runs[index][1] or "fail" in options), result.stderr
+        # The next workflow run starts from a clean checkout.
+        git(repo, "reset", "-q", "--hard")
+        git(repo, "clean", "-qfd")
+    assert _documents(repo) == expected
 
 
 def test_failed_markdown_write_fails(tmp_path, cache_root):

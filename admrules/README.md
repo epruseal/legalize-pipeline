@@ -73,12 +73,12 @@ If the commit of a revision fails, the import puts its files and its index entri
 The import counts an error and continues with the next revision.
 Run the same command again in the same checkout to publish the failed revision.
 If a newer revision of that identity is already published, the failed one is not published.
-The next import that selects it puts it in recovery. Only a repeal that has no newer document makes a commit, without a file change.
+The next import that selects it puts it in recovery. A repeal that has no document makes a commit without a file change.
 If the process was killed, the next import finds the files that `HEAD` has and the work tree does not.
 It deletes such a file from `HEAD` only with a revision of the same identity.
 It does not delete a newer revision, and it does not commit or restore other missing files.
-An import with `--limit` or a partial update does not publish a body that is older than such a file,
-or older than a published repeal. The body waits for recovery, and the command fails.
+An import with `--limit` or a partial update does not publish a body or a repeal that is older than such a file.
+It also does not publish a body that is older than a published repeal. The revision waits for recovery, and the command fails.
 If the repeal is not in the input, the import reads its date from the detail cache.
 Without a date in the detail, it uses the date of the commit. That date is not before 1970, so a body from before 1970 also waits.
 A repeal that had no source date has 2000-01-01 there.
@@ -87,7 +87,9 @@ With `--commit`, it also reserves the paths of the files that `HEAD` has and the
 A new rule with the same name gets a suffix, also when the owner of the path leaves it in the same import.
 A rebuild in a repository without a commit does not reserve the paths of an earlier render.
 Before you use `--commit`, make the documents of the work tree the same as in `HEAD`.
-If the output of an import without `--commit` is still there, the import can replace a newer document or another document of `HEAD`.
+The output of an import without `--commit` can hide a newer document or another rule of `HEAD`.
+The import does not publish a revision that would replace the hidden document, or a revision of the hidden rule at another path.
+It counts an error. Make the documents the same as in `HEAD`, then run the same command again.
 With `--commit`, the target must be the top folder of its own Git repository. If it is not, the import stops before it writes a file.
 Commit your own changes to a document before an import. A published revision or a killed import overwrites them.
 After a failed commit, the import does not restore the stages of a merge conflict or a `git add -N` mark.
@@ -135,7 +137,7 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 - 당회 응답은 한 번만 수집합니다. 원천이 수집 중에 바뀌어 처음부터 다시 수집하면 앞 응답을 버리고 다시 요청합니다. 응답의 명시적 ID와 일련번호, 종류, 원문 유무를 확인합니다. 충돌 판본에는 상세 부재 면제를 적용하지 않습니다. 다른 판본의 면제는 유지합니다.
 - `source-evidence/<실행 ID>/`에 판본별 XML, 렌더링 결과, 관측 시각과 검증 해시를 보존합니다. `source_run.replay`는 따로 보관한 영수증 해시와 파일을 대조합니다. 이 대조는 그 실행만 재현하며 새 실행의 원천 증명이 아닙니다.
 - 원 게시 이력은 유지합니다. 현행 선택분만 표식 없는 현행 트리 커밋으로 정정합니다. 비현행판은 증거만 남깁니다. 다음 증분은 이전 결정표를 재사용하지 않습니다.
-- 목록, 일반 상세, 누락 복구와 충돌 조회는 기존 일일 예산을 공유합니다. HTTP 재시도와 무결과 재확인도 요청마다 차감합니다. 전체 증분 게시가 아닌 실행도 시도마다 한도를 검사하고 장부에 적습니다. `fetch_cache --skip-quota-check`는 한도를 검사하지 않고 장부에만 적습니다. 같은 실행의 응답 재사용은 차감하지 않습니다. 한도 초과나 원천 확인 실패는 게시를 중단합니다. 다른 코퍼스와 병렬로 예산 파일을 쓰지 마십시오.
+- 목록, 일반 상세, 누락 복구와 충돌 조회는 기존 일일 예산을 공유합니다. HTTP 재시도와 무결과 재확인도 요청마다 차감합니다. 전체 증분 게시가 아닌 실행도 시도마다 한도를 검사하고 장부에 적습니다. `fetch_cache --skip-quota-check`는 한도를 검사하지 않고 장부에만 적습니다. 같은 실행의 응답 재사용은 차감하지 않습니다. 한도 초과나 원천 확인 실패는 게시를 중단합니다. 정기 갱신과 캐시 갱신 워크플로는 같은 장부에 예산 300,000건을 쓰고 둘 다 30%를 남깁니다. 이 값은 운영 한도이며 원천이 공개한 할당량이 아닙니다. 다른 코퍼스와 병렬로 예산 파일을 쓰지 마십시오.
 - 증분 게시에서 기게시 상세를 복구하기 직전에 일련번호 중복, 캐시 적중과 유효한 면제를 제외합니다. 결손이 없으면 검사하지 않습니다. 결손이 있으면 일일 장부의 여유와 활성 예약의 잔량을 각각 확인합니다. 예약 모듈이 없는 구버전은 일일 장부만 확인합니다. 한쪽이라도 결손 수보다 적으면 복구 요청을 보내지 않고 전체 결손 수(`count`)를 보고합니다. 같은 값이면 허용합니다.
 - 일괄 검사는 예산을 차감하거나 확보하지 않습니다. 동시 사용이나 재시도로 복구가 중단될 수 있습니다. 격리 실행에서는 송신할 때마다 예약 잔량과 미결 상태를 먼저 확인합니다. 일일 장부는 한 번 읽고 같은 데이터로 한도를 검사하고 기록합니다. 두 한도가 동시에 소진되면 예약 오류가 우선합니다.
 - 정상 한도 거부 시 해당 시도는 양쪽 사용량을 늘리지 않습니다. 예약 거부는 봉인을 유지하고 일일 거부는 다시 봉인합니다. 예외가 실행 범위 밖으로 전파되면 정산하지 않고 예약 원금 전액을 미결로 유지합니다.

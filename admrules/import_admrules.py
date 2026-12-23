@@ -62,8 +62,10 @@ def metadata_from_raw(raw_xml: bytes | str) -> dict:
 def build_commit_msg(metadata: dict) -> str:
     serial = str(metadata.get("행정규칙일련번호", ""))
     rule_type = metadata.get("행정규칙종류") or "행정규칙"
+    title = f"{rule_type}: {metadata.get('행정규칙명', '')} ({metadata.get('발령번호', '')})"
     return "\n".join([
-        f"{rule_type}: {metadata.get('행정규칙명', '')} ({metadata.get('발령번호', '')})",
+        # The publication evidence reads only a message with a title of one line (#175).
+        re.sub(r"[\r\n]+", " ", title),
         "",
         f"행정규칙일련번호: {serial}",
         f"행정규칙ID: {metadata.get('행정규칙ID', '')}",
@@ -114,6 +116,31 @@ def _newest_repeal(repeals: dict[str, str]) -> tuple:
         issued = format_date(metadata_from_raw(raw).get("발령일자", "")) if raw else ""
         versions.append(_document_key({"발령일자": issued or date, "행정규칙일련번호": serial})[1])
     return max(versions)
+
+
+def _is_hidden(repo_dir: Path, state, path: str, shown: dict, identity: str, version: tuple) -> bool:
+    """Tell whether HEAD has a newer document or another rule at ``path`` that the work tree does not show.
+
+    A render without a commit can replace a document (#171). ``shown`` has the fields of the work tree.
+    Without such a render, the evidence in memory shows the same revision, and this function reads nothing.
+    """
+    blob = state.paths.get(path.encode())
+    if blob is None or all(str(state.fields[blob].get(key) or "") == str(shown.get(key) or "") for key in ("행정규칙ID", "행정규칙일련번호")):
+        return False
+    from core.publication import document_fields, read_blob
+    owner, published = _document_key(document_fields(read_blob(repo_dir, blob), cached=False))
+    return owner != identity or published > version
+
+
+def _is_covered(state, path: str, identity: str) -> bool:
+    """Tell whether HEAD has a document of ``identity`` that a revision with the body ``path`` does not replace.
+
+    Use this only when the work tree has no document of ``identity`` and none is missing from it. The file of
+    another rule, or a file without a readable identity, then covers the document (#171).
+    """
+    blob = state.paths.get(path.encode())
+    replaced = blob is not None and str(state.fields[blob].get("행정규칙ID") or "") == identity
+    return state.counts[("admrules", identity)] > replaced
 
 
 def _frontmatter_from_markdown(path: Path) -> dict:
@@ -360,11 +387,17 @@ def import_from_cache(
                 state = publication_state(repo_dir)
                 done = ("admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]) in state.records
                 repeals = state.repeals.get(entry["identity"], {})
-                del state  # A later read must not hold two states.
                 if done:
                     counters["skipped"] += 1
                     continue
-                owner, version = _document_key(_frontmatter_from_markdown(repo_dir / previous_path) if previous_path else {})
+                current = _frontmatter_from_markdown(repo_dir / previous_path) if previous_path else {}
+                owner, version = _document_key(current)
+                hidden = direct and (
+                    owner != entry["identity"] and not guard.newest_lost(entry["identity"])
+                    and _is_covered(state, rel_path, entry["identity"])
+                    or any(_is_hidden(repo_dir, state, path, current if path == previous_path else {}, entry["identity"], _sort_key(entry)[:2])
+                           for path in {previous_path, rel_path} if path))
+                del state  # A later read must not hold two states.
                 if previous_path and owner != entry["identity"]:
                     if original_publications is not None:
                         raise RebuildRequired("Administrative rule rebuild required: stale path has another owner")
@@ -375,12 +408,16 @@ def import_from_cache(
                     if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):
                         defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                     continue
-                if direct and not entry["repeal"] and _sort_key(entry)[:2] < max(
-                        _newest_repeal(repeals), guard.newest_lost(entry["identity"])):
+                if direct and _sort_key(entry)[:2] < max(
+                        () if entry["repeal"] else _newest_repeal(repeals), guard.newest_lost(entry["identity"])):
                     logger.warning("Deferred admrule serial=%s: ID=%s has a newer repeal or document in HEAD",
                                    entry["serial"], entry["identity"])
                     defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                     continue
+                if hidden:
+                    # A recovery record would stay after the correction of the work tree. An error does not.
+                    raise ValueError(f"The work tree hides a document of HEAD: serial={entry['serial']} ID={entry['identity']}; "
+                                     "make the documents of the work tree the same as in HEAD, then run the import again")
                 if original_publications is not None and not entry["repeal"]:
                     reset_path_registry()
                     reserve_publication_paths(repo_dir, original_publications)

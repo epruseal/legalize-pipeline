@@ -9,7 +9,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
 
 from cache.pack import collect_files, collect_source_commits, git_head
 from core.publication import PublicationReadError
@@ -105,10 +104,13 @@ def test_collect_source_commits_refuses_a_failed_law_head_read(tmp_path: Path, m
         collect_source_commits(law)
 
 
-def test_manifest_does_not_record_a_leftover_precedent_checkout(tmp_path: Path):
-    # #107: this is the layout of weekly-cache-release.yml on a self-hosted runner.
-    # daily-precedent-update.yml leaves WORKSPACE_ROOT/precedent-kr there.
+@pytest.mark.parametrize("law_repo", ["default", "elsewhere"])
+def test_manifest_records_the_law_checkout_and_no_leftover_precedent_checkout(tmp_path: Path, monkeypatch, law_repo):
+    # This is the layout of a self-hosted runner. The weekly release workflow used it until #156.
+    # #107: daily-precedent-update.yml leaves WORKSPACE_ROOT/precedent-kr there.
     # Before #107, pack.py read precedent-kr beside WORKSPACE_ROOT.
+    # #93: pack.py read legalize-kr from WORKSPACE_ROOT, which is not a repository.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
     workspace_root = tmp_path / "workspace" / "LEGALIZE-KR-WORKSPACE-ROOT"
     law = new_repo(workspace_root / "legalize-kr", commit="law")
     new_repo(workspace_root / "precedent-kr", commit="leftover")
@@ -119,9 +121,13 @@ def test_manifest_does_not_record_a_leftover_precedent_checkout(tmp_path: Path):
     (workspace_root / ".cache").symlink_to(persistent)
     staging = tmp_path / "staging"
     staging.mkdir()
-    # Set each path, so that a local .env cannot replace it. load_dotenv keeps existing variables.
-    env = dict(os.environ, WORKSPACE_ROOT=str(workspace_root), LEGALIZE_KR_REPO=str(law),
+    # A local .env must not set a path. python-dotenv reads PYTHON_DOTENV_DISABLED from version 1.2.0.
+    env = dict(os.environ, WORKSPACE_ROOT=str(workspace_root), PYTHON_DOTENV_DISABLED="1",
                PRECEDENT_KR_REPO=str(workspace_root / "precedent-kr"))
+    env.pop("LEGALIZE_KR_REPO", None)
+    if law_repo == "elsewhere":
+        law = new_repo(tmp_path / "other-law", commit="other law")
+        env["LEGALIZE_KR_REPO"] = str(law)
     subprocess.run(
         [sys.executable, "-m", "cache.pack", "--staging", str(staging),
          "--cache-root", str(workspace_root / ".cache"),
@@ -132,7 +138,9 @@ def test_manifest_does_not_record_a_leftover_precedent_checkout(tmp_path: Path):
     assert list(commits) == ["legalize-pipeline", "legalize-kr", "precedent-kr"]
     assert commits["legalize-kr"] == git(law, "rev-parse", "HEAD")
     assert commits["precedent-kr"] is None
-    assert "| precedent-kr | N/A |" in (staging / "manifest.md").read_text(encoding="utf-8")
+    markdown = (staging / "manifest.md").read_text(encoding="utf-8")
+    assert f"| legalize-kr | `{commits['legalize-kr']}` |" in markdown
+    assert "| precedent-kr | N/A |" in markdown
 
 
 PIPELINE = Path(__file__).resolve().parents[2]
@@ -150,6 +158,7 @@ def unpack_commands(markdown: str) -> str:
 def test_unpack_commands_put_the_released_archive_below_the_cache_folder(tmp_path: Path, guide):
     # #146: the commands put detail/, history/ and the others beside .cache. The release notes
     # also named a file of the next day, because the archive build passed UTC midnight.
+    # The weekly release workflow is gone (#156), but its releases stay available for download.
     root, staging, user = tmp_path / "root", tmp_path / "staging", tmp_path / "user"
     names = ("detail", "history", "precedent", "images", "admrule", "ordinance")
     for name in names:
@@ -159,11 +168,12 @@ def test_unpack_commands_put_the_released_archive_below_the_cache_folder(tmp_pat
     # An interrupted run left these files. cache-20261031 was built in this state.
     for name in ("cache-20191226.tar.zst.part000", "manifest.json", "manifest.md"):
         (staging / name).write_text("leftover")
-    workflow = yaml.safe_load((PIPELINE / ".github/workflows/weekly-cache-release.yml").read_text(encoding="utf-8"))
-    (step,) = [s for s in workflow["jobs"]["release"]["steps"] if s.get("name") == "Build archive with split"]
-    # TAG has the date from before the build. It is not the current date here.
-    env = dict(os.environ, WORKSPACE_ROOT=str(root), GITHUB_WORKSPACE=str(tmp_path), TAG="cache-20200102")
-    subprocess.run(["bash", "-e", "-c", step["run"]], env=env, check=True)
+    # The workflow built the published archives with this command. The date is not the current date here.
+    subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c",
+         'tar --use-compress-program="zstd -19 --long=27 -T0" -cf - -C .cache "$@" '
+         '| split -b 1900M -d -a 3 - "$STAGING/cache-20200102.tar.zst.part"', "bash", *names],
+        cwd=root, env=dict(os.environ, STAGING=str(staging)), check=True)
 
     if guide == "README":
         commands = unpack_commands((PIPELINE / "README.md").read_text(encoding="utf-8"))
@@ -173,13 +183,14 @@ def test_unpack_commands_put_the_released_archive_below_the_cache_folder(tmp_pat
         subprocess.run(
             [sys.executable, "-m", "cache.pack", "--staging", str(staging), "--cache-root", str(root / ".cache"),
              "--manifest", str(tmp_path / "manifest.json"), "--markdown", str(markdown)],
-            cwd=PIPELINE, env=dict(env, LEGALIZE_KR_REPO=str(tmp_path / "no-law-repo")), check=True,
+            cwd=PIPELINE, env=dict(os.environ, WORKSPACE_ROOT=str(root), LEGALIZE_KR_REPO=str(tmp_path / "no-law-repo")),
+            check=True,
         )
         notes = markdown.read_text(encoding="utf-8")
         assert "`cache-20200102.tar.zst.part*`" in notes  # the download guide
         commands = unpack_commands(notes)
 
-    # The user has only the parts of the release. The workflow uploads the parts of TAG.
+    # The user has only the parts of the release.
     user.mkdir()
     for part in staging.glob("cache-20200102.tar.zst.part*"):
         shutil.copy(part, user)

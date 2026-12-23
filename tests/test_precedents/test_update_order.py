@@ -253,12 +253,42 @@ def test_resolve_output_path_is_the_same_with_and_without_the_file(two_docs, pat
     assert update_mod._resolve_output_path(path, parsed, two_docs) == expected
 
 
+@pytest.mark.parametrize("documents, path, expected", [
+    # Serial 3 is the merged case "1, 2", so its name is the name that serial 2 gets as a suffix.
+    ({"1_2": "3", "1_2_2": "2"}, "1", "1_2_2"),
+    ({"1": "2"}, "1_2", "1"),
+    ({"1": "1", "1_2": "3"}, "1", "1_2_2"),
+    ({"1_2": "2"}, "1", "1_2"),
+    # Another document of this run has the name without the suffix, but it has no file yet.
+    ({}, "1_2", "1_2"),
+], ids=["suffix twice", "suffix reserved", "suffix taken", "suffix once", "new with suffix"])
+def test_resolve_output_path_keeps_its_document_and_no_other(tmp_path, documents, path, expected):
+    for name, serial in documents.items():
+        (tmp_path / f"{name}.md").write_text(f"---\n판례일련번호: '{serial}'\n---\n", encoding="utf-8")
+    assert update_mod._resolve_output_path(f"{path}.md", {"판례정보일련번호": "2"}, tmp_path) == f"{expected}.md"
+
+
 @pytest.mark.parametrize("damage", [damage_head_ref, _remove_blob], ids=["reference", "blob"])
 def test_resolve_output_path_refuses_a_document_that_head_cannot_give(two_docs, damage):
     damage(two_docs)
     (two_docs / "민사/200.md").unlink()
     with pytest.raises(RuntimeError, match="Cannot|unable to read"):
         update_mod._resolve_output_path("민사/200.md", {"판례정보일련번호": "300"}, two_docs)
+
+
+@pytest.mark.parametrize("name", ["1", "1_2", "1_2_2"])
+@pytest.mark.parametrize("path", ["1", "1_2"])
+def test_resolve_output_path_does_not_call_git_for_an_existing_file(tmp_path, monkeypatch, path, name):
+    (tmp_path / f"{name}.md").write_text("---\n판례일련번호: '2'\n---\n", encoding="utf-8")
+    monkeypatch.setattr(update_mod, "_head_serial", lambda *args: pytest.fail("Git call"))
+    assert update_mod._resolve_output_path(f"{path}.md", {"판례정보일련번호": "2"}, tmp_path) == f"{name}.md"
+
+
+def test_resolve_output_path_refuses_when_other_documents_have_every_path(tmp_path):
+    for name in ("1", "1_2", "1_2_2"):
+        (tmp_path / f"{name}.md").write_text("---\n판례일련번호: '9'\n---\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Other documents have every path of 2"):
+        update_mod._resolve_output_path("1.md", {"판례정보일련번호": "2"}, tmp_path)
 
 
 def test_resolve_output_path_ignores_an_error_about_another_object(two_docs):
@@ -275,6 +305,7 @@ def test_resolve_output_path_without_a_commit_keeps_the_path(tmp_path):
 
 
 def test_run_uses_id_window_without_persisting_probe_no_result(monkeypatch, tmp_path):
+    new_repo(tmp_path)
     added_no_result: list[str] = []
     committed: list[tuple[str, bool]] = []
 
@@ -324,6 +355,7 @@ def test_run_uses_id_window_without_persisting_probe_no_result(monkeypatch, tmp_
 
 
 def test_run_records_date_search_no_result(monkeypatch, tmp_path):
+    new_repo(tmp_path)
     added_no_result: list[str] = []
 
     monkeypatch.setattr(
@@ -351,6 +383,7 @@ def test_run_records_date_search_no_result(monkeypatch, tmp_path):
 
 
 def test_run_refreshes_recent_candidates_and_allows_update_commits(monkeypatch, tmp_path):
+    new_repo(tmp_path)
     calls: list[tuple[str, bool]] = []
     committed: list[bool] = []
 
