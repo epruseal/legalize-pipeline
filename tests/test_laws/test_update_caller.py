@@ -520,6 +520,7 @@ def test_update_backfills_valid_cache_missing_msts_outside_search_window(
 
     class AuditStub:
         missing_in_git_with_valid_detail = missing
+        missing_in_git_without_valid_detail = []
 
     audit_calls = []
 
@@ -630,6 +631,7 @@ def test_historical_backfill_requires_rebuild_before_writing(
 
     class AuditStub:
         missing_in_git_with_valid_detail = [missing]
+        missing_in_git_without_valid_detail = []
 
     monkeypatch.setattr(update_mod, "audit_history_vs_git", lambda **kwargs: AuditStub())
     monkeypatch.setattr(update_mod, "get_law_detail", lambda mst: {

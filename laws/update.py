@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 
 from core.attachments import MAX_NO_RESPONSE, AttachmentCacheError, AttachmentPending, Fetcher, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
-from .api_client import MissingLawIdError, NoResultError, get_law_detail, get_law_history, search_laws
+from .api_client import MissingLawIdError, NoResultError, get_law_detail, get_law_history, require_law_id, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
 from . import current_list, detail_failure_allowlist
 from .checkpoint import get_last_update, get_processed_msts, mark_processed, set_last_update
@@ -33,7 +33,7 @@ from .converter import (
 )
 from .failures import clear_failed
 from .git_engine import commit_law
-from .holds import Failure, blocking_reason
+from .holds import Failure, blocking_reason, is_newer, row_order
 from core.git_engine import commit_exists, require_own_repository
 from core.listing import ListCount
 from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, migrate_law_path, pending_law_metadata, require_monotonic_revision
@@ -154,27 +154,49 @@ def _append_missing_cache_history_msts(
     all_laws: list[dict],
     seen_msts: set[str],
     *,
+    published_msts: set[str],
     recent_days: int = DEFAULT_RECENT_DAYS,
 ) -> int:
-    """Append valid-detail history MSTs that are cached but absent from Git."""
+    """Append valid-detail history MSTs that are cached but absent from Git.
+
+    Also append the unpublished versions between the published one and such an MST. Their details are
+    not in the cache. Without them as candidates, a newer version could pass an unavailable one (#215).
+    """
 
     report = audit_history_vs_git(recent_days=recent_days)
+    cached = [record for record in report.missing_in_git_with_valid_detail if record.mst and record.mst not in seen_msts]
+    if not cached:
+        return 0
+    lists: dict[str, list] = {}
+    for record in report.missing_in_git_without_valid_detail:
+        if record.mst not in published_msts:
+            lists.setdefault(record.history_file, []).append(record)
+    heads = current_list.published_heads({record.law_id for record in cached})
     added = 0
-    for record in report.missing_in_git_with_valid_detail:
-        if not record.mst or record.mst in seen_msts:
-            continue
-        all_laws.append({
-            "법령일련번호": record.mst,
-            "법령명한글": record.law_name,
-            "제개정구분명": record.amendment,
-            "법령구분": record.law_type,
-            "공포일자": record.promulgation_date,
-            "공포번호": record.promulgation_number,
-            "시행일자": "",
-        })
-        seen_msts.add(record.mst)
-        added += 1
+    for newest in cached:
+        limit = row_order(_history_row(newest))
+        for record in [newest, *lists.get(newest.history_file, [])]:
+            row = _history_row(record)
+            order = row_order(row)
+            if record.mst in seen_msts or record is not newest and not (
+                    is_newer(row, heads.get(newest.law_id)) and (order is None or limit is None or order < limit)):
+                continue
+            all_laws.append(row)
+            seen_msts.add(record.mst)
+            added += 1
     return added
+
+
+def _history_row(record) -> dict:
+    return {
+        "법령일련번호": record.mst,
+        "법령명한글": record.law_name,
+        "제개정구분명": record.amendment,
+        "법령구분": record.law_type,
+        "공포일자": record.promulgation_date,
+        "공포번호": record.promulgation_number,
+        "시행일자": "",
+    }
 
 
 def update(
@@ -248,7 +270,7 @@ def update(
     # the [since, today] window. When a newly surfaced law reveals older history
     # whose commit is absent, backfill those MSTs too; otherwise window-bounded
     # daily updates can permanently miss historical entries discovered late.
-    published_msts = {mst for corpus, _, mst in publication_state(KR_DIR.parent).records if corpus == "laws"}
+    published_msts = current_list.published_msts()
     failures: list[Failure] = []
     discovered: set[str] = set()  # unpublished MSTs outside the search window
     if augment_history:
@@ -320,10 +342,11 @@ def update(
         backfilled = _append_missing_cache_history_msts(
             all_laws,
             seen_msts,
+            published_msts=published_msts,
             recent_days=cache_backfill_recent_days,
         )
         logger.info(
-            f"cache history backfill: +{backfilled} valid-detail MSTs absent from Git"
+            f"cache history backfill: +{backfilled} MSTs absent from Git"
         )
 
     # The search window misses a law that comes into force late, and a law of a long outage (#182).
@@ -389,7 +412,8 @@ def update(
             # rewriting Markdown so duplicate search results cannot leave dirty,
             # uncommitted files behind when commit_law's defensive dedup skips.
             detail = get_law_detail(mst, write_cache=False) if dry_run or held or failures else get_law_detail(mst)
-            meta = detail["metadata"]
+            meta = require_law_id(detail)["metadata"]
+            discovered.discard(mst)  # A failure after this point keeps the exit code of 0.
             from .import_laws import _published_or_exact, finalize_revision, require_clean_documents
             law_type = meta.get("법령구분", "")
 
@@ -506,8 +530,12 @@ def update(
             errors += 1
         except Exception as e:  # all other failures (P3)
             # Upstream never gives these versions, so they must not hold the newer versions.
-            unavailable = isinstance(e, NoResultError) or detail_failure_allowlist.accepted_entry(mst, e) is not None
-            if not unavailable and mst not in published_msts:
+            if isinstance(e, NoResultError) or detail_failure_allowlist.accepted_entry(mst, e) is not None:
+                logger.warning("Skip MST=%s (%s), upstream never gives it: %s", mst, name, e)
+                if not dry_run:
+                    clear_failed(mst)  # The delta gate stops the push for a record that no run renews.
+                continue
+            if mst not in published_msts:
                 failures.append(Failure(law, law_id, f"MST {mst} failed: {e}"))
                 if comparison:
                     comparison.reasons.setdefault(mst, failures[-1].reason)
@@ -522,7 +550,7 @@ def update(
             log_failure("update", str(mst), name, e)
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
                         step="update", law_name=name)
-            errors += not unavailable
+            errors += 1
         finally:
             # Skipped candidates leave through continue, so the progress line is here.
             if i % 50 == 0:
@@ -539,7 +567,7 @@ def update(
     if comparison and not dry_run:
         current_list.report_unpublished(comparison)
     # The other failures keep the exit code of 0. To fail on all of them, use `errors or failures or held`
-    # and remove the `discard` above (#215).
+    # and remove the two `discard` lines above (#215).
     lost = [failure.row["법령일련번호"] for failure in failures if failure.row.get("법령일련번호") in discovered]
     if lost:
         logger.error("Unpublished versions without a detail: MST %s", ", ".join(lost))

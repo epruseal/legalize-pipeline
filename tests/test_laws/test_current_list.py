@@ -392,7 +392,7 @@ def test_no_result_answer_does_not_hold_a_later_version(repo, upstream):
     publish(repo, upstream, "100")
     assert run() == 1
     assert commits(repo) == ["100", "300"] and cache.get_detail("200") is None
-    assert json.loads(failures.FAILED_FILE.read_text())["failed_msts"]["200"]["reason"] == "api_error"
+    assert not failures.get_failed_msts()
     assert not ledger_path(repo).exists()
 
 

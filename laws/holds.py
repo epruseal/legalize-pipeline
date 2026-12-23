@@ -8,6 +8,12 @@ from .api_client import normalize_history_law_name
 from .converter import revision_order
 
 
+def row_order(row: dict) -> tuple | None:
+    """Return the order of a version from its list row, or None without a full date."""
+    date = re.sub(r"\D", "", row.get("공포일자") or "")
+    return revision_order(date, row.get("공포번호", ""), row["법령일련번호"]) if len(date) == 8 else None
+
+
 @dataclass
 class Failure:
     """A version that the run cannot publish, or a version list that it cannot use."""
@@ -16,10 +22,11 @@ class Failure:
     law_id: str   # empty when no response gave it
     reason: str
 
-    @property
-    def order(self) -> tuple | None:
-        date = re.sub(r"\D", "", self.row.get("공포일자") or "")
-        return revision_order(date, self.row.get("공포번호", ""), self.row["법령일련번호"]) if len(date) == 8 else None
+
+def is_newer(row: dict, head: tuple[tuple, str] | None) -> bool:
+    """Tell if a version can come after the published one. An unknown order counts as newer."""
+    order = row_order(row)
+    return head is None or order is None or order > head[0]
 
 
 def blocking_reason(failures: list[Failure], law_id: str, title: str) -> str:
@@ -32,5 +39,4 @@ def blocking_reason(failures: list[Failure], law_id: str, title: str) -> str:
         failure.law_id == law_id if failure.law_id else
         normalize_history_law_name(failure.row["법령명한글"]) == normalize_history_law_name(title))]
     head = current_list.published_heads({law_id}).get(law_id) if related else None
-    return next((failure.reason for failure in related
-                 if head is None or failure.order is None or failure.order > head[0]), "")
+    return next((failure.reason for failure in related if is_newer(failure.row, head)), "")
