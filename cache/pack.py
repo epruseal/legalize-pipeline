@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -14,12 +15,67 @@ if __name__ == "__main__" and not __package__:
 from core.atomic_io import atomic_write_text
 
 
+def _escaped(digits: str) -> str:
+    """Return a pattern for one character as a percent escape (also nested) or a JS escape."""
+    return rf"(?:%(?:25)*{digits}|(?:\\|%(?:25)*5C)(?:u00|x){digits})"
+
+
+# An ``OC`` parameter of a URL. ``core.http.OC_VALUE`` is wider: a log can hide too much, but this search must accept
+# common text. After an escaped equals sign, an escaped delimiter of the same layer ends the value.
+_KEY_PARAMETER = re.compile(
+    rf"(?:\?|{_escaped('3F')}|&(?:amp;|#38;|#x26;)?|{_escaped('26')})(?:O|%(?:25)*[46]F)(?:C|%(?:25)*[46]3)"
+    r"(?:%(?P<layers>(?:25)*)3D(?P<escaped>(?:(?!%(?P=layers)(?:2[02367]|3[CE]|5C|0[9AD]))[^\s&#\"'<>\\])*)"
+    r"|(?:=|\\(?:u00|x)3D)(?P<value>[^\s&#\"'<>\\]*))",
+    re.IGNORECASE,
+)
+_MASK = re.compile(r"\*|%(?:25)*2A", re.IGNORECASE)
+_ESCAPED_LETTER = re.compile(rb"(?i)%(?:25)*[46][3F]")  # O or C.
+_BEFORE, _AFTER = 24, 64  # The bytes around a name that the search reads.
+
+
 def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
+    return _read_file(path)[0]
+
+
+def _is_key(data: bytes, at: int) -> bool:
+    """Tell whether the name at ``at`` is an ``OC`` parameter of a URL and has a value."""
+    start = max(0, at - _BEFORE)
+    text = data[start:at + _AFTER]
+    for match in _KEY_PARAMETER.finditer(text.decode("latin-1")):
+        if match.start() <= at - start < match.end() and _MASK.sub("", match["value"] or match["escaped"] or ""):
+            try:
+                text[:match.start()].lstrip(bytes(range(0x80, 0xC0))).decode()  # The first character can be cut.
+                return True
+            except UnicodeDecodeError:
+                pass  # Compressed bytes, such as an image, can have ``?OC=`` by chance.
+    return False
+
+
+def _has_key(data: bytes, end: int) -> bool:
+    """Tell whether a name before ``end`` is the start of a key."""
+    for name in (b"OC", b"Oc", b"oC", b"oc"):  # Faster than one pattern that ignores the case.
+        at = data.find(name, 0, end)
+        while at >= 0:
+            if data[at + 2:at + 3] in (b"=", b"%", b"\\") and _is_key(data, at):
+                return True
+            at = data.find(name, at + 1, end)
+    return any(_is_key(data, match.start()) for match in _ESCAPED_LETTER.finditer(data, 0, end))
+
+
+def _read_file(path: Path, *, find_key: bool = False) -> tuple[str, bool]:
+    """Return the sha256 of a file, and tell whether it has an API key in a URL (#178)."""
+    h, found, tail = hashlib.sha256(), False, b""
     with open(path, "rb") as f:
-        while chunk := f.read(1024 * 1024):
+        chunk = b"-"
+        while chunk:
+            chunk = f.read(1024 * 1024)
             h.update(chunk)
-    return h.hexdigest()
+            if find_key and not found:
+                data = tail + chunk
+                # A name near the end waits for the bytes after it, because a cut escape reads as a value.
+                found = _has_key(data, max(0, len(data) - _AFTER) if chunk else len(data))
+                tail = data[-_BEFORE - _AFTER:]
+    return h.hexdigest(), found
 
 
 def _human_bytes(n: int) -> str:
@@ -50,10 +106,14 @@ def collect_parts(staging: Path) -> list[dict]:
 
 
 def collect_files(cache_root: Path) -> tuple[list[dict], dict]:
-    """Walk cache_root, return (files[], subdirs{}) with per-top-level-subdir aggregation."""
+    """Walk cache_root, return (files[], subdirs{}) with per-top-level-subdir aggregation.
+
+    Refuse a cache that has an API key in a file. The error names the files, not the key (#178).
+    """
     known_subdirs = ("detail", "history", "precedent", "images", "admrule", "ordinance")
     subdirs: dict[str, dict] = {k: {"file_count": 0, "bytes": 0} for k in known_subdirs}
     files = []
+    with_key = []
 
     if not cache_root.exists():
         return files, subdirs
@@ -64,9 +124,12 @@ def collect_files(cache_root: Path) -> tuple[list[dict], dict]:
         rel = entry.relative_to(cache_root)
         rel_posix = rel.as_posix()
         size = entry.stat().st_size
+        sha256, has_key = _read_file(entry, find_key=True)
+        if has_key:
+            with_key.append(rel_posix)
         files.append({
             "path": rel_posix,
-            "sha256": sha256_file(entry),
+            "sha256": sha256,
             "bytes": size,
         })
         # Aggregate into top-level subdir bucket
@@ -75,6 +138,9 @@ def collect_files(cache_root: Path) -> tuple[list[dict], dict]:
             subdirs[top]["file_count"] += 1
             subdirs[top]["bytes"] += size
 
+    if with_key:
+        raise RuntimeError(f"Cannot pack the cache: files with an API key in a link: {len(with_key)}: "
+                           + ", ".join(with_key[:20]) + (", ..." if len(with_key) > 20 else ""))
     return files, subdirs
 
 
