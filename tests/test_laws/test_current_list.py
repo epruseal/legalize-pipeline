@@ -233,11 +233,9 @@ def test_unavailable_version_holds_the_law(repo, upstream, caplog, fault, day):
 
     caplog.set_level(logging.INFO)
     if fault == "middle_detail" and day == RECENT:
-        # The search window reads the detail of 200 itself, and that failure already stops the run.
-        with pytest.raises(RuntimeError, match="upstream detail failure"):
+        # The version list of the search window also gives 200, and the run fails at its end (#215).
+        with pytest.raises(update_mod.IncompleteUpdate):
             run()
-        assert commits(repo) == ["100"]
-        assert run(augment_history=False) == 1
     else:
         assert run() == 1
     assert commits(repo) == ["100", "700"]
@@ -362,7 +360,8 @@ def test_answer_without_a_law_is_requested_again(repo, upstream, monkeypatch, pr
     upstream.add("700", RECENT, name="새법", identity="009999", current=True)
     upstream.answers["200"] = NO_LAW
     publish(repo, upstream, "100")
-    assert run(**options) == 1
+    with pytest.raises(update_mod.IncompleteUpdate):
+        run(**options)
     assert commits(repo) == ["100", "700"] and cache.get_detail("200") is None
     upstream.answers.clear()
     assert run(**options) == 2

@@ -18,9 +18,9 @@ from datetime import datetime, timedelta
 
 from core.attachments import MAX_NO_RESPONSE, AttachmentCacheError, AttachmentPending, Fetcher, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
-from .api_client import MissingLawIdError, NoResultError, get_law_detail, get_law_history, search_laws
+from .api_client import NoResultError, get_law_detail, get_law_history, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
-from . import current_list
+from . import current_list, detail_failure_allowlist
 from .checkpoint import get_last_update, get_processed_msts, mark_processed, set_last_update
 from .config import KR_DIR, LAW_API_KEY
 from .converter import (
@@ -33,6 +33,7 @@ from .converter import (
 )
 from .failures import clear_failed
 from .git_engine import commit_law
+from .holds import Failure, blocking_reason
 from core.git_engine import commit_exists, require_own_repository
 from core.listing import ListCount
 from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, migrate_law_path, pending_law_metadata, require_monotonic_revision
@@ -40,6 +41,10 @@ from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, r
 from core.publication import PublicationReadError, document_fields, publication_state
 
 logger = logging.getLogger(__name__)
+
+
+class IncompleteUpdate(RuntimeError):
+    """The run published the other laws, but some versions are unavailable."""
 
 
 def _markdown_law_id(md_file) -> str:
@@ -145,19 +150,6 @@ def _commit_exists_for_mst(mst: str) -> bool:
     return commit_exists(KR_DIR.parent, f"법령MST: {mst}")
 
 
-def _published_candidate(mst: str, name: str, *, dry_run: bool = False) -> bool:
-    from core.publication import published, source_tip
-    if not source_tip(KR_DIR.parent):
-        return False
-    try:
-        detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
-    except MissingLawIdError as exc:
-        # One damaged response must not stop the run. The publication step requests the detail again.
-        logger.warning("Cannot check the publication of %s: %s", name, exc)
-        return False
-    return published(KR_DIR.parent, "laws", str(detail["metadata"].get("법령ID") or ""), mst)
-
-
 def _append_missing_cache_history_msts(
     all_laws: list[dict],
     seen_msts: set[str],
@@ -256,8 +248,12 @@ def update(
     # the [since, today] window. When a newly surfaced law reveals older history
     # whose commit is absent, backfill those MSTs too; otherwise window-bounded
     # daily updates can permanently miss historical entries discovered late.
+    published_msts = {mst for corpus, _, mst in publication_state(KR_DIR.parent).records if corpus == "laws"}
+    failures: list[Failure] = []
+    discovered: set[str] = set()  # unpublished MSTs outside the search window
     if augment_history:
-        seen_msts = {law.get("법령일련번호", "") for law in all_laws}
+        searched = {law["법령일련번호"]: law.get("법령명한글", "") for law in all_laws}
+        seen_msts = set(searched)
         unique_names = {law.get("법령명한글", "") for law in all_laws if law.get("법령명한글")}
         added = 0
         backfilled = 0
@@ -276,7 +272,16 @@ def update(
             except Exception as e:
                 logger.warning(f"lsHistory refresh failed for {name}: {e}")
                 history_errors += 1
+                failures.append(Failure({"법령명한글": name}, "", f"no version list for {name}: {e}"))
                 continue
+            missing = {mst for mst, title in searched.items() if title == name} - {
+                entry.get("법령일련번호") for entry in history}
+            if missing:
+                # Versions between the published one and the missing one can also be absent.
+                reason = f"incomplete version list for {name}: no MST {', '.join(sorted(missing))}"
+                logger.warning("%s", reason)
+                history_errors += 1
+                failures.append(Failure({"법령명한글": name}, "", reason))
             for entry in history:
                 mst = entry.get("법령일련번호", "")
                 prom = entry.get("공포일자", "")
@@ -286,7 +291,7 @@ def update(
                 backfill_missing = (
                     backfill_discovered_history
                     and not in_window
-                    and not _published_candidate(mst, name, dry_run=dry_run)
+                    and mst not in published_msts
                 )
                 if not in_window and not backfill_missing:
                     continue
@@ -300,6 +305,7 @@ def update(
                 })
                 seen_msts.add(mst)
                 if backfill_missing:
+                    discovered.add(mst)
                     backfilled += 1
                 else:
                     added += 1
@@ -371,8 +377,10 @@ def update(
         # A row of a version list from the other sources has no 법령ID.
         law_id = version.row["법령ID"] if version else law.get("법령ID", "")
         try:
-            if version and law_id in held:
-                logger.warning("Hold MST=%s (%s): %s", mst, name, held[law_id])
+            blocked = version and (held.get(law_id) or blocking_reason(failures, law_id, name))
+            if blocked:
+                held[law_id] = blocked
+                logger.warning("Hold MST=%s law_id=%s (%s): %s", mst, law_id, name, blocked)
                 continue
             if version and not dry_run:
                 # Publish the detail that the comparison checked. A second request can give a different answer.
@@ -380,14 +388,15 @@ def update(
             # A matching MST commit is immutable. Check before resolving paths or
             # rewriting Markdown so duplicate search results cannot leave dirty,
             # uncommitted files behind when commit_law's defensive dedup skips.
-            detail = get_law_detail(mst, write_cache=False) if dry_run or held else get_law_detail(mst)
+            detail = get_law_detail(mst, write_cache=False) if dry_run or held or failures else get_law_detail(mst)
             meta = detail["metadata"]
             from .import_laws import _published_or_exact, finalize_revision, require_clean_documents
             law_type = meta.get("법령구분", "")
 
             fetched_name = meta.get("법령명한글", name)
             law_id = meta.get("법령ID", "")
-            if held and not dry_run and law_id not in held:
+            blocked = held.get(law_id) or blocking_reason(failures, law_id, name)
+            if (held or failures) and not dry_run and not blocked:
                 current_list.store_detail(mst, detail["raw_xml"])
             meta["제개정구분"] = law.get("제개정구분명", meta.get("제개정구분", ""))
             if not meta.get("공포번호"):
@@ -403,9 +412,10 @@ def update(
                 continue
             if not selected_type:
                 continue
-            if law_id in held:
+            if blocked:
                 # A newer version would make the unavailable version impossible to append.
-                logger.warning("Hold MST=%s (%s): %s", mst, fetched_name, held[law_id])
+                held[law_id] = blocked
+                logger.warning("Hold MST=%s law_id=%s (%s): %s", mst, law_id, fetched_name, blocked)
                 continue
             selected_candidates = True
             if attachment_preparation is not None and not dry_run:
@@ -495,6 +505,12 @@ def update(
                             step="update", law_name=name)
             errors += 1
         except Exception as e:  # all other failures (P3)
+            # Upstream never gives these versions, so they must not hold the newer versions.
+            unavailable = isinstance(e, NoResultError) or detail_failure_allowlist.accepted_entry(mst, e) is not None
+            if not unavailable and mst not in published_msts:
+                failures.append(Failure(law, law_id, f"MST {mst} failed: {e}"))
+                if comparison:
+                    comparison.reasons.setdefault(mst, failures[-1].reason)
             if dry_run:
                 logger.warning("Dry-run update failed for MST %s", mst)
                 continue
@@ -504,10 +520,7 @@ def update(
             log_failure("update", str(mst), name, e)
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
                         step="update", law_name=name)
-            errors += 1
-            # A "no such law" answer is the same each day, so it must not hold the newer versions.
-            if comparison and law_id and not isinstance(e, NoResultError):
-                held.setdefault(law_id, f"MST {mst} failed: {e}")
+            errors += not unavailable
         finally:
             # Skipped candidates leave through continue, so the progress line is here.
             if i % 50 == 0:
@@ -523,11 +536,17 @@ def update(
 
     if comparison and not dry_run:
         current_list.report_unpublished(comparison)
-    logger.info(f"Update done: committed={committed}, errors={errors}")
+    # The other failures keep the exit code of 0. To fail on all of them, use `errors or failures or held` (#215).
+    lost = [failure.row["법령일련번호"] for failure in failures if failure.row.get("법령일련번호") in discovered]
+    if lost:
+        logger.error("Unpublished versions without a detail: MST %s", ", ".join(lost))
+    logger.info(f"Update done: committed={committed}, errors={errors}, held={len(held)}")
     if not dry_run:
         require_resolved(KR_DIR.parent, committed=committed)
     if list_error is not None:
         raise list_error
+    if lost:
+        raise IncompleteUpdate(f"laws: {len(lost)} unpublished versions have no detail. The next run tries again.")
     return committed
 
 
@@ -620,7 +639,7 @@ def main():
         )
     except PublicationReadError:
         raise
-    except (RecoveryPending, current_list.LawListError):
+    except (RecoveryPending, current_list.LawListError, IncompleteUpdate):
         if not args.dry_run:
             from .generate_metadata import save_if_published
             save_if_published(KR_DIR.parent)

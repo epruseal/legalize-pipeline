@@ -121,7 +121,7 @@ def _unpublished(rows: list[dict]) -> list[dict]:
     return [row for row in rows if ("laws", row["법령ID"], row["법령일련번호"]) not in records]
 
 
-def _published_heads(law_ids: set[str]) -> dict[str, tuple[tuple, str]]:
+def published_heads(law_ids: set[str]) -> dict[str, tuple[tuple, str]]:
     """Return the order and the title of the published version for each of ``law_ids``."""
     from .import_laws import _clean_occupied_paths
 
@@ -232,7 +232,7 @@ def _select(result: Comparison, row: dict, head: tuple[tuple, str] | None) -> No
 def compare(rows: list[dict]) -> Comparison:
     """Find the unpublished current laws and select the versions to publish."""
     result = Comparison(rows=_unpublished(rows))
-    heads = _published_heads({row["법령ID"] for row in result.rows}) if result.rows else {}
+    heads = published_heads({row["법령ID"] for row in result.rows}) if result.rows else {}
     for row in result.rows:
         try:
             _select(result, row, heads.get(row["법령ID"]))
