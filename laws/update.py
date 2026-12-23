@@ -35,7 +35,7 @@ from .git_engine import commit_law
 from core.git_engine import commit_exists, require_own_repository
 from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, migrate_law_path, pending_law_metadata, require_monotonic_revision
 from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, require_resolved
-from core.publication import PublicationReadError, document_fields
+from core.publication import PublicationReadError, document_fields, publication_state
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +312,9 @@ def update(
     list_error = None
     if compare_current and law_type_filter:
         logger.info("Skip the current law comparison: --law-type selects a part of the laws")
+    elif compare_current and not publication_state(KR_DIR.parent).records:
+        # Each version of each law is unpublished. The comparison would request all of them and keep them in memory.
+        logger.warning("Skip the current law comparison: the repository has no published law. Run laws.import_laws first.")
     elif compare_current:
         try:
             comparison = current_list.compare(current_list.fetch_current_laws())

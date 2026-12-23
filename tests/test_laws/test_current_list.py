@@ -197,6 +197,16 @@ def test_default_update_does_not_compare(repo, upstream):
     assert ("current", "1") not in upstream.requests
 
 
+def test_empty_repository_is_not_compared(repo, upstream, caplog):
+    """The first build is the work of laws.import_laws. The search window still publishes."""
+    upstream.add("100", "20240101", current=True)
+    upstream.add("700", RECENT, name="새법", identity="009999", current=True)
+    assert run() == 1
+    assert commits(repo) == ["700"]
+    assert "the repository has no published law" in caplog.text
+    assert not [request for request in upstream.requests if request[0] == "current"]
+
+
 @pytest.mark.parametrize("fault", ["middle_detail", "current_detail", "empty_list", "current_not_listed"])
 @pytest.mark.parametrize("day", ["20250101", RECENT])
 def test_unavailable_version_holds_the_law(repo, upstream, caplog, fault, day):
