@@ -5,7 +5,7 @@ from xml.etree import ElementTree
 
 import requests
 
-from core.http import make_request
+from core.http import _redact_key, make_request
 from core.throttle import Throttle
 from core.xml import parse_xml
 
@@ -43,7 +43,7 @@ def _request(url: str, params: dict) -> requests.Response:
 def _require_no_api_error(root: ElementTree.Element, context: str) -> None:
     result = root.findtext("result")
     if result and "실패" in result:
-        raise RuntimeError(f"API error ({context}): {result} - {root.findtext('msg', '')}")
+        raise RuntimeError(_redact_key(f"API error ({context}): {result} - {root.findtext('msg', '')}", LAW_API_KEY))
 
 
 def _require_admrule_detail_root(root: ElementTree.Element, serial_no: str) -> None:

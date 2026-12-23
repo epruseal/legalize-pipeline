@@ -5,7 +5,7 @@ from xml.etree import ElementTree
 
 import requests
 
-from core.http import make_request
+from core.http import _redact_key, make_request
 from core.throttle import Throttle
 from core.xml import parse_xml
 
@@ -65,7 +65,7 @@ def search_precedents(
     # Check for error response
     result = root.findtext("result")
     if result and "실패" in result:
-        raise RuntimeError(f"API error (search page {page}): {result} - {root.findtext('msg', '')}")
+        raise RuntimeError(_redact_key(f"API error (search page {page}): {result} - {root.findtext('msg', '')}", LAW_API_KEY))
 
     total = root.findtext("totalCnt", "0")
     page_num = root.findtext("page", "1")
@@ -131,12 +131,12 @@ def get_precedent_detail(prec_id: str | int, *, refresh: bool = False, write_cac
     root, raw = parse_xml(raw, context=f"prec detail ID={prec_id}")
     result = root.findtext("result")
     if result and "실패" in result:
-        raise RuntimeError(f"API error for prec_id {prec_id}: {result} - {root.findtext('msg', '')}")
+        raise RuntimeError(_redact_key(f"API error for prec_id {prec_id}: {result} - {root.findtext('msg', '')}", LAW_API_KEY))
 
     if root.tag != "PrecService":
         # Upstream returns <Law>일치하는 판례가 없습니다...</Law> for some IDs.
         # Treat any non-PrecService root as a no-result response and do not cache.
-        raise NoResultError(prec_id, (root.text or "").strip() or f"unexpected root <{root.tag}>")
+        raise NoResultError(prec_id, _redact_key((root.text or "").strip(), LAW_API_KEY) or f"unexpected root <{root.tag}>")
 
     if write_cache:
         cache.put_detail(prec_id, raw)
