@@ -283,6 +283,7 @@ Rules without source text or original document attachments from the start can re
 
 Daily updates collect this selection beyond the 14-day publication window.
 They refresh a selected cached detail if its `현행여부` remains `N`, or if its name, number or dates differ from the current list.
+For a joint rule, the list has the numbers of all ministries and the detail has only the first. The update compares the first number.
 If a selected ID differs from its cached detail, the pipeline refreshes that detail.
 If the refreshed ID still differs, the pipeline stops before it saves the selection.
 Before publication, daily updates compare each selected cached document with the published document.

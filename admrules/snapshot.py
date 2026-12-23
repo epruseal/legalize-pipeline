@@ -101,8 +101,9 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             metadata = metadata_from_raw(raw)
             if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
                 raise SourceChanged(f"Current admrule identity mismatch: {identity}/{serial}")
-        if any(entry.get(key) and str(entry[key]).strip() != metadata[key].strip()
-               for key in ("행정규칙명", "발령번호", "발령일자", "시행일자")):
+        # For a joint rule, the list has the numbers of all ministries and the detail has only the first.
+        if (any(entry.get(key) and str(entry[key]).strip() != metadata[key].strip() for key in ("행정규칙명", "발령일자", "시행일자"))
+                or entry.get("발령번호") and _first_number(entry["발령번호"]) != _first_number(metadata["발령번호"])):
             changed_metadata.add(identity)
         rules[identity] = serial
         selected_dates[identity] = _source_date(metadata, "발령일자")
@@ -280,6 +281,10 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         run.snapshot = destination
     atomic_write_text(destination, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
     return snapshot
+
+
+def _first_number(value: object) -> str:
+    return str(value).split(",")[0].strip()
 
 
 def check_absent_rules(count: int) -> None:

@@ -537,6 +537,29 @@ def test_empty_or_duplicate_selection_does_not_replace_snapshot(tmp_path, monkey
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("field, listed, cached, requested", [
+    ("발령번호", "309,292,15", "309", False), ("발령번호", "309", "309", False), ("발령번호", "310,292", "309", True),
+    ("발령일자", "20240102", "20240101", True), ("행정규칙명", "규정, 세칙", "규정", True),
+])
+def test_only_a_different_list_value_refreshes_a_published_detail(tmp_path, monkeypatch, field, listed, cached, requested):
+    """The list of a joint rule has more numbers than the detail. This must not cause a request each day (#180)."""
+    from types import SimpleNamespace
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    values = {"발령번호": "309", "행정규칙명": "규정", "발령일자": "20240101"}
+    assert values[field] == cached
+    raw = detail("1", name="규정").replace("<발령일자>".encode(), "<발령번호>309</발령번호><발령일자>".encode())
+    cache.put_detail("1", raw)
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    assert import_from_cache(repo, commit=True)["committed"] == 1
+    calls = []
+    monkeypatch.setattr(api_client, "_request", lambda url, params: calls.append(params["ID"]) or SimpleNamespace(content=raw))
+    snapshot.write_current_snapshot([source_row("1", **{**values, field: listed})], history_entries=[], repo=repo)
+    assert calls == ["1"] * requested
+
+
 def test_current_cached_non_current_detail_is_refetched_through_api(tmp_path, monkeypatch):
     from admrules import api_client
     from types import SimpleNamespace
