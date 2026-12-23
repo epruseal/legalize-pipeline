@@ -117,6 +117,20 @@ def _newest_repeal(repeals: dict[str, str]) -> tuple:
     return max(versions)
 
 
+def _is_hidden(repo_dir: Path, state, path: str, shown: dict, identity: str, version: tuple) -> bool:
+    """Tell whether HEAD has a newer document or another rule at ``path`` that the work tree does not show.
+
+    A render without a commit can replace a document (#171). ``shown`` has the fields of the work tree.
+    Without such a render, the evidence in memory shows the same revision, and this function reads nothing.
+    """
+    blob = state.paths.get(path.encode())
+    if blob is None or all(str(state.fields[blob].get(key) or "") == str(shown.get(key) or "") for key in ("행정규칙ID", "행정규칙일련번호")):
+        return False
+    from core.publication import document_fields, read_blob
+    owner, published = _document_key(document_fields(read_blob(repo_dir, blob), cached=False))
+    return owner != identity or published > version
+
+
 def _frontmatter_from_markdown(path: Path) -> dict:
     try:
         text = path.read_text(encoding="utf-8")
@@ -359,11 +373,15 @@ def import_from_cache(
                 state = publication_state(repo_dir)
                 done = ("admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]) in state.records
                 repeals = state.repeals.get(entry["identity"], {})
-                del state  # A later read must not hold two states.
                 if done:
                     counters["skipped"] += 1
                     continue
-                owner, version = _document_key(_frontmatter_from_markdown(repo_dir / previous_path) if previous_path else {})
+                current = _frontmatter_from_markdown(repo_dir / previous_path) if previous_path else {}
+                owner, version = _document_key(current)
+                hidden = direct and any(
+                    _is_hidden(repo_dir, state, path, current if path == previous_path else {}, entry["identity"], _sort_key(entry)[:2])
+                    for path in {previous_path, None if entry["repeal"] else rel_path} if path)
+                del state  # A later read must not hold two states.
                 if previous_path and owner != entry["identity"]:
                     if original_publications is not None:
                         raise RebuildRequired("Administrative rule rebuild required: stale path has another owner")
@@ -374,9 +392,9 @@ def import_from_cache(
                     if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):
                         defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                     continue
-                if direct and not entry["repeal"] and _sort_key(entry)[:2] < max(
-                        _newest_repeal(repeals), guard.newest_lost(entry["identity"])):
-                    logger.warning("Deferred admrule serial=%s: ID=%s has a newer repeal or document in HEAD",
+                if hidden or direct and _sort_key(entry)[:2] < max(
+                        () if entry["repeal"] else _newest_repeal(repeals), guard.newest_lost(entry["identity"])):
+                    logger.warning("Deferred admrule serial=%s: ID=%s has a newer repeal or document in HEAD, or HEAD has another rule at its path",
                                    entry["serial"], entry["identity"])
                     defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                     continue

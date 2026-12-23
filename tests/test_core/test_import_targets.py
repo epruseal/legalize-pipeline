@@ -5,7 +5,7 @@ import pytest
 from admrules import import_admrules, update as admrule_update
 from core.git_engine import require_own_repository
 from ordinances import import_ordinances, update as ordinance_update
-from tests.git_fault import git, new_repo
+from tests.git_fault import git, new_repo, wrap_git
 from tests.test_core.test_revision_guard import FIRST, OTHER, Collector, collector, document, names, seeded
 
 __all__ = ["collector"]
@@ -177,3 +177,131 @@ def test_import_commits_to_a_linked_worktree(tmp_path, collector):
     require_own_repository(linked)
     assert collector.run(linked, FIRST)["committed"] == 1
     assert git(parent, "log", "--format=%s") == "parent"
+
+
+def two_documents(collector, path, older: str, newer: str):
+    """Make a repository with two documents of one identity. An old import left the first one (#169)."""
+    repo = seeded(collector, path, ("1", "101", older, "20200101", "제정"), OTHER)
+    source = document(repo, older)
+    content = source.read_bytes()
+    assert collector.run(repo, ("1", "110", newer, "20210101", "일부개정"))["committed"] == 1
+    source.parent.mkdir(exist_ok=True)
+    source.write_bytes(content)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "old document")
+    return repo
+
+
+@pytest.fixture(params=["가나", "나가"])
+def ordinances(request, tmp_path, monkeypatch):
+    """The collector, a repository with two documents, and their names. The folder order must not have an effect."""
+    collector = Collector("ordinances", monkeypatch)
+    return collector, two_documents(collector, tmp_path / "repo", *request.param), *request.param
+
+
+@pytest.mark.parametrize("target", ["older", "newer", "다", "repeal"])
+def test_ordinance_revision_deletes_each_older_document(ordinances, target):
+    collector, repo, older, newer = ordinances
+    name = {"older": older, "newer": newer, "repeal": newer}.get(target, target)
+    counters = collector.run(repo, ("1", "130", name, "20220101", "폐지" if target == "repeal" else "일부개정"))
+    assert (counters["committed"], counters["errors"]) == (1, 0)
+    left = target != "repeal"
+    assert sorted(collector.documents(repo).values()) == [("1", "130")] * left + [("2", "102")]
+    assert work_tree(repo) == sorted([name] * left + ["다른문서"])
+    assert git(repo, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("kind", ["일부개정", "폐지"])
+def test_ordinance_between_two_documents_does_not_replace_the_newer_one(ordinances, kind):
+    collector, repo, older, newer = ordinances
+    tip = git(repo, "rev-parse", "HEAD")
+    for name in (older, newer):
+        assert collector.run(repo, ("1", "105", name, "20200601", kind))["errors"] == 1
+    assert git(repo, "rev-parse", "HEAD") == tip and git(repo, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("commit", [True, False], ids=["commit", "no-commit"])
+def test_ordinance_does_not_take_a_path_of_another_identity(ordinances, commit):
+    collector, repo, older, newer = ordinances
+    counters = collector.run(repo, ("3", "150", older, "20220101", "제정"), ("4", "151", newer, "20220101", "제정"), commit=commit)
+    assert (counters["written"], counters["errors"]) == (2, 0)
+    assert work_tree(repo) == sorted(["가", "나", "다른문서", f"{older}_150", f"{newer}_151"])
+
+
+def test_both_ordinance_documents_come_back_when_the_commit_fails(ordinances, tmp_path, monkeypatch):
+    collector, repo, *_ = ordinances
+    revision = ("1", "130", "다", "20220101", "일부개정")
+    with monkeypatch.context() as patch:
+        wrap_git(tmp_path, patch, '*" commit "*', "exit 128")
+        assert collector.run(repo, revision)["errors"] == 1
+    assert work_tree(repo) == ["가", "나", "다른문서"] and git(repo, "status", "--porcelain") == ""
+    assert collector.run(repo, revision)["errors"] == 0
+    assert work_tree(repo) == ["다", "다른문서"]
+
+
+@pytest.mark.parametrize("serial", ["100", "130"])
+def test_ordinance_render_does_not_delete_a_document_or_check_the_order(ordinances, serial):
+    collector, repo, *_ = ordinances
+    counters = collector.run(repo, ("1", serial, "다", "20190101" if serial == "100" else "20220101", "일부개정"), commit=False)
+    assert (counters["written"], counters["errors"]) == (1, 0)
+    assert work_tree(repo) == ["가", "나", "다", "다른문서"]
+
+
+@pytest.mark.parametrize("order", ["가나", "나가"])
+def test_rule_between_two_documents_does_not_replace_the_newer_one(tmp_path, monkeypatch, order):
+    """The import knows only one of the two documents (#49)."""
+    rules = Collector("admrules", monkeypatch)
+    repo = two_documents(rules, tmp_path / "repo", *order)
+    assert reported(rules.run(repo, ("1", "105", order[1], "20200601", "일부개정"))) == 1
+    assert ("1", "110") in rules.documents(repo).values()
+
+
+@pytest.mark.parametrize("name", ["대상", "새이름"])
+def test_render_does_not_hide_a_newer_rule_of_head(tmp_path, monkeypatch, name):
+    """The work tree lost a document, and a render without a commit took its path (#171)."""
+    rules = Collector("admrules", monkeypatch)
+    repo = seeded(rules, tmp_path / "repo", ("1", "110", "대상", "20210101", "제정"))
+    document(repo, "대상").unlink()
+    assert rules.run(repo, FIRST, commit=False)["written"] == 1
+    assert reported(rules.run(repo, ("1", "105", name, "20200601", "일부개정"))) == 1
+    assert list(rules.documents(repo).values()) == [("1", "110")]
+
+
+def test_rule_newer_than_a_hidden_document_is_published(tmp_path, monkeypatch):
+    rules = Collector("admrules", monkeypatch)
+    repo = seeded(rules, tmp_path / "repo", ("1", "110", "대상", "20210101", "제정"))
+    document(repo, "대상").unlink()
+    assert rules.run(repo, FIRST, commit=False)["written"] == 1
+    assert rules.run(repo, ("1", "130", "대상", "20220101", "일부개정"))["committed"] == 1
+    assert list(rules.documents(repo).values()) == [("1", "130")]
+
+
+def test_render_does_not_hide_a_rule_of_another_identity(tmp_path, monkeypatch):
+    rules = Collector("admrules", monkeypatch)
+    repo = seeded(rules, tmp_path / "repo", FIRST)
+    document(repo, "대상").unlink()
+    assert rules.run(repo, SAME_NAME, commit=False)["written"] == 1
+    assert reported(rules.run(repo, SAME_NAME)) == 1
+    assert list(rules.documents(repo).values()) == [("1", "101")]
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+def test_past_repeal_makes_no_commit_when_only_head_has_a_newer_document(tmp_path, collector, corrected):
+    repo = seeded(collector, tmp_path / "repo", FIRST, ("1", "110", "대상", "20210101", "일부개정"))
+    if corrected:  # The commit messages do not show the newer date.
+        repo = seeded(collector, tmp_path / "corrected", FIRST)
+        path, date = document(repo, "대상"), {"ordinances": "공포일자", "admrules": "발령일자"}[collector.corpus]
+        path.write_text(path.read_text().replace(f"{date}: 2020-01-01", f"{date}: 2021-01-01").replace("'20200101'", "'20210101'"))
+        git(repo, "commit", "-q", "-a", "-m", "correct the date")
+    document(repo, "대상").unlink()
+    tip = git(repo, "rev-parse", "HEAD")
+    for _ in range(2):
+        assert reported(collector.run(repo, ("1", "105", "대상", "20200601", "폐지"))) == 1
+    assert git(repo, "rev-parse", "HEAD") == tip
+
+
+def test_rule_import_reads_no_blob_when_the_work_tree_is_head(tmp_path, monkeypatch):
+    rules = Collector("admrules", monkeypatch)
+    repo = seeded(rules, tmp_path / "repo", FIRST, OTHER)
+    monkeypatch.setattr("core.publication.read_blob", lambda *args: pytest.fail("the import read a blob"))
+    assert rules.run(repo, ("1", "110", "대상", "20210101", "일부개정"), ("2", "111", "새이름", "20210102", "일부개정"))["committed"] == 2
