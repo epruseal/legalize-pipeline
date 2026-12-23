@@ -95,15 +95,19 @@ def _frontmatter_from_markdown(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _current_paths_by_identity(repo_dir: Path) -> dict[str, str]:
-    paths: dict[str, str] = {}
+def _current_paths_by_identity(repo_dir: Path) -> dict[str, list[str]]:
+    """Return the paths of the documents of each identity. The newest document is first."""
+    paths: dict[str, list[str]] = {}
     if not repo_dir.exists():
         return paths
     for path in repo_dir.rglob("본문.md"):
         metadata = _frontmatter_from_markdown(path)
         identity = str(metadata.get("자치법규ID", ""))
         if identity:
-            paths[identity] = path.relative_to(repo_dir).as_posix()
+            paths.setdefault(identity, []).append(path.relative_to(repo_dir).as_posix())
+    for documents in paths.values():
+        if len(documents) > 1:
+            documents.sort(key=lambda path: _document_key(_frontmatter_from_markdown(repo_dir / path))[1], reverse=True)
     return paths
 
 
@@ -123,9 +127,12 @@ def import_from_cache(
     with TemporaryDirectory(prefix=".ordinance-import-", dir=repo_dir.parent) as directory:
         details = iter_cached_entries(limit, serials)
         candidates = _select_candidates(Path(directory), details, serials is not None, counters)
-        latest_paths = _current_paths_by_identity(repo_dir) if commit and candidates else {}
-        guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit and bool(candidates))
-        reset_path_registry(guard.lost_owners() | {path: identity for identity, path in latest_paths.items()})
+        documents = _current_paths_by_identity(repo_dir) if candidates else {}
+        # An import without a commit only reserves the paths. It can render revisions that are older than the documents.
+        latest_paths = {identity: paths[0] for identity, paths in documents.items()} if commit else {}
+        older = {identity: paths[1:] for identity, paths in documents.items() if paths[1:]} if commit else {}
+        guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit and bool(candidates), older=older)
+        reset_path_registry(guard.lost_owners() | {path: identity for identity, paths in documents.items() for path in paths})
         entries = _render_candidates(candidates, counters)
         if entries:
             _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup)
@@ -236,8 +243,7 @@ def _publish(
             if commit and previous_path:
                 current = _frontmatter_from_markdown(repo_dir / previous_path)
                 published = _document_key(current)[1]
-            if not entry["repeal"]:
-                published = max(published or (), guard.newest_lost(entry["identity"]))
+            published = max(published or (), guard.newest_lost(entry["identity"]))
             if published and published > _sort_key(entry)[:2]:
                 raise ValueError(
                     f"Older revision {entry['serial']} would replace a newer ordinance; "

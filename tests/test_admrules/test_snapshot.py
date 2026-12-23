@@ -217,6 +217,29 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
         assert snapshot.load_current_snapshot()["excluded"] == selection["excluded"]
 
 
+@pytest.mark.parametrize("statuses", [("N", "Y"), ("N", "N"), ("Y", "N"), ("", "Y")])
+@pytest.mark.parametrize("dates", [("19600101", "19650101"), ("19650101", "20200101"), ("20200101", "20210101")])
+def test_published_document_before_1970_is_not_a_newer_revision(tmp_path, monkeypatch, dates, statuses):
+    """The published document has 1970-01-01 for an earlier date (#172)."""
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
+    details = {serial: detail(serial, issue=date, status=status) for serial, date, status in zip(("1", "2"), dates, statuses)}
+    monkeypatch.setattr(api_client, "get_admrule_detail", lambda serial, **kwargs: details[serial])
+    monkeypatch.setattr(fetch_cache, "get_admrule_detail", lambda serial, **kwargs: details[serial])
+    repo = tmp_path / "out"
+    init_repo(repo)
+    cache.put_detail("1", details["1"])
+    assert import_from_cache(repo, commit=True)["committed"] == 1
+    cache.put_detail("2", details["2"])
+    rows = [source_row("2", 발령일자=dates[1])]
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: rows)
+    assert update.run(repo=repo, commit=True)["committed"] == 1
+    assert snapshot.load_current_snapshot()["rules"] == {"123": "2"}
+    assert "본문 2" in next(repo.rglob("본문.md")).read_text()
+
+
 def test_missing_detail_does_not_replace_snapshot_or_modify_repo(tmp_path, monkeypatch):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     cache.put_detail("1", detail("1"))

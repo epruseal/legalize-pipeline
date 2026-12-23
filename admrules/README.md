@@ -47,12 +47,12 @@ If the commit of a revision fails, the import puts its files and its index entri
 The import counts an error and continues with the next revision.
 Run the same command again in the same checkout to publish the failed revision.
 If a newer revision of that identity is already published, the failed one is not published.
-The next import that selects it puts it in recovery. Only a repeal that has no newer document makes a commit, without a file change.
+The next import that selects it puts it in recovery. A repeal that has no document makes a commit without a file change.
 If the process was killed, the next import finds the files that `HEAD` has and the work tree does not.
 It deletes such a file from `HEAD` only with a revision of the same identity.
 It does not delete a newer revision, and it does not commit or restore other missing files.
-An import with `--limit` or a partial update does not publish a body that is older than such a file,
-or older than a published repeal. The body waits for recovery, and the command fails.
+An import with `--limit` or a partial update does not publish a body or a repeal that is older than such a file.
+It also does not publish a body that is older than a published repeal. The revision waits for recovery, and the command fails.
 If the repeal is not in the input, the import reads its date from the detail cache.
 Without a date in the detail, it uses the date of the commit. That date is not before 1970, so a body from before 1970 also waits.
 A repeal that had no source date has 2000-01-01 there.
@@ -61,7 +61,9 @@ With `--commit`, it also reserves the paths of the files that `HEAD` has and the
 A new rule with the same name gets a suffix, also when the owner of the path leaves it in the same import.
 A rebuild in a repository without a commit does not reserve the paths of an earlier render.
 Before you use `--commit`, make the documents of the work tree the same as in `HEAD`.
-If the output of an import without `--commit` is still there, the import can replace a newer document or another document of `HEAD`.
+The output of an import without `--commit` can hide a newer document or another rule of `HEAD`.
+The import does not publish a revision that would replace the hidden document, or a revision of the hidden rule at another path.
+It counts an error. Make the documents the same as in `HEAD`, then run the same command again.
 With `--commit`, the target must be the top folder of its own Git repository. If it is not, the import stops before it writes a file.
 Commit your own changes to a document before an import. A published revision or a killed import overwrites them.
 After a failed commit, the import does not restore the stages of a merge conflict or a `git add -N` mark.

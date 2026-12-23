@@ -218,7 +218,8 @@ def _source_date(metadata: dict, field: str) -> date | None:
 
 
 def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> bool:
-    issued = _source_date(metadata, "발령일자")
+    # A published document has 1970-01-01 for an earlier date, and keeps the source date in another field.
+    issued = _source_date(metadata, "발령일자원문") or _source_date(metadata, "발령일자")
     effective = _source_date(metadata, "시행일자")
     return (issued is not None and selected_on < issued <= observed_on
             and (effective is None or effective <= observed_on)
