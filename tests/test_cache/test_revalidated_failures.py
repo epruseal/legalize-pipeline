@@ -11,6 +11,7 @@ from admrules import fetch_cache as admrules
 from core.counter import Counter
 from ordinances import fetch_cache as ordinances
 from tests.test_ordinances.nul_removed_serials import REMOVED_NUL_SERIALS
+from tests.test_ordinances.test_detail_failure_allowlist import VERIFIED_BY_FETCH, WITH_ORIGINALS
 
 
 class ProbeDate(date):
@@ -34,7 +35,7 @@ def test_revalidated_errors_remain_quarantined_and_expire(target, module, monkey
     failures = Mock()
     if target == "ordin":
         monkeypatch.setattr(module, "append_failure", failures)
-    removed_serials = set(REMOVED_NUL_SERIALS) if target == "ordin" else set()
+    removed_serials = {*REMOVED_NUL_SERIALS, *VERIFIED_BY_FETCH, *WITH_ORIGINALS} if target == "ordin" else set()
     counter = Counter()
     removed_counter = Counter()
     removed = []
@@ -57,7 +58,7 @@ def test_revalidated_errors_remain_quarantined_and_expire(target, module, monkey
     assert counter.snapshot_all() == {
         "cached": 0, "fetched": 0, "errors": 0, "known_failures": len(records) - len(removed),
     }
-    # Serials whose only defect was NUL characters are no longer quarantined.
+    # The parser reads NUL characters, and the history fetch verifies repeated CDATA errors (#156).
     assert len(removed) == len(removed_serials)
     assert removed_counter.snapshot_all().get("errors", 0) == len(removed)
     assert removed_counter.snapshot_all().get("known_failures", 0) == 0

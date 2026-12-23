@@ -85,6 +85,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
         "fetched": 2,
         "fetch_errors": 0,
         "deferred": 0,
+        "unresolved": 0,
         "written": 4,
         "committed": 5,
         "skipped": 6,
@@ -417,7 +418,7 @@ def test_update_recovers_revision_from_negative_cache(tmp_path, monkeypatch):
     cache.add_no_result_serial("12345")
     requests = []
 
-    def recovered_detail(ordinance_id, *, mst, on_request_attempt):
+    def recovered_detail(ordinance_id, *, mst, on_request_attempt, **kwargs):
         requests.append(mst)
         on_request_attempt()
         raw = SAMPLE_XML.encode()
@@ -495,6 +496,58 @@ def test_update_excludes_listed_missing_details_before_preparation(listed_update
     assert stats["errors"] == stats["fetch_errors"] == stats["skipped"] == 0
     if commit:
         assert stats["missing"] == 0
+
+
+def _old_revision(monkeypatch):
+    """Add an older revision of the SAMPLE_XML ordinance to its history. Return its XML."""
+    from tests.test_ordinances.test_converter import SAMPLE_XML
+
+    old = {"자치법규ID": "2000111", "자치법규일련번호": "777", "공포일자": "20200101"}
+    current = {"자치법규ID": "2000111", "자치법규일련번호": "12345", "공포일자": "20261011"}
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: [old, current])
+    return SAMPLE_XML.replace("12345", "777").replace("20210930", "20200101").encode()
+
+
+def test_update_skips_verified_unresolved_revision_until_its_original_exists(tmp_path, monkeypatch, caplog):
+    import shutil
+
+    repo = _prepare_update(tmp_path, monkeypatch)
+    original = _old_revision(monkeypatch)
+    update.cache.save_unresolved({"777": {"id": "2000111", "checked_at": "2026-12-23"}})
+    update.cache.put_detail("777", original, historical=True)
+    recovered = tmp_path / "recovered"
+    shutil.copytree(repo, recovered)
+    update.cache.detail_path("777", historical=True).unlink()
+
+    stats = update.run(repo=repo, commit=True)
+    assert stats["unresolved"] == 1
+    assert stats["fetch_errors"] == stats["missing"] == stats["errors"] == 0
+    assert "Skipped 1 verified unresolved ordinance revisions: 777" in caplog.text
+    assert update._committed_metadata(repo)[0] == {"12345"}
+    # The ID is published now, so an old original is outside the search period. A rebuild publishes it.
+    update.cache.put_detail("777", original, historical=True)
+    stats = update.run(repo=repo, commit=True)
+    assert stats["unresolved"] == stats["committed"] == 0
+    # A new ID publishes its full history, with the recovered original.
+    stats = update.run(repo=recovered, commit=True)
+    assert stats["unresolved"] == 0
+    assert update._committed_metadata(recovered)[0] == {"12345", "777"}
+
+
+@pytest.mark.parametrize("change", ["current", "id", "deferred"])
+def test_update_does_not_trust_an_outdated_unresolved_record(listed_update, monkeypatch, change):
+    repo, entries, calls = listed_update
+    row = {"자치법규ID": "88", "자치법규일련번호": "777"}
+    entries.append(row)
+    update.cache.save_unresolved({"777": {"id": "87" if change == "id" else "88", "checked_at": "2026-12-23"}})
+    if change == "current":
+        monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: [row])
+    if change == "deferred":
+        monkeypatch.setattr(update.deferred_revisions, "load_entries", lambda: {"777": row})
+    stats = update.run(repo=repo, commit=True)
+    assert calls == [("88", "777", change == "deferred")]
+    assert stats["unresolved"] == 0
+    assert stats["fetch_errors"] == stats["missing"] == 1
 
 
 @pytest.mark.parametrize("first", [False, True])

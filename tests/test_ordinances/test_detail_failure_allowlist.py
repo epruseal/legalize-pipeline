@@ -1,153 +1,61 @@
 from datetime import date
 from xml.etree import ElementTree
 
-from ordinances import detail_failure_allowlist
+import pytest
+
+from ordinances import detail_failure_allowlist, fetch_cache
+
+LISTED = {
+    "692085": RuntimeError("invalid 자치법규일련번호=<missing>"),
+    "1164395": RuntimeError("invalid 자치법규일련번호=<missing>"),
+    "2000603": ElementTree.ParseError("mismatched tag: line 1, column 320"),
+}
+# The history fetch verifies these repeated CDATA errors itself (#156).
+VERIFIED_BY_FETCH = (
+    "669643 672797 685898 693438 701762 704067 704068 771298 795165 813696 813697 849561 868775 "
+    "886588 888577 888578 890062 898958 900044 900045 900046 900047 900048 900049 960467 1004478 "
+    "1011821 1039553 1152684 1172877 1172879 1177584"
+).split()
+# The cache already has valid originals of these revisions.
+WITH_ORIGINALS = ("884951", "884952")
+# These entries expired on 2026-10-31, and the source returned the listed revisions after that.
+EXPIRED = (
+    "722942 729362 729365 729366 733015 737279 740452 770827 834214 849946 852874 859315 862899 866942 "
+    "874079 874969 899529 949968 1001768 1037286 1079638 1083571 1120350 1174287 1174290 1174298"
+).split()
 
 
-def test_known_detail_failure_is_expiring_and_error_specific():
+@pytest.fixture(autouse=True)
+def _fresh_allowlist():
     detail_failure_allowlist.load_allowlist.cache_clear()
-    error = RuntimeError("invalid 자치법규일련번호=<missing>")
-
-    assert detail_failure_allowlist.is_listed("1164395", today=date(2026, 7, 11))
-    assert detail_failure_allowlist.accepted_entry("1164395", error, today=date(2026, 7, 11))
-    assert detail_failure_allowlist.is_listed("886588", today=date(2026, 7, 12))
-    assert detail_failure_allowlist.accepted_entry("886588", error, today=date(2026, 7, 12))
-    assert not detail_failure_allowlist.is_listed("1164395", today=date(2027, 1, 31))
-
-
-def test_known_http_500_details_are_expiring_and_error_specific():
-    detail_failure_allowlist.load_allowlist.cache_clear()
-    error = RuntimeError("500 Server Error: Internal Server Error")
-
-    for serial in ("740452", "1079638", "1083571"):
-        entry = detail_failure_allowlist.accepted_entry(serial, error, today=date(2026, 7, 12))
-        assert entry is not None
-        assert entry["reason"] == "upstream_http_500"
-        assert detail_failure_allowlist.accepted_entry(
-            serial, RuntimeError("404 Client Error"), today=date(2026, 7, 12)
-        ) is None
-
-
-def test_repeated_upstream_failures_are_grouped_and_expiring():
+    yield
     detail_failure_allowlist.load_allowlist.cache_clear()
 
-    malformed = detail_failure_allowlist.accepted_entry(
-        "2000603",
-        ElementTree.ParseError("mismatched tag: line 1, column 1"),
-        today=date(2026, 7, 18),
-    )
-    missing = detail_failure_allowlist.accepted_entry(
-        "813696",
-        RuntimeError("invalid 자치법규일련번호=<missing>"),
-        today=date(2026, 7, 18),
-    )
-    upstream_500 = detail_failure_allowlist.accepted_entry(
-        "899529",
-        RuntimeError("500 Server Error: Internal Server Error"),
-        today=date(2026, 7, 18),
-    )
 
-    assert malformed is not None and malformed["reason"] == "upstream_malformed_xml"
-    assert missing is not None and missing["reason"] == "upstream_missing_serial"
-    assert upstream_500 is not None and upstream_500["reason"] == "upstream_http_500"
-    assert not detail_failure_allowlist.is_listed("1124911", today=date(2026, 7, 18))
-    assert not detail_failure_allowlist.is_listed("2000603", today=date(2027, 1, 31))
+def test_only_unconfirmed_failures_are_listed():
+    assert set(detail_failure_allowlist.load_allowlist()) == set(LISTED)
 
 
-def test_latest_repeated_upstream_failures_are_quarantined():
-    detail_failure_allowlist.load_allowlist.cache_clear()
-    missing_error = RuntimeError("invalid 자치법규일련번호=<missing>")
-
-    for serial in ("884951", "884952", "888578", "890062", "949968", "1177584"):
-        entry = detail_failure_allowlist.accepted_entry(
-            serial, missing_error, today=date(2026, 7, 20)
-        )
-        assert entry is not None
-        assert entry["reason"] == "upstream_missing_serial"
-
-    upstream_500 = detail_failure_allowlist.accepted_entry(
-        "1037286",
-        RuntimeError("500 Server Error: Internal Server Error"),
-        today=date(2026, 7, 20),
-    )
-    assert upstream_500 is not None
-    assert upstream_500["reason"] == "upstream_http_500"
+@pytest.mark.parametrize("serial", LISTED)
+def test_listed_failures_are_expiring_and_error_specific(serial):
+    last_day, expired = date(2027, 1, 30), date(2027, 1, 31)
+    assert detail_failure_allowlist.is_listed(serial, today=last_day)
+    assert detail_failure_allowlist.accepted_entry(serial, LISTED[serial], today=last_day)
+    assert detail_failure_allowlist.accepted_entry(serial, RuntimeError("500 Server Error"), today=last_day) is None
+    assert not detail_failure_allowlist.is_listed(serial, today=expired)
+    assert detail_failure_allowlist.accepted_entry(serial, LISTED[serial], today=expired) is None
 
 
-def test_newest_cache_refresh_failures_are_quarantined():
-    detail_failure_allowlist.load_allowlist.cache_clear()
-    missing_error = RuntimeError("invalid 자치법규일련번호=<missing>")
+def test_history_fetch_selects_removed_serials_and_skips_listed_ones(monkeypatch, tmp_path):
+    class FixedDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 23)
 
-    for serial in (
-        "669643",
-        "672797",
-        "685898",
-        "692085",
-        "693438",
-        "701762",
-        "704067",
-        "704068",
-        "722942",
-        "729362",
-        "729365",
-        "729366",
-        "733015",
-        "737279",
-        "888577",
-        "1174287",
-        "1174290",
-        "1174298",
-    ):
-        entry = detail_failure_allowlist.accepted_entry(
-            serial, missing_error, today=date(2026, 7, 22)
-        )
-        assert entry is not None
-        assert entry["reason"] == "upstream_missing_serial"
-
-    malformed = detail_failure_allowlist.accepted_entry(
-        "2000603",
-        ElementTree.ParseError("mismatched tag: line 1, column 320"),
-        today=date(2026, 7, 22),
-    )
-    assert malformed is not None
-    assert malformed["reason"] == "upstream_malformed_xml"
-
-
-def test_repeated_missing_serials_are_quarantined_after_three_runs():
-    detail_failure_allowlist.load_allowlist.cache_clear()
-    missing_error = RuntimeError("invalid 자치법규일련번호=<missing>")
-    serials = (
-        "866942",
-        "874079",
-        "1001768",
-        "771298",
-        "1039553",
-        "849946",
-        "859315",
-        "852874",
-        "960467",
-        "1152684",
-        "770827",
-        "862899",
-        "834214",
-        "849561",
-        "795165",
-        "868775",
-        "874969",
-        "1004478",
-    )
-
-    for serial in serials:
-        entry = detail_failure_allowlist.accepted_entry(
-            serial,
-            missing_error,
-            today=date(2026, 7, 30),
-        )
-        assert entry is not None
-        assert entry["reason"] == "upstream_missing_serial"
-
-    assert detail_failure_allowlist.accepted_entry(
-        "866942",
-        RuntimeError("500 Server Error"),
-        today=date(2026, 7, 30),
-    ) is None
+    monkeypatch.setattr(detail_failure_allowlist, "date", FixedDate)
+    monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(fetch_cache.cache, "HISTORY_DIR", tmp_path / "history")
+    removed = [*VERIFIED_BY_FETCH, *WITH_ORIGINALS, *EXPIRED]
+    assert len(set(removed)) == 60
+    entries = [{"자치법규ID": "1", "자치법규일련번호": serial} for serial in [*removed, *LISTED]]
+    assert fetch_cache.missing_detail_entries(entries) == entries[:60]

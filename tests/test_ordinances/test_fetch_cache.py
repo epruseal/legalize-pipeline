@@ -156,7 +156,7 @@ def test_fetch_details_deduplicates_and_limits(monkeypatch):
     recorded = []
 
     monkeypatch.setattr(fetch_cache.cache, "get_detail", lambda cache_key, **kwargs: None)
-    def fake_get_detail(ordinance_id, mst="", on_request_attempt=None):
+    def fake_get_detail(ordinance_id, mst="", on_request_attempt=None, **kwargs):
         on_request_attempt()
         fetched.append((ordinance_id, mst))
 
@@ -181,7 +181,7 @@ def test_fetch_details_deduplicates_and_limits(monkeypatch):
 def test_fetch_details_records_detail_failures(monkeypatch):
     failures = []
 
-    def raise_detail(ordinance_id, mst="", on_request_attempt=None):
+    def raise_detail(ordinance_id, mst="", on_request_attempt=None, **kwargs):
         on_request_attempt()
         raise RuntimeError(f"boom {ordinance_id}")
 
@@ -199,7 +199,7 @@ def test_fetch_details_records_history_404_as_no_result(monkeypatch):
     recorded = []
     no_results = []
 
-    def raise_404(ordinance_id, mst="", on_request_attempt=None):
+    def raise_404(ordinance_id, mst="", on_request_attempt=None, **kwargs):
         on_request_attempt()
         response = requests.Response()
         response.status_code = 404
@@ -235,7 +235,7 @@ def unexpired_http_failure(monkeypatch):
 def test_fetch_details_accepts_allowlisted_http_error(monkeypatch, unexpired_http_failure):
     failures = []
 
-    def raise_500(ordinance_id, mst="", on_request_attempt=None):
+    def raise_500(ordinance_id, mst="", on_request_attempt=None, **kwargs):
         on_request_attempt()
         response = requests.Response()
         response.status_code = 500
@@ -263,7 +263,7 @@ def test_fetch_details_accepts_allowlisted_http_error(monkeypatch, unexpired_htt
 def test_cached_refresh_does_not_accept_allowlisted_fetch_failure(monkeypatch, unexpired_http_failure):
     failures = []
 
-    def raise_500(ordinance_id, mst="", refresh=False, on_request_attempt=None):
+    def raise_500(ordinance_id, mst="", refresh=False, on_request_attempt=None, **kwargs):
         assert refresh is True
         on_request_attempt()
         response = requests.Response()
@@ -288,7 +288,7 @@ def test_cached_refresh_does_not_accept_allowlisted_fetch_failure(monkeypatch, u
 def test_fetch_details_records_history_no_result_xml(monkeypatch):
     no_results = []
 
-    def raise_no_result(ordinance_id, mst="", on_request_attempt=None):
+    def raise_no_result(ordinance_id, mst="", on_request_attempt=None, **kwargs):
         on_request_attempt()
         raise fetch_cache.NoResultError("no ordinance detail")
 
@@ -350,7 +350,7 @@ def test_main_exits_when_detail_fetch_has_errors(monkeypatch):
         "fetch_all_current",
         lambda types, org="", sborg="", display=100, max_entries=None, history=False, list_workers=1, check_quota=False: [],
     )
-    monkeypatch.setattr(fetch_cache, "fetch_details", lambda entries, workers, limit: counter)
+    monkeypatch.setattr(fetch_cache, "fetch_details", lambda entries, workers, limit, **kwargs: counter)
 
     with pytest.raises(SystemExit, match="ordinance detail fetch failed: errors=1"):
         fetch_cache.main()
@@ -372,7 +372,7 @@ def test_main_recovers_failed_details_after_batch(monkeypatch):
     )
     monkeypatch.setattr(fetch_cache, "missing_detail_entries", lambda entries, **kwargs: list(entries))
 
-    def fake_fetch_details(entries, workers, limit):
+    def fake_fetch_details(entries, workers, limit, **kwargs):
         fetch_calls.append(list(entries))
         return failed if len(fetch_calls) == 1 else recovered
 
@@ -397,7 +397,7 @@ def test_main_exits_when_recovery_pass_still_has_errors(monkeypatch):
     )
     monkeypatch.setattr(fetch_cache, "missing_detail_entries", lambda entries, **kwargs: list(entries))
 
-    def fake_fetch_details(entries, workers, limit):
+    def fake_fetch_details(entries, workers, limit, **kwargs):
         fetch_calls.append(list(entries))
         return failed
 
