@@ -5,7 +5,7 @@ from xml.etree import ElementTree
 
 import requests
 
-from core.http import make_request
+from core.http import _redact_key, make_request
 from core.throttle import Throttle
 from core.xml import parse_xml
 
@@ -43,14 +43,14 @@ def _request(url: str, params: dict) -> requests.Response:
 def _require_no_api_error(root: ElementTree.Element, context: str) -> None:
     result = root.findtext("result")
     if result and "실패" in result:
-        raise RuntimeError(f"API error ({context}): {result} - {root.findtext('msg', '')}")
+        raise RuntimeError(_redact_key(f"API error ({context}): {result} - {root.findtext('msg', '')}", LAW_API_KEY))
 
 
 def _require_admrule_detail_root(root: ElementTree.Element, serial_no: str) -> None:
     if root.tag == "Law" and "일치하는 행정규칙이 없습니다" in "".join(root.itertext()):
         raise NoResultError(f"no admrule detail for ID={serial_no}")
     if root.tag != "AdmRulService":
-        raise RuntimeError(f"unexpected admrule detail root tag for ID={serial_no}: {root.tag}")
+        raise RuntimeError(_redact_key(f"unexpected admrule detail root tag for ID={serial_no}: {root.tag}", LAW_API_KEY))
 
 
 def search_admrules(
@@ -88,7 +88,7 @@ def search_admrules(
     _require_no_api_error(root, f"admrul search page {page}")
 
     if root.tag != "AdmRulSearch" or root.findtext("totalCnt") is None:
-        raise RuntimeError(f"Unexpected admrule search response: {root.tag}")
+        raise RuntimeError(_redact_key(f"Unexpected admrule search response: {root.tag}", LAW_API_KEY))
     if int(root.findtext("page", "0")) != page:
         raise RuntimeError(f"Unexpected admrule search page: requested={page}")
 
