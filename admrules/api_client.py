@@ -54,7 +54,7 @@ class UpstreamXMLFailure(RuntimeError):
 def _xml_error_page(content: bytes) -> bool:
     try:
         root = ElementTree.fromstring(content)
-    except ElementTree.ParseError:
+    except (ElementTree.ParseError, LookupError, ValueError):  # An encoding that the parser cannot read is not the page.
         return False
     ns = "{http://www.w3.org/1999/xhtml}"
     body = root.find(ns + "body")

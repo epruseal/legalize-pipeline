@@ -83,6 +83,14 @@ def test_original_null_titles_survive_cache_and_archive(server):
     assert calls == {"1": 1}
 
 
+@pytest.mark.parametrize("encoding", ["x-none", "euc-kr"])
+def test_error_page_with_an_unreadable_encoding_is_retried(server, encoding):
+    replies, calls, *_ = server
+    replies["1"] = [f'<?xml version="1.0" encoding="{encoding}"?>'.encode() + PAGE, detail("1")]
+    assert api_client.get_admrule_detail("1") == detail("1")
+    assert calls == {"1": 2}
+
+
 @pytest.mark.parametrize("bad", [
     detail("1", "문자\0"), detail("1", "\0").replace(b"<![CDATA[", b"other<![CDATA["),
     detail("1", "\0").replace("별표단위".encode(), b"other"),
