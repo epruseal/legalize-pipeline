@@ -134,7 +134,8 @@ def verify(errors: dict[str, str], history: list[dict], current: list[dict],
 
     def working_control(row: dict) -> dict:
         # One valid original is enough, so a bad candidate must not block the others. It can be a
-        # CDATA error without a record yet, an original without a body, or a revision that is gone.
+        # CDATA error without a record yet, an original without a body, an unknown encoding, or a revision
+        # that is gone.
         for item in _controls(row, controls[row[ORG]]):
             if key(item) in broken:
                 continue
@@ -142,7 +143,7 @@ def verify(errors: dict[str, str], history: list[dict], current: list[dict],
                 probe(item)
             except QuotaError:
                 raise
-            except (requests.RequestException, ElementTree.ParseError, RuntimeError, ValueError) as exc:
+            except (requests.RequestException, ElementTree.ParseError, LookupError, RuntimeError, ValueError) as exc:
                 logger.warning("Cannot use ordinance MST=%s as a control: %s", item[SERIAL], exc)
                 broken.add(key(item))
                 continue

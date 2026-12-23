@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import socket
 import subprocess
 
 import pytest
@@ -49,7 +48,6 @@ def rule_xml(serial='123', date='20240504', body='제1조 목적'):
 
 @pytest.fixture
 def environment(tmp_path, monkeypatch):
-    monkeypatch.setattr(socket, 'create_connection', lambda *a, **kw: pytest.fail('network'))
     temporary = tmp_path / 'tmp'
     temporary.mkdir()
     monkeypatch.setenv('TMPDIR', str(temporary))

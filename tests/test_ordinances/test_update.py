@@ -34,6 +34,7 @@ def test_preparation_excludes_deferred_and_no_result(tmp_path, monkeypatch, fail
         events.append(("prepare", ids))
         if fail:
             raise AttachmentCacheError("failed")
+        return {}
 
     monkeypatch.setattr(update, "prepare_attachments", prepare)
     monkeypatch.setattr(update, "import_from_cache", lambda *args, **kwargs: events.append(("import", kwargs["serials"])) or {"errors": 0})
@@ -490,7 +491,7 @@ def test_update_excludes_listed_missing_details_before_preparation(listed_update
 
     repo, _, calls = listed_update
     prepared = []
-    monkeypatch.setattr(update, "prepare_attachments", lambda corpus, ids, options: prepared.extend(ids))
+    monkeypatch.setattr(update, "prepare_attachments", lambda corpus, ids, options: prepared.extend(ids) or {})
     stats = update.run(repo=repo, commit=commit, attachment_preparation=PreparationOptions())
     assert calls == prepared == []
     assert stats["errors"] == stats["fetch_errors"] == stats["skipped"] == 0
@@ -534,16 +535,18 @@ def test_update_skips_verified_unresolved_revision_until_its_original_exists(tmp
     assert update._committed_metadata(recovered)[0] == {"12345", "777"}
 
 
-@pytest.mark.parametrize("change", ["current", "id"])
+@pytest.mark.parametrize("change", ["current", "id", "deferred"])
 def test_update_does_not_trust_an_outdated_unresolved_record(listed_update, monkeypatch, change):
     repo, entries, calls = listed_update
     row = {"자치법규ID": "88", "자치법규일련번호": "777"}
     entries.append(row)
-    update.cache.save_unresolved({"777": {"id": "88" if change == "current" else "87", "checked_at": "2026-12-23"}})
+    update.cache.save_unresolved({"777": {"id": "87" if change == "id" else "88", "checked_at": "2026-12-23"}})
     if change == "current":
         monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: [row])
+    if change == "deferred":
+        monkeypatch.setattr(update.deferred_revisions, "load_entries", lambda: {"777": row})
     stats = update.run(repo=repo, commit=True)
-    assert calls == [("88", "777", False)]
+    assert calls == [("88", "777", change == "deferred")]
     assert stats["unresolved"] == 0
     assert stats["fetch_errors"] == stats["missing"] == 1
 
