@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from admrules import api_client, cache, identity_reissue, source_run, update
+from admrules import absent_published_details, api_client, cache, identity_reissue, snapshot, source_run, update
 from admrules.converter import get_admrule_path, xml_to_markdown
 from admrules.import_admrules import build_commit_msg, metadata_from_raw
 from admrules.same_edition import read_edition
@@ -102,6 +102,8 @@ OTHER = {
     'article in the current format': lambda: current(articles=ARTICLES.replace('업무를', '업무을')),
     'section that the decision does not name': lambda: old('\n## 부칙\n\n시행한다.\n'),
     'unnamed section after a named section': lambda: old(REASON + '\n## 부칙\n\n시행한다.\n'),
+    'unnamed section at the end without a newline': lambda: old(REASON + '\n## 부칙 제1조 시행일'),
+    'repeated section at the end without a newline': lambda: old(REASON + '\n## 제개정이유'),
     'unknown status': lambda: current(status='X'),
     **{f'value of {key}': (lambda key=key, value=value: edit(old(), rf'^{key}: .*$', f'{key}: {value}')) for key, value in {
         '기관코드': "'9999999'", '시행일자': '2024-02-02', '소관부처명_원문': "'다른부'", '제개정구분': "'제정'",
@@ -109,7 +111,9 @@ OTHER = {
     'attachment link': lambda: old().replace('/file/1', '/file/2'),
     'repeated field': lambda: old().replace('기관코드:', "기관코드: '9999999'\n기관코드:", 1),
     'article before a second separator': lambda: current().replace('\n---\n', '\n---\r\n제1조 추가 조문\n---\n', 1),
-    'body that is not UTF-8': lambda: old().encode() + b'\xff\n',
+    'field type': lambda: edit(current(), r'^발령일자보정: false$', '발령일자보정: 0'),
+    'repeated field in a merge key': lambda: edit(
+        current(), r"^기관코드: '1320000'$", "<<: {기관코드: '9999999', 기관코드: '1320000'}"),
     'extra field': lambda: old().replace('출처:', '비고: 값\n출처:', 1),
 }
 
@@ -258,6 +262,28 @@ def test_absent_detail_of_one_edition_is_requested_once(case):
     assert case.calls == ['1'] and head(case) == before
 
 
+def test_absent_detail_exemption_covers_one_edition(case, monkeypatch):
+    publish(case.repo, old(REASON))
+    publish(case.repo, current())
+    select_second(case)
+    (cache.CACHE_DIR / '1.xml').unlink()
+    monkeypatch.setattr(absent_published_details, 'SOURCE_ABSENT_PUBLISHED_SERIALS', frozenset({'1'}))
+    before = head(case)
+    assert update.run(repo=case.repo, commit=True)['errors'] == 0
+    assert case.calls == [] and head(case) == before
+
+
+def test_final_check_rejects_a_body_that_no_publication_has(case):
+    publish(case.repo, old(REASON))
+    publish(case.repo, current())
+    selection = snapshot.write_current_snapshot([source_row('1')])
+    cache.put_detail('1', detail(articles=ARTICLES.replace('업무를', '사무를')))
+    before = head(case)
+    with pytest.raises(RebuildRequired, match='selected body differs from its original publication$'):
+        snapshot.reconcile_published_selection(case.repo, selection)
+    assert head(case) == before
+
+
 def test_repeal_evidence_of_one_edition_stops_the_run(case):
     publish(case.repo, old(REASON))
     publish(case.repo, current()).unlink()
@@ -301,6 +327,20 @@ def test_three_publications_and_old_publications_only(case, texts, same):
     assert len(entries) == len(texts)
     bodies = read_edition(case.repo, entries)
     assert (sorted(bodies) == sorted(text.encode() for text in texts)) if same else bodies is None
+
+
+@pytest.mark.parametrize('texts', [
+    # Bytes that are not UTF-8 look equal to the replacement character if a reader replaces them.
+    (current(articles='제1조 본문 \ufffd').encode(),
+     current(articles='제1조 본문 \ufffd').encode().replace('\ufffd'.encode(), b'\xff')),
+    # Python cannot compare two circular values.
+    tuple(edit(current(status=status), r'^첨부파일:\n(?:[- ] .*\n)+', '첨부파일: &a [*a]\n') for status in 'YN'),
+], ids=['not UTF-8', 'circular value'])
+def test_unreadable_publication_stays_a_conflict(case, texts):
+    for text in texts:
+        publish(case.repo, text)
+    assert len(originals(case)) == 2
+    assert source_run.SourceRun(publication.publication_state(case.repo), case.repo).targets == {'1': '123'}
 
 
 def test_source_run_keeps_only_the_conflicts(case):

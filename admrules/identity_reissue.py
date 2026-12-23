@@ -41,12 +41,12 @@ class IdentityReissueSchemaError(RuntimeError):
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
-    """Reject a repeated mapping key. PyYAML keeps the last value without an error."""
+    """Reject a repeated mapping key and a merge key. PyYAML keeps one value without an error."""
 
     def construct_mapping(self, node, deep=False):
         keys = [str(key.value) for key, _ in node.value]
-        if len(set(keys)) != len(keys):
-            raise yaml.constructor.ConstructorError(None, None, "repeated mapping key", node.start_mark)
+        if len(set(keys)) != len(keys) or any(key.tag == "tag:yaml.org,2002:merge" for key, _ in node.value):
+            raise yaml.constructor.ConstructorError(None, None, "repeated mapping key or merge key", node.start_mark)
         return super().construct_mapping(node, deep=deep)
 
 

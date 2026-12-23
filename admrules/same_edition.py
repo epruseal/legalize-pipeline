@@ -13,6 +13,7 @@ all of these conditions are true:
 Every other difference is a conflict, and the source decides it (``source_run``).
 """
 
+import json
 import re
 from pathlib import Path
 
@@ -25,10 +26,10 @@ from .converter import _render_structured_body
 from .identity_reissue import _UniqueKeyLoader
 
 OLD_SECTIONS = frozenset({"개정문", "제개정이유"})
-_SECTION = re.compile(r"(?m)^## (.+)\n")
+_SECTION = re.compile(r"(?m)^## (.+)$")
 
 
-def _parse(raw: bytes) -> tuple[dict, str, dict[str, str] | None] | None:
+def _parse(raw: bytes) -> tuple[str, str, dict[str, str] | None] | None:
     """Return the fields, the body in the current format, and the sections of an old body.
 
     Return ``None`` for a document that this strict read cannot compare in full.
@@ -37,29 +38,31 @@ def _parse(raw: bytes) -> tuple[dict, str, dict[str, str] | None] | None:
     try:
         fields = yaml.load(head.decode("utf-8"), Loader=_UniqueKeyLoader)
         body = tail.decode("utf-8")
-    except (UnicodeError, yaml.YAMLError):
-        return None
-    if (not raw.startswith(b"---\n") or not separator or not isinstance(fields, dict)
-            or fields.pop("현행여부", "Y") not in ("Y", "N")):
+        if (not raw.startswith(b"---\n") or not separator or not isinstance(fields, dict)
+                or fields.pop("현행여부", "Y") not in ("Y", "N")):
+            return None
+        # Python reads False and 0 as equal. The text keeps the type, and rejects a circular reference.
+        values = json.dumps(fields, ensure_ascii=False, sort_keys=True, default=repr)
+    except (TypeError, ValueError, yaml.YAMLError):
         return None
     title = str(fields.get("행정규칙명") or "")
     if body.startswith(f"\n# {title}\n"):
-        return fields, body, None
+        return values, body, None
     article, *rest = _SECTION.split(body)
     sections = dict(zip(rest[::2], rest[1::2]))
     if len(sections) * 2 != len(rest) or not OLD_SECTIONS.issuperset(sections):
         return None
     rendered = _render_structured_body(title, escape_accidental_markdown_links(article.strip()))
-    return fields, f"\n{rendered.strip()}\n", sections
+    return values, f"\n{rendered.strip()}\n", sections
 
 
 def read_edition(repo: Path, entries) -> list[bytes] | None:
     """Return the bodies of the original ``entries`` of one revision, or ``None`` if they are not one edition."""
+    if len({path for path, _ in entries}) != 1:
+        return None
     bodies = [publication.read_blob(repo, oid) for _, oid in sorted(entries)]
     if len(bodies) == 1:
         return bodies
-    if len({path for path, _ in entries}) != 1:
-        return None
     documents = [_parse(raw) for raw in bodies]
     if None in documents or any(document[:2] != documents[0][:2] for document in documents):
         return None

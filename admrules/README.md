@@ -100,7 +100,7 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 표기 형식만 다른 원 게시는 충돌이 아니며 원천을 다시 조회하지 않습니다(사용자 결정, #117). 옛 렌더러가 쓴 판을 현재 형식으로 다시 게시한 경우입니다. 판정 코드는 `same_edition.py`에 있습니다. 아래를 모두 만족해야 같은 판본입니다.
 
 - 경로가 같습니다.
-- 머리의 필드 이름과 읽은 값이 모두 같습니다. `현행여부`는 Y, N, 없음 사이의 차이를 허용합니다. YAML 줄 접힘과 필드 줄 위치는 차이가 아닙니다.
+- 머리의 필드 이름과 읽은 값이 모두 같습니다. `현행여부`는 Y, N, 없음 사이의 차이를 허용합니다. YAML 줄 접힘과 필드 줄 위치는 차이가 아닙니다. `false`와 `0`처럼 자료형이 다르면 다른 값입니다. 중복 필드, YAML 병합 키, 순환 참조가 있거나 UTF-8이 아니면 충돌입니다.
 - `# 행정규칙명` 줄로 시작하는 현재 형식의 본문이 하나 이상 있습니다. 옛 형식 본문에서 `## 개정문` 절과 `## 제개정이유` 절을 떼고 현재 렌더러로 다시 렌더한 결과가 그 본문과 바이트까지 같습니다. 이름이 다른 절이 있으면 충돌입니다. 옛 형식 본문끼리 같은 이름의 절 내용이 다르면 충돌입니다.
 
 같은 판본의 원 게시는 모두 유효한 게시본입니다. 캐시 상세를 렌더한 바이트가 그 가운데 하나와 같아야 하며, 다르면 원 게시가 하나인 판본처럼 `original publication body differs`로 거부합니다. 현재 렌더러는 현재 형식만 만드므로 현행 트리에는 현재 형식을 투영합니다. 조문 렌더 규칙을 바꾸면 이 판정도 바뀌어 재조회 대상이 늘어납니다. 줄이는 것은 충돌을 풀기 위한 재조회입니다. 결손 상세의 복구와, 현행 선택판의 렌더 결과가 현재 트리와 다를 때 하는 재조회는 원 게시가 하나인 판본과 같게 남습니다.
@@ -242,7 +242,7 @@ A failed fetch or identity mismatch stops the update before publication.
 A lost body stops the update if the published document previously contained text or original document attachments.
 The update reports the additional published-body detail checks as `snapshot_refetched`.
 The daily update tests new revisions in a detached worktree and fast-forwards only if the resulting files match the verified selection.
-For a single original, the update can restore a selected revision when its rendered bytes match its original publication and the stored snapshot.
+For a revision without a source conflict, the update can restore the selection when its rendered bytes match an original publication and the stored snapshot.
 The candidate retains the same identity set and rejects another identity at the selected path.
 The update reports `rebuild required` for unverified removals, changed publication bytes, or a missing stored selection.
 Validate and compare a fresh compiler output before replacing the published repository.
