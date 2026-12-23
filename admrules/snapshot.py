@@ -17,6 +17,7 @@ from core.atomic_io import atomic_write_text
 
 from . import cache
 from .api_client import SourceChanged
+from .config import CONTENT_SOURCES
 from .converter import admrule_identity, format_date, get_admrule_path, has_current_content, is_repeal_revision, reset_path_registry, xml_to_markdown
 
 SNAPSHOT_NAME = "current_snapshot.json"
@@ -26,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 def write_current_snapshot(entries: list[dict], history_entries: list[dict] | None = None, *, repo: Path | None = None,
-                           workers: int = 1, observed_serials: set[str] | None = None,
+                           workers: int = 1,
                            unresolved_history: list[dict] | None = None,
                            read_history: Callable[[Set[str], set[date | None]], list[dict]] | None = None) -> dict:
     """Publish a complete source selection only after all selected XML is available.
@@ -36,14 +37,6 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     """
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import _current_documents, metadata_from_raw
-
-    observed_serials = observed_serials if observed_serials is not None else set()
-    parse_metadata = metadata_from_raw
-
-    def metadata_from_raw(raw):
-        metadata = parse_metadata(raw)
-        observed_serials.add(metadata["행정규칙일련번호"])
-        return metadata
 
     observed_on = datetime.now(ZoneInfo("Asia/Seoul")).date()
     previous = load_current_snapshot()
@@ -161,7 +154,10 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             consider_later(identity, entry)
             continue
         remember_issue_date(entry)
-        key = (str(entry.get("발령일자", "")).replace("-", "").replace(".", ""), int(serial))
+        # An amendment that is not in force yet cannot end the revision before it.
+        effective = _source_date(entry, "시행일자")
+        in_force = _listed_repeal(entry) or effective is None or effective <= observed_on
+        key = (in_force, str(entry.get("발령일자", "")).replace("-", "").replace(".", ""), int(serial))
         if identity not in latest or key > latest[identity][0]:
             latest[identity] = (key, serial)
 
@@ -201,7 +197,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     for identity, serials in sorted(later.items()):
         listed_serial = rules[identity]
         selected = _resolve_later_revisions(
-            identity, listed_serial, serials, selected_dates[identity], observed_on, excluded, observed_serials,
+            identity, listed_serial, serials, selected_dates[identity], observed_on, excluded,
             single_listing=len(grouped[identity]) == 1, repeals=repeals.get(identity, {}),
         )
         if selected is None:
@@ -323,7 +319,7 @@ def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> 
 
 
 def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], selected_on: date,
-                             observed_on: date, excluded: list[dict], observed_serials: set[str], *,
+                             observed_on: date, excluded: list[dict], *,
                              single_listing: bool, repeals: dict[str, tuple]) -> str | None:
     """Return the current serial from the live details, or None if a listed repeal ends the rule."""
     from .api_client import NoResultError, get_admrule_detail
@@ -344,7 +340,6 @@ def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], s
         metadata = metadata_from_raw(raw)
         if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
             raise SourceChanged(f"Current admrule identity mismatch: {identity}/{serial}")
-        observed_serials.add(serial)
         status = metadata.get("현행여부")
         if status not in {"Y", "N"}:
             raise SourceChanged(f"Current admrule revision conflict: {identity}/{serial}: unknown live status")
@@ -384,7 +379,7 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
             metadata, _, errors = _frontmatter_and_body(previous)
             if errors:
                 raise RuntimeError(f"Invalid published admrule: {identity}")
-            if metadata.get("본문출처") in {"api-text", "parsed-from-hwp", "attachment-only"}:
+            if metadata.get("본문출처") in CONTENT_SOURCES:
                 required.add(identity)
         if identity not in checked and (identity in changed_metadata or previous != xml_to_markdown(raw)):
             changed.append((identity, serial))
@@ -558,7 +553,8 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
                 raise RebuildRequired("Administrative rule source path changed")
             verified[path] = hashlib.sha256(content).digest()
             continue
-        if (repo / path).exists() and owners.get(path) == identity and (repo / path).read_bytes() == content:
+        if run and run.kept.get((identity, serial)) == (path, hashlib.sha256(content).hexdigest()) or (
+                (repo / path).exists() and owners.get(path) == identity and (repo / path).read_bytes() == content):
             verified[path] = hashlib.sha256(content).digest()  # An earlier run published or corrected this document.
             continue
         if not originals:

@@ -176,7 +176,7 @@ def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | 
             raise RebuildRequired("Administrative rule rebuild required: ambiguous current identity path")
         identities[identity] = path
         owners[path] = identity
-    from .source_run import canonical_identity, resolved_path
+    from .source_run import active, canonical_identity, resolved_path
     paths = {}
     held = {identity: (path, str(fields.get("행정규칙일련번호") or "")) for identity, path, fields in documents}
     decided = set()
@@ -191,15 +191,20 @@ def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | 
         candidates = {path.decode() for path, _ in entries}
         if len(candidates) == 1:  # A past revision with two paths owns none.
             paths[key] = next(iter(candidates))
-    for identity, (path, serial) in held.items():
-        if (identity, serial) not in decided:
-            paths[identity, serial] = path  # The current document keeps its path, also after a correction.
+    run = active.get()
+    if selection is None or run is None:
+        for identity, (path, serial) in held.items():
+            if (identity, serial) not in decided:
+                paths[identity, serial] = path  # The current document keeps its path, also after a correction.
+    if run is not None:
+        # The import can replace a document that this run keeps. A body that is an original again gets the original path.
+        paths.update((key, path) for key, (path, _) in run.kept.items())
     for path, identity in owners.items():
         if selection is None or identity not in selection:
             reserve_path(path, identity)
     if selection is not None:
         # The current documents keep their paths first. A rule that comes back gets a new path if another rule has its own.
-        chosen = sorted(selection.items(), key=lambda key: held.get(key[0], ("", ""))[1] != key[1])
+        chosen = sorted(selection.items(), key=lambda key: held.get(key[0], ("",))[0] != paths.get(key))
         taken = {path: identity for path, identity in owners.items() if identity not in selection}
         for key in chosen:
             path = paths.get(key)
@@ -277,8 +282,10 @@ def import_from_cache(
     verified_paths = reserve_publication_paths(repo_dir, original_publications) if original_publications is not None else {}
     from .converter import reserve_path
     current_owners = {path: identity for identity, path, _ in _current_documents(repo_dir)}
+    claimed = dict(current_owners)
     for (identity, revision), path in verified_paths.items():
-        if revision in (selected_serials or set()) and current_owners.get(path, identity) == identity:
+        # Two rules that come back can have the same original path. The first one gets it.
+        if revision in (selected_serials or set()) and claimed.setdefault(path, identity) == identity:
             reserve_path(path, identity)
     latest_paths = {identity: path for path, identity in current_owners.items()}
     guard = None

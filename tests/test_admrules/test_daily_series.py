@@ -30,13 +30,14 @@ def day_text(day) -> str:
     return "20240101" if day is None else f"{FIRST + timedelta(days=day):%Y%m%d}"
 
 
-def rev(id="A", *, day=None, effective=None, state="current", repeal=False, name="{}", org="금융감독원", file="하나"):
+def rev(id="A", *, day=None, effective=None, state="current", repeal=False, name="{}", org="금융감독원", file="하나",
+        body=True):
     """Describe one revision in the source. ``day`` is its issue day, or None for an old revision.
 
     The states are: current (listed, Y), past (not listed, N), hidden (not listed, Y), stale (listed, N).
     """
     return SimpleNamespace(id=id, issue=day_text(day), effective=day_text(day if effective is None else effective),
-                           state=state, repeal=repeal, name=name, org=org, file=file)
+                           state=state, repeal=repeal, name=name, org=org, file=file, body=body)
 
 
 A, PAST = rev(), rev(state="past")
@@ -70,6 +71,33 @@ CASES = {
                   [(1, "b", False, dict(b=PATH + " 새 이름")), (2, "c", False, dict(c=PATH + " 새 이름"))]),
     "이름 정정": ({1: dict(a=rev(name="{} 정정")), 2: dict(a=rev(name="{} 정정", state="past"), b=rev(day=2, name="{} 정정"))},
               [(1, "", True, dict(a=PATH + " 정정")), (2, "b", False, dict(b=PATH + " 정정"))]),
+    "이름 정정과 되돌림": ({1: dict(a=rev(name="{} 정정")), 3: dict(a=A)}, [(1, "", True, dict(a=PATH + " 정정")), (3, "", True, dict(a=PATH))]),
+    "이름 정정 뒤 시행 전 개정": (
+        {1: dict(a=rev(name="{} 정정")),
+         2: dict(a=rev(name="{} 정정"), b=rev(day=2, effective=4, state="past", name="{} 정정")),
+         3: dict(a=rev(name="{} 정정"), b=rev(day=2, effective=4, state="past", name="{} 정정"), c=rev(day=3, effective=5, state="past")),
+         4: dict(a=rev(name="{} 정정", state="past"), b=rev(day=2, effective=4, name="{} 정정"), c=rev(day=3, effective=5, state="past")),
+         5: dict(a=rev(name="{} 정정", state="past"), b=rev(day=2, effective=4, name="{} 정정", state="past"), c=rev(day=3, effective=5))},
+        [(1, "", True, dict(a=PATH + " 정정")), (2, "b", True, dict(a=PATH + " 정정")), (3, "c", True, dict(a=PATH + " 정정")),
+         (4, "", True, dict(b=PATH + " 정정")), (5, "", True, dict(c=PATH))]),
+    "상태 정정 뒤 시행 전 폐지": (
+        {1: dict(a=rev(state="stale")), 2: dict(a=rev(state="stale"), r=repealed(2, effective=4)), 4: dict(a=PAST, r=repealed(2, effective=4))},
+        [(1, "", True, dict(a=PATH)), (2, "r", True, dict(a=PATH)), (4, "", True, {})]),
+    "아이디 정정 뒤 시행 전 개정": (
+        {1: dict(a=rev("C")), 2: dict(a=rev("C"), b=rev("C", day=2, effective=4, state="past")),
+         4: dict(a=rev("C", state="past"), b=rev("C", day=2, effective=4))},
+        [(1, "", True, dict(a=PATH)), (2, "b", True, dict(a=PATH)), (4, "", True, dict(b=PATH))]),
+    "목록에서 빠진 뒤 시행 전 개정": (
+        {1: dict(a=rev(state="hidden")), 2: dict(a=rev(state="hidden"), b=rev(day=2, effective=4, state="past")),
+         4: dict(a=PAST, b=rev(day=2, effective=4))}, [(2, "b", True, dict(a=PATH)), (4, "", True, dict(b=PATH))]),
+    "시행 전 개정 뒤 목록에서 빠짐": (
+        {1: dict(a=A, b=rev(day=1, effective=4, state="past")), 2: dict(a=rev(state="hidden"), b=rev(day=1, effective=4, state="past")),
+         4: dict(a=PAST, b=rev(day=1, effective=4))}, [(1, "b", True, dict(a=PATH)), (4, "", True, dict(b=PATH))]),
+    "본문 없는 시행 전 제정": ({0: {}, 1: dict(b=rev(day=1, effective=3, state="past", body=False)), 3: dict(b=rev(day=1, effective=3, body=False))},
+                     [(1, "b", True, {}), (3, "", True, dict(b=PATH))]),
+    "같은 경로의 두 규칙이 돌아옴": (
+        {1: {}, 2: dict(c=rev("C", day=2)), 3: {}, 4: dict(a=A, c=rev("C", day=2))},
+        [(1, "", True, {}), (2, "c", False, dict(c=PATH)), (3, "", True, {}), (4, "", True, dict(a=PATH, c=PATH + "_제1호"))]),
     "기관을 옮긴 새 판": ({1: dict(a=PAST, b=rev(day=1, org="금융위원회")),
                    2: dict(a=PAST, b=rev(day=1, org="금융위원회"), c=rev("C", day=2))},
                   [(1, "b", False, dict(b=MOVED)), (2, "c", False, dict(b=MOVED, c=PATH))]),
@@ -99,7 +127,7 @@ CASES = {
     "옛 형식 과거 판": ({0: dict(a=PAST, b=rev())}, []),
     "폐지로 잘못 게시한 판": ({}, []),
 }
-RECEIVED = {1: ["상태 N으로 바뀜"], 2: ["기관 정정", "첨부 정정", "옛 형식 과거 판"]}  # The cache lost these details, so the update asks again.
+RECEIVED = {1: ["상태 N으로 바뀜", "상태 정정 뒤 시행 전 폐지"], 2: ["기관 정정", "첨부 정정", "옛 형식 과거 판"]}  # The cache lost these details, so the update asks again.
 
 
 class World:
@@ -141,6 +169,8 @@ class World:
         kind = dict(amendment="폐지", code="200404") if item.repeal else {}
         raw = detail(serial, name=item.name.format(title), issue=item.issue, effective=item.effective,
                      status="Y" if item.state in ("current", "hidden") else "N", **kind).decode()
+        if not item.body:
+            raw = re.sub("<조문내용>.*?</조문내용>", "", raw)
         return (raw.replace(">123<", f">{self.identity(title, item)}<").replace("<소관부처명>금융감독원", f"<소관부처명>{item.org}")
                 .replace("<발령일자>", "<발령번호>제1호</발령번호><소관부처코드>1160100</소관부처코드><발령일자>")
                 .replace("</AdmRulService>", "<별표><별표번호>1</별표번호><별표구분>서식</별표구분>"
@@ -229,7 +259,7 @@ def test_each_source_change_is_published_once(tmp_path, monkeypatch, caplog):
     assert import_from_cache(world.repo, serials=[serial], commit=True, skip_dedup=True)["committed"] == 1
 
     expected = {title: dict(a=PATH) for title in CASES}
-    expected["시행 전 제정"] = expected["시행 전 제정의 폐지"] = {}
+    expected.update((title, {}) for title in CASES if world.plans[title][0] == {})
     expected["옛 형식 과거 판"] = dict(b=PATH)
     originals = {key: set(value) for key, value in publication.publication_state(world.repo).originals.items()}
     scans, read = [], publication._publications
@@ -350,6 +380,20 @@ def test_incomplete_current_list_stops_before_the_detail_requests(tmp_path, monk
     assert world.run() == []
 
 
+def test_rule_does_not_come_back_without_its_published_body(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, {"규정": {1: {}, 2: dict(a=rev(body=False)), 3: dict(a=A)}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    world.day, head = 2, git(world.repo, "rev-parse", "HEAD")
+    with pytest.raises(RebuildRequired, match="Current admrule body regression"):
+        world.run()
+    assert git(world.repo, "rev-parse", "HEAD") == head
+    world.day = 3
+    world.run()
+    assert world.documents()[world.serials["규정", "a"]][0] == PATH.format("규정")
+
+
 def test_one_run_uses_one_response(tmp_path, monkeypatch):
     """The source changes its body for each request. The selection and the correction use the same response."""
     title = "정정"
@@ -367,6 +411,23 @@ def test_one_run_uses_one_response(tmp_path, monkeypatch):
     serial = world.serials[title, "a"]
     assert len(answers) == 1 and cache.get_detail(serial) == answers[0]
     assert world.documents() == {serial: (PATH.format(title) + " 뒤", xml_to_markdown(answers[0]).encode())}
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_only_the_first_handoff_compares_the_past_revisions(tmp_path, monkeypatch, first):
+    """The source changed a past revision after its publication."""
+    from core import compiler_handoff
+
+    world = World(tmp_path, monkeypatch, {"규정": {0: dict(a=PAST, b=rev(day=0))}})
+    world.publish_first_day()
+    serial = world.serials["규정", "a"]
+    cache.put_detail(serial, world.source(serial).replace("본문 ".encode(), "다른 본문 ".encode()))
+    monkeypatch.setattr(compiler_handoff, "require_compiler_handoff", lambda *args, **kwargs: first)
+    if first:
+        with pytest.raises(RebuildRequired, match="original publication"):
+            world.run()
+    else:
+        assert world.run() == []
 
 
 def test_attachment_preparation_skips_published_past_revisions(tmp_path, monkeypatch):

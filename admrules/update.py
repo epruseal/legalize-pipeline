@@ -100,8 +100,9 @@ def _confirm_leaving(repo: Path, rules: dict, serials: list[str], observed_on: s
     check_absent_rules(sum(identity in documents and not ended for identity, _, _, ended in found))
     removals, leaving = [], set()
     for identity, newest, last, ended in found:
-        reason = "repeal in force" if ended else _not_current(identity, newest, rules)
-        logger.warning("Admrule %s/%s is not in the current tree: %s", identity, newest["행정규칙일련번호"], reason)
+        revision = bodies[identity][0] if identity in documents else newest  # The document must not be current.
+        reason = "repeal in force" if ended else _not_current(identity, revision, rules)
+        logger.warning("Admrule %s/%s is not in the current tree: %s", identity, revision["행정규칙일련번호"], reason)
         leaving.add(identity)
         if identity in documents and not (ended and last in repeals.get(identity, [])):  # A new repeal deletes its document.
             removals.append(documents[identity])
@@ -262,7 +263,6 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     if full_run and fetch_errors:
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")
-    observed_serials: set[str] = set()
     if full_run and commit:
         # Recover absent published details before the snapshot rechecks earlier selections.
         from core.publication import publication_state, revision_evidence
@@ -270,7 +270,6 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         _require_published_details(cache, revision_evidence(publication_state(repo)))
     if full_run:
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
-                                           observed_serials=observed_serials,
                                            read_history=listed_history)
     if attachment_preparation is not None:
         # A published past revision is not rendered again.

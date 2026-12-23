@@ -127,9 +127,9 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 
 현행 선택판은 다음 순서로 봅니다.
 
-1. 지금 현행 문서와 바이트가 같으면 그대로 둡니다. 경로도 유지합니다. 전에 정정한 문서도 여기에 해당합니다.
-2. 원 게시 가운데 하나와 바이트가 같으면 그 본문을 현행 트리에 넣습니다. 원 게시가 여럿이어도 원천을 다시 조회하지 않습니다.
-3. 둘 다와 다르면 이번 실행에서 받은 원천 상세로 현행 문서만 정정합니다. 이름이나 기관이 바뀌면 새 경로를 씁니다.
+1. 지금 현행 문서와 바이트가 같으면 그대로 둡니다. 경로도 유지합니다. 전에 정정한 문서도 여기에 해당합니다. 시행 전 개정이나 폐지를 게시하는 날에도 이 문서와 경로를 현행으로 둡니다.
+2. 원 게시 가운데 하나와 바이트가 같으면 그 본문을 원 게시의 경로로 현행 트리에 넣습니다. 원 게시가 여럿이어도 원천을 다시 조회하지 않습니다.
+3. 둘 다와 다르면 이번 실행에서 받은 원천 상세로 현행 문서만 정정합니다. 이름이나 기관이 바뀌면 새 경로를 씁니다. 원 게시에는 본문이나 원문 첨부가 있는데 받은 상세에 둘 다 없으면 `Current admrule body regression`으로 중단합니다.
 
 3에서 원천의 행정규칙ID만 바뀐 판(#123)은 아래 조건을 모두 만족할 때 정정합니다. 아니면 게시를 중단합니다. 원 게시에 ID가 둘 이상이면 [행정규칙ID 재발급](#행정규칙id-재발급)을 따릅니다.
 
@@ -137,7 +137,7 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 - 그 일련번호의 원 게시에는 ID가 하나뿐입니다. 정정한 현행 트리 커밋의 ID는 세지 않습니다.
 - `행정규칙명`, `기관코드`, `발령번호`, `발령일자`가 원 게시와 같습니다.
 
-현행 문서나 새로 게시할 판이 있는 규칙이 현행 선택에 없으면 이유를 확인합니다. 그 판보다 나중이고 시행일이 된 폐지가 있으면 폐지로 끝난 규칙입니다(#181). 그 밖에는 이번 실행에서 받은 상세가 아래 가운데 하나일 때만 현행 트리에서 뺍니다. 나머지는 `current identity set differs`로 중단합니다.
+현행 문서나 새로 게시할 판이 있는 규칙이 현행 선택에 없으면 이유를 확인합니다. 그 판보다 나중이고 시행일이 된 폐지가 있으면 폐지로 끝난 규칙입니다(#181). 그 밖에는 현행 문서에 실린 판의 상세를 이번 실행에서 받아, 아래 가운데 하나일 때만 현행 트리에서 뺍니다. 현행 문서가 없으면 새로 게시할 판 가운데 가장 나중 판의 상세를 봅니다. 나머지는 `current identity set differs`로 중단합니다.
 
 - 두 번 모두 무결과이고, 발령일의 연혁 목록에도 없습니다.
 - 같은 ID이고 `현행여부`가 N입니다. 시행일이 오지 않은 제정도 여기에 해당합니다. 이력에는 게시하고 현행 트리에는 넣지 않습니다.
@@ -239,6 +239,7 @@ The pipeline saves `.cache/admrule/current_snapshot.json` after all selected det
 Its schema contains `schema_version: 1`, `observed_on` (KST date), `rules` (ID to serial), `excluded`, `supplemental`, and `conflicts`. It has `unresolved_history` when an entry is pending.
 A missing search row does not prove repeal.
 The pipeline rechecks absent candidates whose latest cached detail says `Y`.
+An amendment that is not in force yet does not replace the revision before it as the candidate.
 It retains a candidate if the live detail still says `Y` and records this discrepancy in `supplemental`.
 Daily updates recheck these retained rules even outside the publication window.
 If the current list omits a rule, the pipeline probes its live detail.

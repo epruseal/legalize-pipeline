@@ -18,7 +18,7 @@ from core.attachments import effective_rendering
 from core.publication import document_fields, revision_evidence
 
 from . import cache
-from .config import VALID_ADMRULE_TYPES
+from .config import CONTENT_SOURCES, VALID_ADMRULE_TYPES
 from .converter import get_admrule_path, has_current_content, is_repeal_revision, xml_to_markdown
 from .detail_xml import parse_detail
 from .snapshot import RebuildRequired
@@ -149,6 +149,7 @@ class SourceRun:
         # A reissued serial has None until capture() sets the source ID.
         self.targets = {}
         self.originals = {}
+        self.kept = {}  # The path and digest of each selected document that is already right, by key.
 
     def capture(self, serial: str, raw: bytes) -> None:
         """Keep one response of this run. The active cache gets it when the run publishes."""
@@ -174,7 +175,7 @@ class SourceRun:
         ids = {(node.text or '').strip() for node in root.iter('행정규칙ID')}
         if (ids != {identity} or metadata['행정규칙ID'] != identity or not metadata['행정규칙명'].strip()
                 or metadata['행정규칙종류'] not in VALID_ADMRULE_TYPES
-                or is_repeal_revision(metadata) or not has_current_content(raw)):
+                or is_repeal_revision(metadata)):
             raise RebuildRequired(f'Invalid source detail: {identity}/{serial}')
 
     def read(self, serial: str) -> bytes:
@@ -201,6 +202,8 @@ class SourceRun:
                 continue
             content = xml_to_markdown(cache.get_validated_detail(serial)).encode()
             if identity in documents and (repo / documents[identity]).read_bytes() == content:
+                # The import can replace it with a revision or a repeal that is not in force yet.
+                self.kept[identity, serial] = (documents[identity], digest(content))
                 continue
             entries = state.originals.get((identity, serial))
             if entries and len({path for path, _ in entries}) == 1 and content in [read_blob(repo, oid) for _, oid in entries]:
@@ -225,6 +228,10 @@ class SourceRun:
             if get_admrule_detail(serial, refresh=True) != cached:
                 raise SourceChanged(f"Current admrule detail changed after the selection: {serial}")
             self.verify_target(serial)
+            if not has_current_content(cached) and any(
+                    document_fields(read_blob(repo, oid), cached=False).get("본문출처") in CONTENT_SOURCES
+                    for key, entries in self.originals.items() if key[1] == serial for _, oid in entries):
+                raise RebuildRequired(f"Current admrule body regression: {self.targets[serial]}/{serial}")
 
     def log_revised_history(self, repo: Path, selection: dict) -> None:
         """Name the published past revisions that this run received again with another body."""
