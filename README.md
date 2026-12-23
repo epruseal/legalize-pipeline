@@ -285,6 +285,7 @@ LEGALIZE-KR-WORKSPACE-ROOT/
     ordinance/{자치법규ID}.xml          # 기존 현행 자치법규 상세 XML
     ordinance/history/{자치법규일련번호}.xml  # 자치법규 연혁 상세 XML
     ordinance/ordinance_history_entries.json  # nw=2 전체 연혁 목록
+    ordinance/unresolved_history.json  # 검증한 원천 CDATA 오류 판본과 마지막 확인 시각
     ordinance/_no_result_serials.txt    # 상세 API가 404를 반환한 연혁 일련번호
     images/                       # 이미지 캐시
     attachments/{shard}/{flSeq}/  # 첨부 원문 캐시 (shard = flSeq 마지막 세 글자, 짧으면 앞을 0으로 채움)
@@ -631,6 +632,27 @@ KORDOC_BIN=/path/to/kordoc                          # 기본값: PATH의 kordoc
 - **판례 긴 파일명 capping**: 형사 병합/분리 판결은 `사건번호` 한 필드에 수십~수백 개 사건번호를 쉼표로 나열하는 경우가 있어, 그대로 파일명으로 쓰면 macOS APFS의 `NAME_MAX=255 bytes` 제한을 초과해 `git checkout`이 실패한다. `precedents/converter.py`의 `cap_filename_bytes`가 파일명 stem을 UTF-8 기준 180바이트로 cap하고, 잘린 경우 `_{판례일련번호}`를 접미사로 붙여 고유성을 보존한다. `compiler-for-precedent`(Rust 재구현)도 동일한 로직을 갖는다.
 
 ## 자치법규 업데이트 실패 처리
+
+### 연혁 원천의 CDATA 오류
+
+원천 서버는 상세 원본의 CDATA에 XML 금지 문자가 있으면 XML 대신 XHTML 오류 페이지를 돌려줍니다.
+`python -m ordinances.fetch_cache --history`의 전체 연혁 수집은 이 오류를 검증한 뒤 보류하고, 다음 전체 수집에서 다시 조회합니다.
+
+- **오류 형식:** 같은 오류 페이지가 연속 두 번 오고, 페이지의 일련번호와 금지 문자가 요청한 판본에 맞을 때만 후보로 봅니다.
+- **제외:** 현행, 게시된 판본, 폐지, `deferred_revisions.yaml`의 판본, 상세 XML이 있는 판본은 보류하지 않습니다.
+- **대조:** 뒤 판본의 원문과 같은 기관의 다른 법규 원문을 다시 받아 확인합니다. 원문이 없다고 알려진 판본은 대조에 쓰지 않습니다. 뒤 판본이 없으면 ID 조회의 부재 응답과 공포일별 연혁 목록도 확인합니다.
+- **게시 이력:** `--published-repo`의 HEAD 전체 이력에서 읽습니다. 기본값은 `ORDINANCE_KR_REPO`입니다. shallow 저장소는 거부합니다.
+
+모든 후보가 통과해야 `unresolved_history.json`에 ID, 사유, 응답 SHA-256, 확인 시각을 적습니다. 하나라도 통과하지 못하면 기록하지 않고 실패합니다.
+오류 페이지를 상세 XML이나 영구 부재로 저장하지 않습니다. 한 실행에서 오류 페이지를 받은 판본은 뒤에 404나 부재 응답이 와도 영구 부재로 저장하지 않습니다. 부분 조회와 `--skip-list`에서는 이 오류가 실패입니다.
+`--max-new-details` 한도 안에서는 확인한 지 오래된 재조회 건과 새 판본을 함께 처리합니다.
+다시 조회해 정상 XML을 받으면 ID, 일련번호, 공포일자, 폐지 여부, 조문을 목록과 대조하고 원문을 저장한 뒤 기록에서 뺍니다.
+`ordinances.update`는 이 기록과 ID가 같은 과거 판본에 상세 XML이 없으면 건너뛰고, 일련번호와 건수를 로그와 통계(`unresolved`)에 남깁니다. 현행 판본이거나 ID가 다르면 정상으로 조회하므로 실패가 드러납니다.
+이미 게시한 법규의 과거 판본은 원문을 받은 뒤 재빌드로 게시합니다.
+
+형식이 다른 오류와 아직 확인하지 못한 판본은 `ordinances/data/known_detail_failures.yaml`에 만료일과 함께 둡니다.
+
+### 게시
 
 `python -m ordinances.update --commit`은 현재 HEAD 이력으로 수집 중복을 판단합니다.
 보관 브랜치에만 있는 판본은 수집 대상에서 제외하지 않습니다.

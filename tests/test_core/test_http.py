@@ -275,6 +275,24 @@ def test_detail_maintenance_does_not_write_cache(package, detail_name, monkeypat
     put_detail.assert_not_called()
 
 
+@responses_lib.activate
+def test_non_retry_error_sees_redacted_messages_and_can_stop():
+    key = "synthetic-secret"
+    for _ in range(3):
+        responses_lib.add(responses_lib.GET, TEST_URL, status=503)
+    seen = []
+
+    def stop_at_second(error):
+        seen.append(str(error))
+        return len(seen) == 2
+
+    with pytest.raises(HTTPError):
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key=key,
+                     max_retries=2, backoff_base=0, non_retry_error=stop_at_second)
+    assert len(responses_lib.calls) == 2
+    assert len(seen) == 2 and all("OC=***" in text and key not in text for text in seen)
+
+
 @pytest.mark.parametrize("non_retry", [(), (503,)])
 @responses_lib.activate
 def test_request_errors_hide_keys_in_logs_and_tracebacks(caplog, non_retry):
