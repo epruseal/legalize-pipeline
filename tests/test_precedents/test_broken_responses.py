@@ -108,10 +108,10 @@ def test_a_broken_detail_is_an_error_and_the_next_run_requests_it_again(cli, cac
 def test_a_broken_detail_keeps_the_cached_precedent(cli, body):
     """The daily update requests a listed precedent again, also when the cache has it."""
     assert cli("update", [_page(1, "1")], {"1": _detail("1")}) == (0, ["1"])
-    published = _published(cli.repo)
+    published = git(cli.repo, "rev-parse", "HEAD")
     assert cli("update", [_page(1, "1")], {"1": body}) == (1, ["1"])
     assert prec_cache.get_detail("1") == _detail("1").encode() and not prec_cache.load_no_result_ids()
-    assert _published(cli.repo) == published
+    assert git(cli.repo, "rev-parse", "HEAD") == published and not git(cli.repo, "status", "--porcelain")
 
 
 @pytest.mark.parametrize("body", [BROKEN["other text"], WRONG["no serial"], _detail("9")], ids=["text", "no serial", "other serial"])
@@ -131,10 +131,28 @@ def test_an_absent_precedent_is_recorded_and_not_requested_again(cli, command, b
     assert cli(command, [_page(1, "1")], {"1": NO_RESULT}) == (0, [])
 
 
-def test_spaces_around_the_serial_are_not_a_difference(cli):
-    body = _detail("1").replace(">1<", "> 1 <", 1)
-    assert cli("fetch_cache", [_page(1, "1")], {"1": body}) == (0, ["1"])
+@pytest.mark.parametrize("command", ["update", "fetch_cache"])
+@pytest.mark.parametrize("listed", ["1", " 1 "])
+@pytest.mark.parametrize("received", ["1", " 1 "])
+def test_spaces_around_the_serial_are_not_a_difference(cli, command, listed, received):
+    body = _detail("1").replace(">1<", f">{received}<", 1)
+    assert cli(command, [_page(1, listed)], {"1": body}) == (0, ["1"])
     assert prec_cache.get_detail("1") == body.encode()
+    if command == "update":
+        assert _published(cli.repo) == ["민사/대법원/대법원_2024-01-01_2024다1.md"]
+
+
+@pytest.mark.parametrize("body", WRONG.values(), ids=WRONG)
+def test_a_preview_reports_a_detail_without_a_serial(cli, cache_dir, body):
+    assert cli("update", [_page(1, "1")], {"1": body}, "--dry-run") == (1, ["1"])
+    assert not cache_dir.exists()
+
+
+def test_an_empty_serial_does_not_match_an_empty_request(cache_dir):
+    with responses.RequestsMock() as http:
+        http.get(f"{BASE}/lawService.do", body="<PrecService/>")
+        with pytest.raises(RuntimeError, match="<missing>"):
+            prec_api.get_precedent_detail("")
 
 
 FULL_PAGE = _page(101, *map(str, range(1, 101)))
@@ -169,11 +187,11 @@ def test_an_incomplete_list_processes_the_received_precedents_and_fails(cli, cac
 
 
 @pytest.mark.parametrize("command", ["update", "fetch_cache"])
-@pytest.mark.parametrize("serials", [[""], ["1", ""], ["1", "1", ""]], ids=["only", "mixed", "with a repeated row"])
+@pytest.mark.parametrize("serials", [[""], [" "], ["1", ""], ["1", "1", ""]], ids=["only", "space", "mixed", "with a repeated row"])
 def test_a_row_without_a_serial_makes_the_list_incomplete(cli, cache_dir, command, serials):
     cache_dir.mkdir(parents=True)
     (cache_dir / "precedent_ids.json").write_text("old", encoding="utf-8")
-    received = sorted(set(serials) - {""})
+    received = sorted(set(serials) - {"", " "})
     pages = [_page(max(1, len(received)), *serials).replace("<판례일련번호></판례일련번호>", "")]
     assert cli(command, pages, {"1": _detail("1")}) == (1, received)
     assert (prec_cache.get_detail("1") is not None) == bool(received)

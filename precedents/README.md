@@ -81,7 +81,7 @@ python -m precedents.fetch_cache --skip-list  # precedent_ids.json 재사용
 ### 동작
 
 1. `search_precedents()` 호출하여 판례 목록 페이지네이션 (또는 `--skip-list` 시 precedent_ids.json 읽기)
-2. 각 판례의 상세 XML을 병렬로 다운로드
+2. 각 판례의 상세 XML을 병렬로 다운로드. 상세 조회가 실패하면 오류로 세고 나머지를 계속 받은 뒤 종료 코드 1로 끝남. 오류로 보는 응답은 정기 갱신과 같음
 3. 이미 캐시된 항목은 자동으로 건너뜀
 4. 수집된 ID 목록을 `precedent_ids.json`에 저장 (수집일시 포함, 이후 `--skip-list` 재사용)
 5. 목록 응답에 `totalCnt`가 없으면 오류로 멈춤. 받은 행이 가장 큰 `totalCnt`보다 적거나, 일련번호가 없는 행이 있거나, 전체가 0건이면 목록을 저장하지 않음. 이때 받은 판례의 상세는 저장하고, 오류 1건으로 세어 종료 코드 1로 끝남(#209)

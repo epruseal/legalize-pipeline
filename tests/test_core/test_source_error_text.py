@@ -133,6 +133,13 @@ def test_wrong_precedent_serial_hides_the_key(source):
         precedents.api_client.get_precedent_detail("123")
 
 
+def test_wrong_long_precedent_serial_hides_the_key_before_the_cut(source):
+    start = len("prec detail ID=123 returned invalid 판례정보일련번호=")
+    source.body["text"] = f"<PrecService><판례정보일련번호>{'x' * (295 - start)}{KEY}</판례정보일련번호></PrecService>"
+    with pytest.raises(RuntimeError, match=r"x\*\*\*$"):
+        precedents.api_client.get_precedent_detail("123")
+
+
 def test_wrong_admrule_serial_hides_the_key(source, monkeypatch):
     monkeypatch.setattr(admrules.cache, "LAW_API_KEY", KEY, raising=False)
     source.body["text"] = f"<AdmRulService><ID>?OC=other-value {KEY}</ID></AdmRulService>"

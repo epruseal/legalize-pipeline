@@ -92,7 +92,7 @@ def search_precedents(
     precedents = []
     for item in root.findall(".//prec"):
         precedents.append({
-            "판례일련번호": item.findtext("판례일련번호", ""),
+            "판례일련번호": item.findtext("판례일련번호", "").strip(),
             "사건명": item.findtext("사건명", ""),
             "사건번호": item.findtext("사건번호", ""),
             "선고일자": item.findtext("선고일자", ""),
@@ -131,7 +131,7 @@ def get_precedent_detail(prec_id: str | int, *, refresh: bool = False, write_cac
     ``write_cache`` is false, and returns raw XML bytes. Raises :class:`NoResultError`
     for the "no matching precedent" error response so the caller can record the ID
     in the negative cache without polluting the positive cache. Any other response is an
-    error, so that the next run requests the ID again (#208, #211).
+    error. A later run that has the ID as a candidate requests it again (#208, #211).
     """
     prec_id = str(prec_id)
 
@@ -158,7 +158,7 @@ def get_precedent_detail(prec_id: str | int, *, refresh: bool = False, write_cac
     if root.tag != "PrecService":
         raise _unexpected_response(f"prec detail ID={prec_id}", root)
     serial = (root.findtext("판례정보일련번호") or "").strip()
-    if serial != prec_id:
+    if not serial or serial != prec_id:
         # Do not store or publish the detail of another precedent, or an empty one (#211).
         raise RuntimeError(_redact_key(
             f"prec detail ID={prec_id} returned invalid 판례정보일련번호={serial or '<missing>'}", LAW_API_KEY)[:300])
