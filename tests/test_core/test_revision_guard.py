@@ -294,10 +294,12 @@ def test_rule_body_after_a_repeal_before_1970(tmp_path, monkeypatch):
     assert collector.run(repo, ("1", "105", "대상", "19680101", "제정"))["committed"] == 1
 
 
-@pytest.mark.parametrize(("corrected", "waits"), [("20230101", True), ("20210101", False), ("", False)], ids=["later", "same", "none"])
-def test_source_can_correct_the_date_of_a_published_repeal(tmp_path, monkeypatch, corrected, waits):
+@pytest.mark.parametrize(("published", "corrected", "waits"), [
+    ("20210101", "20230101", True), ("20230101", "20210101", False), ("20210101", "", False), ("20230101", "", True),
+])
+def test_source_can_correct_the_date_of_a_published_repeal(tmp_path, monkeypatch, published, corrected, waits):
     collector = Collector("admrules", monkeypatch)
-    repo = seeded(collector, tmp_path / "repo", FIRST, REPEAL)
+    repo = seeded(collector, tmp_path / "repo", FIRST, ("1", "103", "대상", published, "폐지"))
     collector.cached = {"103": ADMRULE.format(id="1", serial="103", name="대상", date=corrected, kind="폐지").encode()}
     counters = collector.run(repo, ("1", "105", "대상", "20220101", "제정"))
     assert (counters["committed"], counters.get("recovery_pending", 0)) == (int(not waits), int(waits))
