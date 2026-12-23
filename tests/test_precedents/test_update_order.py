@@ -274,6 +274,14 @@ def test_resolve_output_path_refuses_a_document_that_head_cannot_give(two_docs, 
         update_mod._resolve_output_path("민사/200.md", {"판례정보일련번호": "300"}, two_docs)
 
 
+@pytest.mark.parametrize("name", ["1", "1_2", "1_2_2"])
+@pytest.mark.parametrize("path", ["1", "1_2"])
+def test_resolve_output_path_does_not_call_git_for_an_existing_file(tmp_path, monkeypatch, path, name):
+    (tmp_path / f"{name}.md").write_text("---\n판례일련번호: '2'\n---\n", encoding="utf-8")
+    monkeypatch.setattr(update_mod, "_head_serial", lambda *args: pytest.fail("Git call"))
+    assert update_mod._resolve_output_path(f"{path}.md", {"판례정보일련번호": "2"}, tmp_path) == f"{name}.md"
+
+
 def test_resolve_output_path_refuses_when_other_documents_have_every_path(tmp_path):
     for name in ("1", "1_2", "1_2_2"):
         (tmp_path / f"{name}.md").write_text("---\n판례일련번호: '9'\n---\n", encoding="utf-8")

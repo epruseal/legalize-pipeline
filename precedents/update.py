@@ -203,13 +203,17 @@ def _resolve_output_path(path: str, parsed: dict, output_dir: Path) -> str:
     stems = [base.stem + suffix * count for count in range(3)]
     if base.stem.endswith(suffix):
         stems.insert(0, base.stem.removesuffix(suffix))
+    names = [str(base.with_name(stem + base.suffix)) for stem in stems]
+    # A document that has its file does not need a Git call.
+    for name in names:
+        if _frontmatter_serial(output_dir / name) == serial:
+            return name
     free = None
-    for stem in stems:
-        name = str(base.with_name(stem + base.suffix))
+    for name in names:
         owner = _document_serial(output_dir, name)
         if owner == serial:
             return name
-        if owner is None and free is None and len(stem) >= len(base.stem):
+        if owner is None and free is None and len(name) >= len(path):
             free = name
     if free is None:
         raise RuntimeError(f"Other documents have every path of {serial}: {path}")
