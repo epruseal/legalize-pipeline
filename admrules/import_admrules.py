@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import re
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -63,8 +64,10 @@ def metadata_from_raw(raw_xml: bytes | str) -> dict:
 def build_commit_msg(metadata: dict) -> str:
     serial = str(metadata.get("행정규칙일련번호", ""))
     rule_type = metadata.get("행정규칙종류") or "행정규칙"
+    title = f"{rule_type}: {metadata.get('행정규칙명', '')} ({metadata.get('발령번호', '')})"
     return "\n".join([
-        f"{rule_type}: {metadata.get('행정규칙명', '')} ({metadata.get('발령번호', '')})",
+        # The publication evidence reads only a message with a title of one line (#175).
+        re.sub(r"[\r\n]+", " ", title),
         "",
         f"행정규칙일련번호: {serial}",
         f"행정규칙ID: {metadata.get('행정규칙ID', '')}",

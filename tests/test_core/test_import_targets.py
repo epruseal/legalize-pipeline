@@ -316,6 +316,26 @@ def test_rule_replaces_its_own_file_without_front_matter(tmp_path, monkeypatch):
     assert list(rules.documents(repo).values()) == [("1", "130")]
 
 
+@pytest.mark.parametrize("newline", ["\n", "&#13;", "&#13;&#10;"], ids=["LF", "CR", "CRLF"])
+def test_repeal_of_a_rule_with_a_newline_in_its_name_is_read_again(tmp_path, monkeypatch, newline):
+    """The evidence did not read a message with a title of two lines (#175)."""
+    rules = Collector("admrules", monkeypatch)
+    name = f"대{newline}상"
+    repo = seeded(rules, tmp_path / "repo", ("1", "101", name, "20200101", "제정"), ("1", "110", name, "20210101", "폐지"))
+    assert git(repo, "log", "-1", "--format=%B").splitlines()[:2] == ["고시: 대 상 (110)", ""]
+    tip = git(repo, "rev-parse", "HEAD")
+    assert rules.run(repo, ("1", "110", name, "20210101", "폐지"))["committed"] == 0
+    assert reported(rules.run(repo, ("1", "105", name, "20200601", "일부개정"))) == 1
+    assert git(repo, "rev-parse", "HEAD") == tip and rules.documents(repo) == {}
+
+
+def test_rule_message_keeps_the_spaces_of_the_name():
+    fields = {"행정규칙ID": "1", "행정규칙일련번호": "101", "행정규칙종류": "고시", "행정규칙명": " 대  상\t규정\u2028 ",
+              "발령번호": "7", "제개정구분": "제정", "제개정구분코드": "200401"}
+    assert import_admrules.build_commit_msg(fields) == (
+        "고시:  대  상\t규정\u2028  (7)\n\n행정규칙일련번호: 101\n행정규칙ID: 1\n제개정구분: 제정\n제개정구분코드: 200401")
+
+
 @pytest.mark.parametrize("corrected", [False, True])
 def test_past_repeal_makes_no_commit_when_only_head_has_a_newer_document(tmp_path, collector, corrected):
     repo = seeded(collector, tmp_path / "repo", FIRST, ("1", "110", "대상", "20210101", "일부개정"))
