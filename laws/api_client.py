@@ -542,27 +542,8 @@ def _fetch_history_query(query: str, normalized_law_name: str) -> tuple[list[dic
     return entries, candidate_names
 
 
-def get_law_history(law_name: str, refresh: bool = False, *, write_cache: bool = True) -> list[dict]:
-    """Fetch amendment history for a law via lsHistory HTML endpoint.
-
-    Args:
-        law_name: Law name (e.g., "민법"). History rows must match the full name
-            after whitespace normalization.
-        refresh: If True, bypass the local history cache and refetch from the API.
-            Refreshed entries replace cached metadata for the same MST, while
-            cached MSTs missing from a transient upstream response are retained.
-
-    Returns list of dicts sorted oldest-first, each with:
-    법령일련번호, 법령명한글, 제개정구분명, 법령구분, 공포번호, 공포일자, 시행일자
-    """
-    cached = cache.get_history(law_name)
-    if not refresh:
-        if cached:
-            logger.debug(f"Cache hit: history law_name={law_name}")
-            return cached
-        if cached == []:
-            logging.info("rewriting poisoned empty cache for %s", law_name)
-
+def fetch_law_history(law_name: str) -> list[dict]:
+    """Fetch the version list of a law from upstream. Do not read or write the cache."""
     normalized_law_name = normalize_history_law_name(law_name)
 
     for attempt in range(1, _EMPTY_HISTORY_RETRIES + 1):
@@ -611,6 +592,36 @@ def get_law_history(law_name: str, refresh: bool = False, *, write_cache: bool =
         )
         time.sleep(delay)
 
+    return all_entries
+
+
+def record_law_history(law_name: str, entries: list[dict]) -> None:
+    """Add entries to the cached version list of a law."""
+    cache.put_history(law_name, _merge_history_entries(cache.get_history(law_name) or [], entries))
+
+
+def get_law_history(law_name: str, refresh: bool = False, *, write_cache: bool = True) -> list[dict]:
+    """Fetch amendment history for a law via lsHistory HTML endpoint.
+
+    Args:
+        law_name: Law name (e.g., "민법"). History rows must match the full name
+            after whitespace normalization.
+        refresh: If True, bypass the local history cache and refetch from the API.
+            Refreshed entries replace cached metadata for the same MST, while
+            cached MSTs missing from a transient upstream response are retained.
+
+    Returns list of dicts sorted oldest-first, each with:
+    법령일련번호, 법령명한글, 제개정구분명, 법령구분, 공포번호, 공포일자, 시행일자
+    """
+    cached = cache.get_history(law_name)
+    if not refresh:
+        if cached:
+            logger.debug(f"Cache hit: history law_name={law_name}")
+            return cached
+        if cached == []:
+            logging.info("rewriting poisoned empty cache for %s", law_name)
+
+    all_entries = fetch_law_history(law_name)
     cached_entries = cached or []
     fetched_msts = {entry["법령일련번호"] for entry in all_entries}
     preserved_msts = {

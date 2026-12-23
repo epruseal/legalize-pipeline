@@ -6,7 +6,7 @@ import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, prepare_attachments
+from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from core.git_engine import require_own_repository
 from core.github_actions import report_partial_fetch
@@ -186,7 +186,7 @@ def run(
                     require_storage_type(parse_ordinance_xml(raw)["metadata"])
                 except UnsupportedOrdinanceType:
                     storage_excluded.add(serial)
-        prepare_attachments(ATTACHMENT_CORPUS, [f"history/{serial}" for serial in selected_serials if serial not in storage_excluded], attachment_preparation)
+        attachment_failures = prepare_attachments(ATTACHMENT_CORPUS, [f"history/{serial}" for serial in selected_serials if serial not in storage_excluded], attachment_preparation)
     import_stats = import_from_cache(
         repo,
         limit=None,
@@ -211,6 +211,8 @@ def run(
         if missing:
             logger.error("Selected ordinance revisions are missing from HEAD: %s", ", ".join(sorted(missing)))
     logger.info("ordinance update done: %s", stats)
+    if attachment_preparation is not None:
+        log_attachment_failures(ATTACHMENT_CORPUS, attachment_failures)
     return stats
 
 
