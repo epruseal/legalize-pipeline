@@ -1,5 +1,6 @@
 """#178: the source puts the API key in the links of a list. The key must not go into a cache file or a manifest."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -59,6 +60,13 @@ def test_stored_list_has_no_key_and_keeps_the_other_fields(ordinance_list):
     assert KEY not in ordinance_list.read_text(encoding="utf-8")
     assert ordinance_cache.get_history_entries() == [
         {**entry, "자치법규상세링크": "/DRF/lawService.do?target=ordin&MST=1&type=HTML&mobileYn="}]
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+def test_stored_list_is_the_same_text_as_one_dump(ordinance_list, count):
+    entries = [{"자치법규ID": str(number), "자치법규명": '조례 "가"\n', "페이지": number, "없음": None} for number in range(count)]
+    ordinance_cache.put_history_entries(entries)
+    assert ordinance_list.read_text(encoding="utf-8") == json.dumps(entries, ensure_ascii=False, separators=(",", ":"))
 
 
 def test_old_list_with_a_key_is_still_read(ordinance_list):
@@ -173,7 +181,9 @@ WITH_KEY = {
     "NUL": b"<a>\0\0</a>" + URL,
     "after Korean text": "가나다라마바사아자차카타파하?".encode() + URL[2:],
     "after a common text": b"DOC=1 OC= ?OC=*** " + b"x" * 100 + URL,
+    "after a common text, in one read": b"DOC=1 OC= ?OC=*** " + URL + b"x" * 200,
     **{f"{before} bytes before the chunk end": b"x" * (CHUNK - before) + URL for before in (0, 1, 2, 3, 4, 5, 6, len(URL) - 1, len(URL), 90)},
+    **{f"{before} bytes before the chunk end, with a text after": b"x" * (CHUNK - before) + URL + b"x" * 200 for before in (0, 1, 2, 63, 64, 65, 66, 67, 88, 89, 90)},
     **{f"escaped, {before} bytes before the chunk end": b"x" * (CHUNK - before) + ESCAPED_URL for before in range(0, 18, 2)},
 }
 
@@ -212,7 +222,7 @@ WITHOUT_KEY = {
 def test_cache_without_a_key_is_accepted(tmp_path, content):
     (tmp_path / "1.xml").write_bytes(content)
     files, _ = collect_files(tmp_path)
-    assert [entry["path"] for entry in files] == ["1.xml"]
+    assert files == [{"path": "1.xml", "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}]
 
 
 def test_compressed_bytes_are_accepted(tmp_path):
