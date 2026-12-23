@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import re
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -204,9 +205,23 @@ def _by_serial(originals: dict) -> dict:
     return index
 
 
+def _other_status_only(original: bytes, rendered: bytes) -> bool:
+    """Tell whether two bodies differ only in the Y/N value of their one status line."""
+    pattern = r"(?m)^현행여부: (?:Y|N|'Y'|'N'|\"Y\"|\"N\")$".encode("utf-8")
+    old_header, old_separator, old_body = original[4:].partition(b"\n---\n")
+    new_header, new_separator, new_body = rendered[4:].partition(b"\n---\n")
+    old_header, old_count = re.subn(pattern, b"status: OBSERVED", old_header)
+    new_header, new_count = re.subn(pattern, b"status: OBSERVED", new_header)
+    return bool(old_separator and new_separator and old_count == new_count == 1
+                and old_body == new_body and old_header == new_header)
+
+
 def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *, selected: bool = False,
                     by_serial: dict | None = None) -> None:
-    """Reject revised publication bytes except one nonselected Y/N observation."""
+    """Reject revised publication bytes except one nonselected Y/N observation.
+
+    One edition can have more than one publication (#117). The rendered bytes must agree with one of them.
+    """
     serial = entry["serial"]
     matches = (by_serial.get(serial, ()) if by_serial is not None else
                [(identity, blobs) for (identity, revision), blobs in originals.items() if revision == serial])
@@ -231,28 +246,16 @@ def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *,
             if entry["repeal"] or entry["rel_path"] != source_path:
                 raise RebuildRequired("Administrative rule source path or kind changed")
             return
-    if len(matches) != 1 or matches[0][0] != entry["identity"] or len(matches[0][1]) != 1:
+    from .same_edition import read_edition
+    bodies = read_edition(repo, matches[0][1]) if len(matches) == 1 and matches[0][0] == entry["identity"] else None
+    if bodies is None:
         raise RebuildRequired("Administrative rule rebuild required: ambiguous original publication identity")
-    from core.publication import read_blob
-    path, oid = next(iter(matches[0][1]))
-    original = read_blob(repo, oid)
+    path, _ = next(iter(matches[0][1]))
     rendered = entry["markdown"].encode("utf-8")
     if entry["repeal"] or path != entry["rel_path"].encode("utf-8"):
         raise RebuildRequired("Administrative rule rebuild required: original publication changed")
-    if rendered == original:
+    if rendered in bodies or (not selected and any(_other_status_only(original, rendered) for original in bodies)):
         return
-    if not selected:
-        import re
-
-        pattern = r"(?m)^현행여부: (?:Y|N|'Y'|'N'|\"Y\"|\"N\")$".encode("utf-8")
-        old_header, old_separator, old_body = original[4:].partition(b"\n---\n")
-        new_header, new_separator, new_body = rendered[4:].partition(b"\n---\n")
-        old_status = list(re.finditer(pattern, old_header))
-        new_status = list(re.finditer(pattern, new_header))
-        if (old_separator and new_separator and len(old_status) == len(new_status) == 1
-                and old_body == new_body
-                and re.sub(pattern, b"status: OBSERVED", old_header) == re.sub(pattern, b"status: OBSERVED", new_header)):
-            return
     raise _BodyMismatch(1, [serial])
 
 

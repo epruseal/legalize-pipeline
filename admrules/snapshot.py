@@ -365,10 +365,21 @@ def require_current_snapshot(repo: Path, snapshot: dict) -> None:
                               f"{len(removals)} removals; sample={sample}")
 
 
+def _original_blob(repo: Path, oid: bytes) -> bytes:
+    result = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", oid.decode()], capture_output=True)
+    if result.returncode:
+        # The history of this repository named the blob, so a failed read is damage, not a different body.
+        from core.process_status import exit_status
+        from core.publication import PublicationReadError
+        raise PublicationReadError(f"Cannot read original publication: git cat-file{exit_status(result.returncode)}")
+    return result.stdout
+
+
 def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     """Project only exact original publications into the verified current tree."""
     from core.publication import publication_state
     from .import_admrules import _current_documents, reserve_publication_paths, publication_path
+    from .same_edition import read_edition
 
     removals, writes = _snapshot_changes(repo, snapshot)
     if removals or writes:
@@ -403,15 +414,16 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
             verified[path] = hashlib.sha256(content).digest()
             continue
         blobs = {blob for _, blob in originals}
-        if len(blobs) != 1:
+        if len(blobs) > 1:
+            # More than one publication of one edition is not ambiguous (#117).
+            bodies = read_edition(repo, originals)
+        elif blobs:
+            bodies = [_original_blob(repo, next(iter(blobs)))]
+        else:
+            bodies = None
+        if bodies is None:
             raise RebuildRequired("Administrative rule rebuild required: original publication is ambiguous or absent")
-        result = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", next(iter(blobs)).decode()], capture_output=True)
-        if result.returncode:
-            # The history of this repository named the blob, so a failed read is damage, not a different body.
-            from core.process_status import exit_status
-            from core.publication import PublicationReadError
-            raise PublicationReadError(f"Cannot read original publication: git cat-file{exit_status(result.returncode)}")
-        if result.stdout != content or not any(old_path.decode() == path for old_path, _ in originals):
+        if content not in bodies or not any(old_path.decode() == path for old_path, _ in originals):
             raise RebuildRequired("Administrative rule rebuild required: selected body differs from its original publication")
         # Keep a digest per selected body, not the body. The selection holds every current rule.
         verified[path] = hashlib.sha256(content).digest()

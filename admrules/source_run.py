@@ -123,6 +123,7 @@ def verify_attachments(raw: bytes, content: bytes) -> list:
 class SourceRun:
     def __init__(self, state, repo: Path | None = None):
         from .identity_reissue import find_reissued
+        from .same_edition import read_edition
 
         self.directory = cache.CACHE_DIR / 'source-evidence' / uuid4().hex
         self.originals = {key: frozenset(values) for key, values in state.originals.items() if len(values) > 1}
@@ -134,13 +135,16 @@ class SourceRun:
         self.reissued = {} if repo is None else find_reissued(repo, state, evidence)
         # The rule ID by serial. A reissued serial has None until capture() sets the source ID.
         self.targets = dict.fromkeys(self.reissued)
-        for identity, serial in self.originals:
+        for (identity, serial), entries in list(self.originals.items()):
             if serial in self.reissued:
                 continue
             if (not serial.isascii() or not serial.isdecimal()
                     or evidence.get(serial) != {('admrules', identity)}):
                 raise RebuildRequired(f'Ambiguous source identity or kind: {identity}/{serial}')
-            self.targets[serial] = identity
+            if repo is None or read_edition(repo, entries) is None:
+                self.targets[serial] = identity
+            else:  # Later checks compare the cached detail with the publications of this edition (#117).
+                del self.originals[identity, serial]
 
     def capture(self, serial: str, raw: bytes) -> None:
         from .import_admrules import metadata_from_raw
@@ -193,7 +197,7 @@ class SourceRun:
             originals = publication_state(repo).originals
             for identity, serial in selection.items():
                 entries = originals.get((identity, serial), set())
-                if len(entries) == 1:
+                if entries and (identity, serial) not in self.originals:
                     registry[next(iter(entries))[0].decode()] = identity
         for serial, identity in sorted(self.targets.items()):
             raw = self.read(serial)
