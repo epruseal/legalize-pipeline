@@ -17,13 +17,13 @@ ADD = '*" add "*'
 INCOMPLETE = "Precedent update incomplete"
 
 
-def _xml(serial: str) -> bytes:
+def _xml(serial: str, *, case: str = "", day: str = "") -> bytes:
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <PrecService>
   <판례정보일련번호>{serial}</판례정보일련번호>
   <사건명>테스트</사건명>
-  <사건번호>2024다{serial}</사건번호>
-  <선고일자>2024010{serial[-1]}</선고일자>
+  <사건번호>2024다{case or serial}</사건번호>
+  <선고일자>2024010{day or serial[-1]}</선고일자>
   <법원명>대법원</법원명>
   <법원종류코드>400201</법원종류코드>
   <사건종류명>민사</사건종류명>
@@ -62,12 +62,12 @@ def cache_root(tmp_path, monkeypatch):
     return root
 
 
-def _cli(repo: Path, *args: str, serials=("1", "2"), fail=(), no_result=(), merge_streams=False):
+def _cli(repo: Path, *args: str, serials=("1", "2"), fail=(), no_result=(), same_name=False, merge_streams=False):
     spec = {
         "serials": list(serials),
         "fail": list(fail),
         "no_result": list(no_result),
-        "xml": {s: _xml(s).decode("utf-8") for s in serials},
+        "xml": {s: _xml(s, **({"case": "1", "day": "1"} if same_name else {})).decode("utf-8") for s in serials},
         "args": ["--output-dir", str(repo), *args],
     }
     env = os.environ.copy()
@@ -145,6 +145,23 @@ def test_failed_detail_api_call_fails_and_the_rest_is_committed(tmp_path, cache_
     result = _cli(repo, fail=["1"])
     _assert_failed(result, _stats(committed=1, errors=1), 1)
     assert _serial_commits(repo) == ["판례일련번호: 2"]
+
+
+def test_a_failed_document_does_not_move_the_document_that_took_a_suffix(tmp_path, cache_root, monkeypatch):
+    # #118: the workflow pushes the commits of a failed run. Serial 1 reserves the name and fails, so
+    # serial 2 takes the suffix. In the next run serial 1 is gone, and serial 2 must keep its path.
+    repo = new_repo(tmp_path / "repo", commit="initial")
+    with monkeypatch.context() as patch:
+        wrap_git(tmp_path, patch, '*"판례일련번호: 1"*', "exit 1")
+        result = _cli(repo, same_name=True)
+    _assert_failed(result, _stats(committed=1, errors=1), 1)
+    documents = git(repo, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "HEAD")
+    assert documents.endswith("_2.md") and len(documents.splitlines()) == 1
+    # The next workflow run starts from a clean checkout.
+    git(repo, "reset", "-q", "--hard")
+    result = _cli(repo, no_result=["1"], same_name=True)
+    assert result.returncode == 0, result.stderr
+    assert git(repo, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "HEAD") == documents
 
 
 def test_failed_markdown_write_fails(tmp_path, cache_root):

@@ -185,7 +185,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 | 워크플로 | 예약 시각(KST) | 실행 명령 | 명령 뒤의 검증과 게시 |
 |---|---|---|---|
 | `daily-laws-update.yml` | 매일 19:00 | `python -m laws.update --days 14 --backfill-missing-from-cache` | `laws.validate`, `laws.audit_cache_vs_repo`, `laws.audit_history_vs_git`, `laws._ci.delta_gate`를 차례로 통과하면 `legalize-kr` push |
-| `daily-precedent-update.yml` | 매일 20:00 | `python -m precedents.update --days 180 --id-overlap 2000 --id-probe-horizon 500 --refresh-recent` | 파일 이름 길이(255바이트) 점검, `core.git_index`로 index를 확인하며 `metadata.json`과 `stats.json` 추적 해제, `precedent-kr` push |
+| `daily-precedent-update.yml` | 매일 20:00 | `python -m precedents.update --days 180 --id-overlap 2000 --id-probe-horizon 500 --refresh-recent` | 파일 이름 길이(255바이트) 점검, `core.git_index`로 index를 확인하며 `metadata.json`과 `stats.json` 추적 해제, 둘 다 통과하면 `precedent-kr` push. 명령이 실패해도 여기까지 실행하고 마지막 단계에서 실패로 끝남 |
 | `daily-admrule-update.yml` | 매일 21:00 | `python -m admrules.update --repo "$ADMRULE_KR_REPO" --days 14 --commit` | `admrules.validate`를 통과하면 `admrule-kr` push |
 | `daily-ordinance-update.yml` | 매일 22:00 | `python -m ordinances.update --repo "$ORDINANCE_KR_REPO" --days 14 --commit` | `ordinances.validate`를 통과하면 `ordinance-kr` push |
 | `daily-cache-refresh.yml` | 매일 23:00 | 아래 캐시 수집 명령 네 개 | 캐시 크기 요약, `cache.baseline`으로 파일 수 회귀 점검, 기준선 artifact 보관, 수집 실패 집계. 데이터 저장소에 push하지 않음 |

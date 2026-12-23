@@ -1,10 +1,11 @@
-"""Run the shell steps of the workflows with real and failed commands (#93, #99, #108, #110, #137).
+"""Run the shell steps of the workflows with real and failed commands (#93, #99, #108, #110, #118, #137).
 
 Each test reads the step script from the workflow YAML and runs it with ``bash -e``.
 GitHub Actions uses that command for a ``run`` step without ``shell`` on Linux.
 """
 
 import json
+import re
 import os
 import subprocess
 import sys
@@ -405,6 +406,94 @@ def test_length_step_fails_on_an_unreadable_directory(tmp_path):
     assert result.returncode == 1
     assert result.stdout == f"{LENGTH_CHECK_ERROR} 1\n"
     assert "locked" in result.stderr  # find's own message
+
+# --- result of the precedent job --------------------------------------------------------
+
+
+UPDATE_STEP = "Run precedent update"
+
+
+def run_precedent_job(tmp_path: Path, monkeypatch, update_status: int) -> tuple[bool, list[str], str, Path, Path]:
+    """Run the steps from the update step to the last step with the step conditions of Actions.
+
+    The update is a fake ``python`` that commits one document and exits with ``update_status``.
+    This function applies only the default condition ``success()``, ``always()`` and
+    ``continue-on-error``. It refuses every other condition and expression.
+    Return the success of the job, the names of the steps that ran, the output, the clone and its origin.
+    """
+    work, origin = clone_with_origin(tmp_path)
+    activate = tmp_path / "root" / ".venv" / "bin" / "activate"
+    activate.parent.mkdir(parents=True)
+    activate.write_text(f"python() {{ (cd '{work}' && echo new > new.md && git add new.md && git commit -qm new)"
+                        f" && return {update_status}; }}\n")
+    for name, value in {"WORKSPACE_ROOT": str(tmp_path / "root"), "PRECEDENT_KR_REPO": str(work),
+                        "PIPELINE_REPO": str(WORKFLOWS.parents[1])}.items():
+        monkeypatch.setenv(name, value)
+    job = steps("daily-precedent-update.yml")
+    names = [step.get("name") for step in job]
+    outcomes: dict[str, str] = {}
+
+    def expand(match: re.Match) -> str:
+        if default := re.fullmatch(r"inputs\.\w+ \|\| '(\d+)'", match[1]):
+            return default[1]
+        kind, step_id, field = match[1].split(".")
+        assert (kind, field) == ("steps", "outcome")
+        return outcomes[step_id]
+
+    success, ran, output = True, [], ""
+    for step in job[names.index(UPDATE_STEP):]:
+        condition = step.get("if", "success()")
+        assert condition in ("success()", "always()")
+        assert "shell" not in step
+        outcome = "skipped"
+        if success or condition == "always()":
+            folder = {"${{ env.PIPELINE_REPO }}": WORKFLOWS.parents[1], "${{ env.PRECEDENT_KR_REPO }}": work,
+                      None: tmp_path}[step.get("working-directory")]
+            result = run_step(re.sub(r"\$\{\{ (.+?) \}\}", expand, step["run"]), folder)
+            outcome = "failure" if result.returncode else "success"
+            ran.append(step["name"])
+            output += result.stdout + result.stderr
+            success = success and (outcome == "success" or step.get("continue-on-error") == "true")
+        if "id" in step:
+            outcomes[step["id"]] = outcome
+    return success, ran, output, work, origin
+
+
+UPDATE_ERROR = "::error::The precedent update failed"
+
+
+@pytest.mark.parametrize("status", [0, 1, 137])
+def test_precedent_job_pushes_the_commits_of_a_failed_update(tmp_path, identity, monkeypatch, status):
+    # #118: before, a failed update skipped the push, and the next checkout dropped the good commits.
+    success, ran, output, work, origin = run_precedent_job(tmp_path, monkeypatch, status)
+    assert success == (status == 0), output
+    assert (UPDATE_ERROR in output) == (status != 0)
+    assert {LENGTH_STEP, STALE_STEP} <= set(ran)
+    assert origin_tip(origin) == git(work, "rev-parse", "HEAD")
+    # The stale step runs before the push, so its commit is there too.
+    assert set(git(origin, "ls-tree", "--name-only", "main").splitlines()) == {".gitignore", "new.md"}
+
+
+@pytest.mark.parametrize("check", [LENGTH_STEP, STALE_STEP])
+@pytest.mark.parametrize("status", [0, 1])
+def test_precedent_job_does_not_push_when_a_check_fails(tmp_path, identity, monkeypatch, status, check):
+    if check == LENGTH_STEP:
+        fake_find(tmp_path, monkeypatch, f"echo ./{'a' * 256}")
+    else:
+        wrap_git(tmp_path, monkeypatch, '*" ls-files --error-unmatch "*', "exit 128")
+    success, ran, output, work, origin = run_precedent_job(tmp_path, monkeypatch, status)
+    assert not success
+    assert (UPDATE_ERROR in output) == (status != 0)
+    assert check in ran and "Push changes" not in ran
+    assert git(work, "log", "-1", "--format=%s") == "new"
+    assert git(origin, "log", "-1", "--format=%s", "main") == "initial"
+
+
+def test_only_the_precedent_update_continues_after_a_failure():
+    # The other push workflows stop at a failed update. A failed setup step stops this one too.
+    assert [(name, step["name"]) for name in PUSH_WORKFLOWS for step in steps(name) if "continue-on-error" in step] \
+        == [("daily-precedent-update.yml", UPDATE_STEP)]
+
 
 
 # --- venv step --------------------------------------------------------------------------

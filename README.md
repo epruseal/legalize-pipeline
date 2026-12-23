@@ -161,7 +161,7 @@ python -m precedents.fetch_cache --limit 100
 python -m precedents.fetch_cache --workers 3
 ```
 
-정기 갱신(`python -m precedents.update`, `daily-precedent-update.yml`)은 실패한 후보가 하나라도 있으면 통계 줄 뒤 종료 코드 1로 끝나고 워크플로는 push하지 않습니다. 자세한 판정은 `precedents/README.md`의 "정기 갱신" 절을 따릅니다.
+정기 갱신(`python -m precedents.update`, `daily-precedent-update.yml`)은 실패한 후보가 하나라도 있으면 통계 줄 뒤 종료 코드 1로 끝납니다. 워크플로는 그 실행의 성공 커밋을 검사한 뒤 push하고 실패로 끝납니다. 자세한 판정은 `precedents/README.md`의 "정기 갱신" 절을 따릅니다.
 
 ### 4. 이미지 파이프라인
 

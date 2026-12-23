@@ -184,18 +184,23 @@ def _head_serial(output_dir: Path, path: str) -> str | None:
         raise
 
 
+def _document_serial(output_dir: Path, path: str) -> str | None:
+    """Return the serial of the document at ``path`` in the work tree, or in HEAD when the file is absent."""
+    abs_path = output_dir / path
+    return _frontmatter_serial(abs_path) if abs_path.exists() else _head_serial(output_dir, path)
+
+
 def _resolve_output_path(path: str, parsed: dict, output_dir: Path) -> str:
     """Avoid overwriting an existing different serial when an incremental path collides."""
-    abs_path = output_dir / path
     serial = parsed.get("판례정보일련번호", "")
-    existing_serial = _frontmatter_serial(abs_path)
-    if not abs_path.exists():
-        existing_serial = _head_serial(output_dir, path)
-    if existing_serial is None or existing_serial == serial:
-        return path
-
     base = Path(path)
-    return str(base.with_name(f"{base.stem}_{serial}{base.suffix}"))
+    suffixed = str(base.with_name(f"{base.stem}_{serial}{base.suffix}"))
+    existing_serial = _document_serial(output_dir, path)
+    if existing_serial is None:
+        # A failed document can reserve ``path`` in one run and be absent in the next (#118).
+        # A document that got the suffix in that run stays there. Without this, it gets a second file.
+        return suffixed if _document_serial(output_dir, suffixed) == serial else path
+    return path if existing_serial == serial else suffixed
 
 
 def _collect_recent_ids(days: int) -> list[dict]:
