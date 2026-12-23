@@ -756,8 +756,10 @@ class SourceDigests:
         self.fresh[source] = [*fields, value]
         return value
 
-    def save(self) -> None:
-        atomic_write_bytes(self.path, json.dumps(self.fresh, ensure_ascii=False, sort_keys=True).encode())
+    def save(self, *, partial: bool = False) -> None:
+        """Save the visited sources. A partial save keeps the memo of the sources that are not visited yet."""
+        memo = {**self.memo, **self.fresh} if partial else self.fresh
+        atomic_write_bytes(self.path, json.dumps(memo, ensure_ascii=False, sort_keys=True).encode())
 
 
 # ----------------------------------------------------------------------------
