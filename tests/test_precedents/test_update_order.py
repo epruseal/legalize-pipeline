@@ -259,7 +259,9 @@ def test_resolve_output_path_is_the_same_with_and_without_the_file(two_docs, pat
     ({"1": "2"}, "1_2", "1"),
     ({"1": "1", "1_2": "3"}, "1", "1_2_2"),
     ({"1_2": "2"}, "1", "1_2"),
-], ids=["suffix twice", "suffix reserved", "suffix taken", "suffix once"])
+    # Another document of this run has the name without the suffix, but it has no file yet.
+    ({}, "1_2", "1_2"),
+], ids=["suffix twice", "suffix reserved", "suffix taken", "suffix once", "new with suffix"])
 def test_resolve_output_path_keeps_its_document_and_no_other(tmp_path, documents, path, expected):
     for name, serial in documents.items():
         (tmp_path / f"{name}.md").write_text(f"---\n판례일련번호: '{serial}'\n---\n", encoding="utf-8")
