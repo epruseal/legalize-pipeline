@@ -14,6 +14,7 @@ from pathlib import Path
 
 from core.atomic_io import atomic_write_text
 from core.counter import Counter
+from core.git_engine import require_own_repository
 from core.publication import PublicationReadError
 
 from .config import CONCURRENT_WORKERS, PREC_CACHE_DIR, PRECEDENT_KR_DIR
@@ -69,7 +70,10 @@ def run(
 
     Raises:
         PublicationReadError: A Git lookup failed in the ``git`` phase. The run stops there.
+        ValueError: ``git`` is on and the target is not the top folder of its own repository.
     """
+    if git and not dry_run:
+        require_own_repository(output_dir)
     reset_path_registry()
 
     xml_files = sorted(PREC_CACHE_DIR.glob("*.xml"))

@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from core.atomic_io import atomic_write_text
+from core.git_engine import require_own_repository
 from core.process_status import exit_status
 from core.publication import source_tip
 
@@ -263,6 +264,8 @@ def run(
     refresh_recent: bool = False,
 ) -> dict:
     """Run incremental update. Returns stats dict."""
+    if not dry_run:
+        require_own_repository(output_dir)
     reset_path_registry()
 
     # Step 1: find recent and high-ID-window precedents.

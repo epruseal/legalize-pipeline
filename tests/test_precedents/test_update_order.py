@@ -305,6 +305,7 @@ def test_resolve_output_path_without_a_commit_keeps_the_path(tmp_path):
 
 
 def test_run_uses_id_window_without_persisting_probe_no_result(monkeypatch, tmp_path):
+    new_repo(tmp_path)
     added_no_result: list[str] = []
     committed: list[tuple[str, bool]] = []
 
@@ -354,6 +355,7 @@ def test_run_uses_id_window_without_persisting_probe_no_result(monkeypatch, tmp_
 
 
 def test_run_records_date_search_no_result(monkeypatch, tmp_path):
+    new_repo(tmp_path)
     added_no_result: list[str] = []
 
     monkeypatch.setattr(
@@ -381,6 +383,7 @@ def test_run_records_date_search_no_result(monkeypatch, tmp_path):
 
 
 def test_run_refreshes_recent_candidates_and_allows_update_commits(monkeypatch, tmp_path):
+    new_repo(tmp_path)
     calls: list[tuple[str, bool]] = []
     committed: list[bool] = []
 

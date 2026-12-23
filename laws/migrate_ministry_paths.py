@@ -22,6 +22,7 @@ from pathlib import Path
 
 import yaml
 
+from core.git_engine import require_own_repository
 from .config import KR_DIR, LAW_REPO
 
 logger = logging.getLogger(__name__)
@@ -219,6 +220,7 @@ def report_dry_run(report: MigrationReport) -> None:
 
 def apply_ops(report: MigrationReport, force_lossy: bool = False) -> None:
     """Apply migration: rename winners to canonical path, git rm losers."""
+    require_own_repository(LAW_REPO)
     # Verify no staged/modified tracked files (untracked files are OK). A clean tree is exit 0 with
     # no output, so a failed status is an error, not a clean tree (#85).
     result = subprocess.run(

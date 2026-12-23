@@ -325,9 +325,9 @@ def test_rule_body_older_than_a_lost_document_waits_for_recovery(tmp_path, monke
     newer = ("1", "107", "대상", "20220101", "일부개정")
     repo = seeded(collector, tmp_path / "repo", newer, OTHER)
     document(repo, "대상").unlink()
-    # The older repeal makes an empty commit, as before. It must not end the protection of the newer document.
+    # The older repeal waits too (#171).
     counters = collector.run(repo, ("1", "103", "대상", "20200301", "폐지"), BODY)
-    assert (counters["committed"], counters["errors"], counters["recovery_pending"]) == (1, 0, 1)
+    assert (counters["committed"], counters["errors"], counters["recovery_pending"]) == (0, 0, 2)
     assert sorted(collector.documents(repo).values()) == [("1", "107"), ("2", "102")]
 
 
@@ -610,12 +610,11 @@ def test_repeal_keeps_a_newer_lost_revision(tmp_path, collector):
     repo = seeded(collector, tmp_path / "repo", newer, OTHER)
     document(repo, "대상").unlink()
     counters = collector.run(repo, newer, OTHER, REPEAL)
-    # The history tells the ordinance import the newer version. The administrative rule import reads only the work tree.
-    assert (counters["errors"], counters.get("recovery_pending", 0)) == (int(collector.corpus == "ordinances"), 0)
+    assert (counters["committed"], counters["errors"] + counters.get("recovery_pending", 0)) == (0, 1)
     assert names(repo) == ["다른문서", "대상"]
 
 
-def test_repeal_keeps_a_newer_lost_revision_and_deletes_the_older_document(tmp_path, collector):
+def test_repeal_older_than_a_lost_revision_keeps_both_documents(tmp_path, collector):
     """An earlier version of the import could leave two documents of one identity in HEAD."""
     renamed = ("1", "107", "새이름", "20220101", "일부개정")
     repo = seeded(collector, tmp_path / "repo", FIRST, OTHER, renamed)
@@ -624,8 +623,8 @@ def test_repeal_keeps_a_newer_lost_revision_and_deletes_the_older_document(tmp_p
     assert names(repo) == ["다른문서", "대상", "새이름"]
     document(repo, "새이름").unlink()
     counters = collector.run(repo, FIRST, OTHER, REPEAL, renamed)
-    assert (counters["committed"], counters["errors"]) == (1, 0)
-    assert names(repo) == ["다른문서", "새이름"]
+    assert (counters["committed"], counters["errors"] + counters.get("recovery_pending", 0)) == (0, 1)
+    assert names(repo) == ["다른문서", "대상", "새이름"]
 
 
 def lost(repo: Path) -> dict:
