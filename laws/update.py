@@ -532,9 +532,7 @@ def update(
             # Upstream never gives these versions, so they must not hold the newer versions.
             if isinstance(e, NoResultError) or detail_failure_allowlist.accepted_entry(mst, e) is not None:
                 logger.warning("Skip MST=%s (%s), upstream never gives it: %s", mst, name, e)
-                if not dry_run:
-                    clear_failed(mst)  # The delta gate stops the push for a record that no run renews.
-                continue
+                continue  # No failure record: no run would renew it, and then the delta gate stops the push.
             if mst not in published_msts:
                 failures.append(Failure(law, law_id, f"MST {mst} failed: {e}"))
                 if comparison:

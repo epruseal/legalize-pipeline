@@ -9,7 +9,7 @@ from datetime import date, timedelta
 import pytest
 
 from core.recovery import ledger_path
-from laws import cache, current_list, detail_failure_allowlist, failures, update
+from laws import cache, current_list, detail_failure_allowlist, failures, fetch_cache, update
 from tests.test_laws.test_current_list import DAMAGES, NO_LAW, RECENT, commits, list_in_cache, publish, repo, upstream  # noqa: F401
 
 LATER, LAST = ((date.today() - timedelta(days=days)).strftime("%Y%m%d") for days in (2, 1))
@@ -178,7 +178,6 @@ def test_version_that_upstream_never_gives(repo, upstream, monkeypatch, caplog, 
             "expected_error": "HTTP 500" if case == "other error" else "upstream detail failure",
             "expires_on": "2020-01-01" if case == "expired" else "2999-01-01"}})
     damaged = current_list.CurrentListError if compare == "damaged" else None
-    failures.mark_failed(mst="200", reason="api_error", step="update", law_name="민법")  # before the allowlist had it
     assert run(compare) is (damaged if published else damaged or update.IncompleteUpdate)
     assert set(failures.get_failed_msts()) == (set() if published else {"200"})
     assert commits(repo) == (["100", "300"] if published else ["100"])
@@ -202,27 +201,35 @@ def test_published_version_needs_no_detail(repo, upstream, run):  # noqa: F811
 
 
 @COMPARE
-@pytest.mark.parametrize("answer", ["fail", "no law"])
-def test_cache_backfill_does_not_pass_an_unavailable_version(repo, upstream, caplog, run, compare, answer):  # noqa: F811
-    """The search window has ended. The nightly cache refresh got the detail of 300 but not that of 200."""
-    for mst, day in [("50", "20200101"), ("100", RECENT), ("200", LATER), ("300", LAST)]:
-        upstream.add(mst, day, current=mst == "100")
+@pytest.mark.parametrize("later", ["recovered", "no law"])
+def test_hold_continues_after_the_search_window(repo, upstream, monkeypatch, caplog, run, compare, later):  # noqa: F811
+    """The nightly cache refresh gets the detail of 300 but not that of 200. Then the search window ends."""
+    upstream.add("100", RECENT, current=True)
+    upstream.add("200", LATER)
+    upstream.add("300", LAST)
     publish(repo, upstream, "100")
-    for mst in ("50", "200", "300"):
-        list_in_cache(upstream, mst)
-    cache.put_detail("300", upstream.detail("300"))
-    upstream.broken.update({"50", "200"} if answer == "fail" else {"50"})
-    if answer == "no law":
-        upstream.answers["200"] = "<Law>일치하는 법령이 없습니다.</Law>".encode()
+    upstream.broken.add("200")
     damaged = current_list.CurrentListError if compare == "damaged" else None
-    if answer == "fail":
-        for _ in range(2):
-            assert run(compare, "--days", "0") is damaged
-            assert commits(repo) == ["100"] and held(caplog) == {"001234"}
-        upstream.broken.discard("200")
+    assert run(compare) is damaged
+    assert commits(repo) == ["100"] and held(caplog) == {"001234"}
+
+    upstream.damage = None
+    upstream.add("50", "20200101")  # The refresh also finds a version before the published one.
+    upstream.broken.add("50")
+    monkeypatch.setattr(sys, "argv", ["laws.fetch_cache", "--refresh-history", "--workers", "1"])
+    with pytest.raises(SystemExit):
+        fetch_cache.main()
+    assert cache.get_detail("300") and not cache.get_detail("200")
+
+    for _ in range(2):
+        assert run(compare, "--days", "0") is damaged
+        assert commits(repo) == ["100"] and held(caplog) == {"001234"}
+        assert ("detail", "50") not in upstream.requests
+    upstream.broken.discard("200")
+    if later == "no law":
+        upstream.answers["200"] = "<Law>일치하는 법령이 없습니다.</Law>".encode()
     assert run(compare, "--days", "0") is damaged
-    assert commits(repo) == (["100", "200", "300"] if answer == "fail" else ["100", "300"]) and not held(caplog)
-    assert ("detail", "50") not in upstream.requests  # It is older than the published version.
+    assert commits(repo) == ["100", *(["200"] if later == "recovered" else []), "300"] and not held(caplog)
     assert not ledger_path(repo).exists()
 
 
