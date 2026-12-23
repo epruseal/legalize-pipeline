@@ -1,158 +1,19 @@
 # Known upstream ordinance detail failures. Entries are retried after expiry.
+# The full history fetch verifies and retries server-side CDATA errors without an entry (#156).
 entries:
-  # Verified 2026-07-11: law.go.kr returns an XHTML error because the source
-  # OrdinInfo XML contains an invalid NUL character in a CDATA section.
-  - serial: "1164395"
-    reason: "upstream_invalid_xml_character"
-    expected_error: "invalid 자치법규일련번호=<missing>"
-    # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-    expires_on: "2027-01-31"
-  # Verified 2026-07-12: law.go.kr returns an XHTML UnmarshalException because
-  # the source OrdinInfo XML contains U+0005 in a CDATA section.
-  - serial: "886588"
-    reason: "upstream_invalid_xml_character"
-    expected_error: "invalid 자치법규일련번호=<missing>"
-    # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-    expires_on: "2027-01-31"
-  # Verified 2026-07-12 by five retries in Daily Cache Refresh run
-  # 29176571741. lawService.do consistently returns HTTP 500.
-  - serial: "740452"
-    reason: "upstream_http_500"
-    expected_error: "500 Server Error"
-    expires_on: "2026-10-31"
-  - serial: "1079638"
-    reason: "upstream_http_500"
-    expected_error: "500 Server Error"
-    expires_on: "2026-10-31"
-  - serial: "1083571"
-    reason: "upstream_http_500"
-    expected_error: "500 Server Error"
-    expires_on: "2026-10-31"
-  # The endpoint returns parseable error documents without the requested
-  # 자치법규일련번호 for these serials in all three verification runs.
-  - serials:
-      - "813696"
-      - "813697"
-      - "898958"
-      - "900044"
-      - "900045"
-      - "900046"
-      - "900047"
-      - "900048"
-      - "900049"
-      - "1011821"
-      - "1172877"
-      - "1172879"
-    reason: "upstream_missing_serial"
-    expected_error: "invalid 자치법규일련번호=<missing>"
-    # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-    expires_on: "2027-01-31"
-  # lawService.do returned HTTP 500 after all retries in all three runs.
-  - serials:
-      - "899529"
-      - "1120350"
-    reason: "upstream_http_500"
-    expected_error: "500 Server Error"
-    expires_on: "2026-10-31"
-  # Reproduced during the initial fetch and recovery pass in Daily Cache
-  # Refresh run 29684268884. These responses omit the requested serial.
-  - serials:
-      - "884951"
-      - "884952"
-      - "888578"
-      - "890062"
-      - "1177584"
-    reason: "upstream_missing_serial"
-    expected_error: "invalid 자치법규일련번호=<missing>"
-    # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-    expires_on: "2027-01-31"
-  # Reproduced during the initial fetch and recovery pass in Daily Cache
-  # Refresh run 29691651981. The response omits the requested serial.
-  - serial: "949968"
-    reason: "upstream_missing_serial"
-    expected_error: "invalid 자치법규일련번호=<missing>"
-    expires_on: "2026-10-31"
-  # lawService.do returned HTTP 500 after all retries in both the initial
-  # fetch and recovery pass of Daily Cache Refresh run 29684268884.
-  - serial: "1037286"
-    reason: "upstream_http_500"
-    expected_error: "500 Server Error"
-    expires_on: "2026-10-31"
-  # Reproduced during both the initial fetch and recovery pass in Daily Cache
-  # Refresh run 29845002668. These responses omit the requested serial.
-  - serials:
-      - "722942"
-      - "729362"
-      - "729365"
-      - "729366"
-      - "733015"
-      - "737279"
-      - "1174287"
-      - "1174290"
-      - "1174298"
-    reason: "upstream_missing_serial"
-    expected_error: "invalid 자치법규일련번호=<missing>"
-    expires_on: "2026-10-31"
-  # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
+  # Repeated CDATA errors (U+0000). No later revision exists, so the verification needs a live
+  # response that the ordinance ID is absent. That response is not confirmed yet (#156).
   - serials:
       - "692085"
-      - "701762"
-    reason: "upstream_missing_serial"
+      - "1164395"
+    reason: "upstream_invalid_xml_character"
     expected_error: "invalid 자치법규일련번호=<missing>"
+    # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
     expires_on: "2027-01-31"
-  # Reproduced during both passes of the same run. lawService.do returns
-  # malformed XML with mismatched tags for this serial.
+  # Reproduced during both passes of Daily Cache Refresh run 29845002668.
+  # lawService.do returns malformed XML with mismatched tags for this serial.
   - serial: "2000603"
     reason: "upstream_malformed_xml"
     expected_error: "mismatched tag"
     # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-    expires_on: "2027-01-31"
-  # Reproduced during both the initial fetch and recovery pass in Daily Cache
-  # Refresh run 29908787265. These responses omit the requested serial.
-  - serials:
-      - "669643"
-      - "672797"
-      - "685898"
-      - "693438"
-      - "704067"
-      - "704068"
-    reason: "upstream_missing_serial"
-    expected_error: "invalid 자치법규일련번호=<missing>"
-    # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-    expires_on: "2027-01-31"
-  # Reproduced during both the initial fetch and recovery pass in Daily Cache
-  # Refresh run 29934184945. The response omits the requested serial.
-  - serial: "888577"
-    reason: "upstream_missing_serial"
-    expected_error: "invalid 자치법규일련번호=<missing>"
-    # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-    expires_on: "2027-01-31"
-  # Reproduced with the same missing serial response in Daily Cache Refresh
-  # runs 30207300327, 30376390776, and 30467581002.
-  - serials:
-      - "866942"
-      - "874079"
-      - "1001768"
-      - "849946"
-      - "859315"
-      - "852874"
-      - "770827"
-      - "862899"
-      - "834214"
-      - "874969"
-    reason: "upstream_missing_serial"
-    expected_error: "invalid 자치법규일련번호=<missing>"
-    expires_on: "2026-10-31"
-  # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-  - serials:
-      - "771298"
-      - "1039553"
-      - "960467"
-      - "1152684"
-      - "849561"
-      - "795165"
-      - "868775"
-      - "1004478"
-    reason: "upstream_missing_serial"
-    expected_error: "invalid 자치법규일련번호=<missing>"
     expires_on: "2027-01-31"
