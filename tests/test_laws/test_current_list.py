@@ -30,6 +30,7 @@ class Upstream:
         self.answers = {}          # detail responses without a law, by MST
         self.lost_rows = set()     # MSTs that the version list omits
         self.undated = set()       # MSTs without a date in the version list
+        self.unnumbered = set()    # MSTs without a number in the version list
         self.listed_ids = {}       # a different 법령ID in the current list, by MST
         self.empty_lists = set()   # names with an empty version list
         self.damage = None         # change the rows and the total of one page of the current list
@@ -84,7 +85,7 @@ class Upstream:
         rows = [row for row in self.versions.values() if row.name == query and row.mst not in self.lost_rows]
         return "<table>" + "".join(
             f'<tr><td>1</td><td><a href="?MST={row.mst}">{row.name}</a></td><td></td><td>일부개정</td><td>법률</td>'
-            f"<td>제 {row.number}호</td><td>{self._dot_date(row)}</td><td>2026.1.1</td></tr>"
+            f"<td>제 {'' if row.mst in self.unnumbered else row.number}호</td><td>{self._dot_date(row)}</td><td>2026.1.1</td></tr>"
             for row in rows) + "</table>"
 
     def _dot_date(self, row):
@@ -247,6 +248,26 @@ def test_unavailable_version_holds_the_law(repo, upstream, caplog, fault, day):
     assert commits(repo) == ["100", "700", "200", "300"]
 
 
+def test_held_version_of_the_search_window_stays_out_of_the_cache(repo, upstream):
+    """The next cache backfill must not publish a held version. A law without a hold still fills the cache."""
+    upstream.add("100", "20240101")
+    upstream.add("200", RECENT)
+    upstream.add("300", RECENT, current=True)
+    upstream.add("700", RECENT, name="새법", identity="009999", current=True)
+    upstream.add("710", RECENT, name="새법", identity="009999")  # not in force yet, so not in the comparison
+    publish(repo, upstream, "100")
+    publish(repo, upstream, "700")
+    upstream.broken.add("200")
+    assert run() == 1
+    assert commits(repo) == ["100", "700", "710"]
+    assert cache.get_detail("710") == upstream.detail("710")
+    # Later the window has ended and the current list is damaged, so nothing holds the law.
+    upstream.damage = DAMAGES["short"]
+    with pytest.raises(current_list.CurrentListError):
+        run(days=1)
+    assert commits(repo) == ["100", "700", "710"]
+
+
 @pytest.mark.parametrize("days", [("20240601", "20250101"), (RECENT, RECENT)])
 @pytest.mark.parametrize("listed", [False, True])
 def test_publication_failure_holds_newer_versions(repo, upstream, monkeypatch, days, listed):
@@ -375,14 +396,15 @@ def test_different_identity_in_the_detail_holds_the_law(repo, upstream, caplog):
     assert commits(repo) == ["100", "200", "300"]
 
 
-@pytest.mark.parametrize("fault", ["200", "300", "undated"])
+@pytest.mark.parametrize("fault", ["200", "300", "undated 200", "undated 300", "unnumbered 300"])
 def test_missing_order_fields_on_the_same_day(repo, upstream, fault):
     """Fill an empty number of the detail from the list, and an empty date of the list from the detail."""
     upstream.add("100", "20241231")
     upstream.add("200", "20250101", number="20")
     upstream.add("300", "20250101", number="30", current=True)
-    if fault == "undated":
-        upstream.undated.add("200")
+    if " " in fault:
+        field, mst = fault.split()
+        getattr(upstream, field).add(mst)
     else:
         upstream.answers[fault] = upstream.detail(fault, number="")
     publish(repo, upstream, "100")
