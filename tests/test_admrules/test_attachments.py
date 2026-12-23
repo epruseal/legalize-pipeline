@@ -53,21 +53,16 @@ def test_source_bundle_publication(case, tmp_path, monkeypatch, attachment_store
     repo = tmp_path / "repo"
     subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "initial"], check=True, capture_output=True)
-    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
     root, _ = parse_xml(raw)
     default = converter._source_attachment_nodes(root)
     assert all(item.get("파일링크") for item in default)
-    if case not in {"two", "none"}:
-        with pytest.raises(attachments.AttachmentCacheError):
-            update.run(repo=repo, limit=1, commit=True, attachment_preparation=attachments.PreparationOptions())
-        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]) == head
-        assert not list(repo.rglob("본문.md"))
-    else:
-        stats = update.run(repo=repo, limit=1, commit=True, attachment_preparation=attachments.PreparationOptions())
-        assert stats["errors"] == 0 and stats["committed"] == 1
-        if case == "two":
-            body = next(repo.rglob("본문.md")).read_text()
-            assert "첨부 본문 7" in body and "첨부 본문 8" in body
+    stats = update.run(repo=repo, limit=1, commit=True, attachment_preparation=attachments.PreparationOptions())
+    # A file without a link does not stop the document or the file with a link next to it.
+    assert stats["errors"] == 0 and stats["committed"] == 1
+    body = next(repo.rglob("본문.md")).read_text()
+    assert "미수집" not in body
+    for key in {"two": ["7", "8"], "none": [], "only": [], "empty": []}.get(case, ["7"]):
+        assert f"첨부 본문 {key}" in body
 
 
 def test_default_off_output_ignores_cache(attachment_store):

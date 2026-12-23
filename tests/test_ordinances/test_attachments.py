@@ -81,7 +81,7 @@ def test_command_lists_current_and_history_ids(tmp_path, monkeypatch, attachment
     assert capsys.readouterr().out.startswith("documents=2 keys=2 link_errors=0\n")
 
 
-def test_source_link_filter_preserves_rendering_contract(tmp_path, monkeypatch):
+def test_source_link_filter_preserves_rendering_contract(tmp_path, monkeypatch, attachment_store):
     from core.xml import parse_xml
 
     raw = XML.replace("http://www.law.go.kr/flDownload.do?gubun=ELIS&flSeq=166940347&flNm=test", "")
@@ -91,8 +91,8 @@ def test_source_link_filter_preserves_rendering_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(cache, "HISTORY_DIR", tmp_path / "cache" / "history")
     cache.put_detail("12345", raw.encode(), historical=True)
-    with pytest.raises(attachments.AttachmentCacheError):
-        attachments.prepare_attachments(ordinance_attachments.CORPUS, ["history/12345"], attachments.PreparationOptions())
+    failures = attachments.prepare_attachments(ordinance_attachments.CORPUS, ["history/12345"], attachments.PreparationOptions())
+    assert failures == {"링크없음": 1}
 
 
 def test_history_preparation_matches_import_fallback(tmp_path, monkeypatch):

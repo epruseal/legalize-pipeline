@@ -494,8 +494,6 @@ def _source_attachment_nodes(root: ElementTree.Element, *, include_unlinked: boo
                 pending_name = True
             elif child.tag == "첨부파일링크":
                 link = _absolute_law_url(child.text or "")
-                if include_unlinked and (not pending_name or not title):
-                    link = ""
                 if link or include_unlinked:
                     attachments.append({"별표번호": f"원문 {len(attachments) + 1}", "별표가지번호": "",
                                         "별표구분": "원문첨부", "제목": title, "파일링크": link})

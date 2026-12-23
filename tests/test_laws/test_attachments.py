@@ -241,3 +241,32 @@ def test_damaged_cache_stops_import_law_with_history(tmp_path, monkeypatch, atta
     assert calls == ["31"]
     commit.assert_not_called()
     assert not (tmp_path / "repo").exists()
+
+
+def test_update_tries_every_law_after_a_transient_failure(tmp_path, monkeypatch, sample_law_detail):
+    import laws.update as update_mod
+
+    commit, cursor, prepared = MagicMock(return_value=True), MagicMock(), []
+    monkeypatch.setattr(update_mod, "KR_DIR", tmp_path / "kr")
+    monkeypatch.setattr(update_mod, "LAW_API_KEY", "test-key")
+    rows = [{"법령일련번호": mst, "법령명한글": f"법{mst}", "공포일자": "20240101"} for mst in ("31", "32", "33")]
+    monkeypatch.setattr(update_mod, "search_laws", lambda **kw: {"laws": rows, "totalCnt": 3})
+    monkeypatch.setattr(update_mod, "get_law_detail", lambda mst: {
+        **sample_law_detail, "metadata": {**sample_law_detail["metadata"], "법령ID": mst, "법령MST": mst, "법령명한글": f"법{mst}"}})
+    monkeypatch.setattr(update_mod, "get_last_update", lambda: None)
+    monkeypatch.setattr(update_mod, "set_last_update", cursor)
+    monkeypatch.setattr(update_mod, "commit_law", commit)
+    monkeypatch.setattr("laws.import_laws.finalize_revision", MagicMock())
+
+    def prepare(corpus, ids, options):
+        prepared.extend(ids)
+        if ids != ["31"]:
+            raise attachments.AttachmentPending(f"pending {ids[0]}")
+        return {"링크오류": 1}
+
+    monkeypatch.setattr(update_mod, "prepare_attachments", prepare)
+    with pytest.raises(attachments.AttachmentPending, match="pending 32"):
+        update_mod.update(augment_history=False, attachment_preparation=attachments.PreparationOptions())
+    assert prepared == ["31", "32", "33"]
+    assert commit.call_count == 1  # The law before the pending one stays published.
+    cursor.assert_not_called()

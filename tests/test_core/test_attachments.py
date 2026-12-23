@@ -9,6 +9,7 @@ import stat
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -21,35 +22,143 @@ from core import attachments as att
 # 1. Link keys. The compiler tests use the same vectors.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("state", ["fresh", "cached", "fetch_failed", "convert_failed", "damaged", "bad_link", "missing"])
-def test_automatic_preparation(state, monkeypatch, attachment_store):
+def _key_corpus(*keys):
+    return att.Corpus("test", lambda: [], lambda _: [{"파일링크": att.download_url(key)} for key in keys])
+
+
+@pytest.fixture
+def preparation(monkeypatch):
+    """Replace the network, the converter and the clock. Record the calls."""
+    env = SimpleNamespace(calls=[], results={}, now="2026-12-01T00:00:00Z", conversion=("ok", "본문\n"))
+
+    def download(self, url):
+        key = att.link_key(url)
+        env.calls.append(f"fetch {key}")
+        reason = env.results.get(key)
+        if reason:
+            return att.FetchResult("failed", 3, reason=reason)
+        return att.FetchResult("ok", 1, b"%PDF test", "pdf")
+
+    monkeypatch.setattr(att.Fetcher, "download", download)
+    monkeypatch.setattr(att, "kordoc_version", lambda executable: "test")
+    monkeypatch.setattr(att, "_run_kordoc", lambda *args: env.calls.append("convert") or env.conversion)
+    monkeypatch.setattr(att, "_now", lambda: env.now)
+    return env
+
+
+@pytest.mark.parametrize("state,calls,failures", [
+    ("fresh", ["fetch 7", "convert"], {}),
+    ("cached", [], {}),
+    ("fetch_failed", [], {"수집실패:html_error": 1}),
+    ("transient_failed", [], {"수집실패:network_error": 1}),
+    ("convert_failed", [], {"변환실패:unsupported_format": 1}),
+    ("bad_link", [], {"링크오류": 1}),
+    ("no_link", [], {"링크없음": 1}),
+])
+def test_automatic_preparation(state, calls, failures, attachment_store, preparation):
     store = attachment_store
-    corpus = att.Corpus("test", lambda: [], lambda _: [{"파일링크": att.download_url("7")}])
+    corpus = _key_corpus("7")
     if state == "cached":
         store.converted("7", "본문\n")
     elif state == "fetch_failed":
         store.fetch_failed("7")
+    elif state == "transient_failed":
+        # The fetch command wrote this record. A build can have published it, so it stays as it is.
+        store.fetch_failed("7", "network_error", None)
     elif state == "convert_failed":
         store.convert_failed("7")
-    elif state == "damaged":
+    elif state == "bad_link":
+        corpus.attachments_for = lambda _: [{"파일링크": "https://example.invalid/?flSeq=7"}]
+    elif state == "no_link":
+        corpus.attachments_for = lambda _: [{}]
+    assert att.prepare_attachments(corpus, ["1"], att.PreparationOptions()) == failures
+    assert preparation.calls == calls
+    assert att.rendering_root() == store.root
+
+
+@pytest.mark.parametrize("state", ["damaged", "missing", "damaged_pending", "no_kordoc", "kordoc_start", "source_changed"])
+def test_automatic_preparation_stops(state, attachment_store, preparation, monkeypatch):
+    store = attachment_store
+    corpus = _key_corpus("7")
+    if state == "damaged":
         store.converted("7", "본문\n")
         store.write("7", "converted.md", "broken")
-    elif state == "bad_link":
-        corpus.attachments_for = lambda _: [{}]
     elif state == "missing":
         corpus.attachments_for = lambda _: None
-    calls = []
-    monkeypatch.setattr(att.Fetcher, "download", lambda self, url: calls.append("fetch") or att.FetchResult("ok", 1, b"%PDF test", "pdf"))
-    monkeypatch.setattr(att, "kordoc_version", lambda executable: "test")
-    monkeypatch.setattr(att, "_run_kordoc", lambda *args: calls.append("convert") or ("ok", "본문\n"))
-    if state in {"fresh", "cached"}:
+    elif state == "damaged_pending":
+        store.record("7", "fetch_pending.json", {"schema": 1, "first_failed_at": "yesterday", "reason": "http_500"})
+        preparation.results["7"] = "http_500"
+    elif state == "no_kordoc":
+        monkeypatch.setattr(att, "kordoc_version", lambda executable: None)
+    elif state == "kordoc_start":
+        def stopped(*args):
+            raise att.AttachmentCacheError("cannot start kordoc")
+        monkeypatch.setattr(att, "_run_kordoc", stopped)
+    elif state == "source_changed":
+        monkeypatch.setattr(att, "convert_key", lambda *args, **kwargs: "source_mismatch")
+    with pytest.raises(att.AttachmentCacheError):
         att.prepare_attachments(corpus, ["1"], att.PreparationOptions())
-        assert calls == (["fetch", "convert"] if state == "fresh" else [])
-        assert att.rendering_root() == store.root
-    else:
-        with pytest.raises(att.AttachmentCacheError):
-            att.prepare_attachments(corpus, ["1"], att.PreparationOptions())
-        assert calls == []
+    assert not (store.dir("7") / "convert.json").exists() or state == "damaged"
+    assert att.rendering_root() is None
+
+
+def test_recorded_failures_do_not_stop_the_other_attachments(attachment_store, preparation, caplog):
+    preparation.results.update({"7": "http_404", "8": "html_error"})
+    failures = att.prepare_attachments(_key_corpus("7", "8", "9"), ["1"], att.PreparationOptions())
+    assert failures == {"수집실패:http_404": 1, "수집실패:html_error": 1}
+    assert (attachment_store.dir("9") / "converted.md").exists()
+    caplog.set_level("INFO")
+    att.log_attachment_failures(_key_corpus(), failures)
+    assert caplog.messages == ["test attachment failures in the selected documents: 2 (수집실패:html_error=1, 수집실패:http_404=1)"]
+
+
+@pytest.mark.parametrize("reason", ["network_error", "truncated", "http_429", "http_500", "http_503"])
+def test_transient_failure_waits_and_then_is_published(reason, attachment_store, preparation, caplog):
+    corpus, options = _key_corpus("7", "8"), att.PreparationOptions()
+    preparation.results["7"] = reason
+    # The first day stops, names the attachment and prepares the other one.
+    with pytest.raises(att.AttachmentCacheError, match="1 attachments are pending"):
+        att.prepare_attachments(corpus, ["문서1"], options)
+    assert f"test attachment 7 of document 문서1 is pending: {reason} since 2026-12-01T00:00:00Z" in caplog.messages
+    assert att.read_meta(attachment_store.dir("7"), "7") is None  # The compiler reports 미수집.
+    assert (attachment_store.dir("8") / "converted.md").exists()
+    assert att.rendering_root() is None
+    # One second before the end of the period, the run still stops.
+    preparation.now = "2026-12-03T23:59:59Z"
+    with pytest.raises(att.AttachmentCacheError):
+        att.prepare_attachments(corpus, ["문서1"], options)
+    assert att.read_pending(attachment_store.dir("7"))["first_failed_at"] == "2026-12-01T00:00:00Z"
+    # A failed try after the period is final.
+    preparation.now = "2026-12-04T00:00:00Z"
+    assert att.prepare_attachments(corpus, ["문서1"], options) == {f"수집실패:{reason}": 1}
+    assert not (attachment_store.dir("7") / "fetch_pending.json").exists()
+    # The published failure stays, even when the source can answer again.
+    preparation.results.clear()
+    preparation.calls.clear()
+    assert att.prepare_attachments(corpus, ["문서1"], options) == {f"수집실패:{reason}": 1}
+    assert preparation.calls == []
+
+
+@pytest.mark.parametrize("second,expected", [(None, {}), ("http_404", {"수집실패:http_404": 1})])
+def test_transient_failure_is_tried_again_on_the_next_run(second, expected, attachment_store, preparation):
+    corpus, options = _key_corpus("7"), att.PreparationOptions()
+    preparation.results["7"] = "http_503"
+    with pytest.raises(att.AttachmentCacheError):
+        att.prepare_attachments(corpus, ["1"], options)
+    preparation.results["7"] = second
+    preparation.now = "2026-12-10T00:00:00Z"  # A late next run still tries once before it decides.
+    assert att.prepare_attachments(corpus, ["1"], options) == expected
+    assert not (attachment_store.dir("7") / "fetch_pending.json").exists()
+
+
+def test_fetch_command_records_a_transient_failure_and_clears_the_pending_state(attachment_store, preparation, capsys):
+    preparation.results["7"] = "http_503"
+    with pytest.raises(att.AttachmentCacheError):
+        att.prepare_attachments(_key_corpus("7"), ["1"], att.PreparationOptions())
+    assert att.run_cli(_key_corpus("7"), ["fetch", "--id", "1"]) == 0
+    assert capsys.readouterr().out.endswith("fetched=0 failed=1 skipped=0\n")
+    assert att.read_meta(attachment_store.dir("7"), "7")["reason"] == "http_503"
+    assert not (attachment_store.dir("7") / "fetch_pending.json").exists()
 
 
 @pytest.mark.parametrize("failure", ["fetch", "convert"])
@@ -721,7 +830,8 @@ def test_refetch_failure_removes_files_before_meta(attachment_store, monkeypatch
     monkeypatch.setattr(att, "_replace_file", lambda path, data: events.append(("write", path.name)) or original_replace(path, data))
     fetcher, _, _ = _fetcher(FakeResponse(404))
     assert att.fetch_key(fetcher, attachment_store.root, "11") == "failed"
-    assert events == [("rm", "file.bin"), ("rm", "convert.json"), ("rm", "converted.md"), ("write", "meta.json")]
+    assert events == [("rm", "file.bin"), ("rm", "convert.json"), ("rm", "converted.md"), ("write", "meta.json"),
+                      ("rm", "fetch_pending.json")]
     assert sorted(p.name for p in attachment_store.dir("11").iterdir()) == [".lock", "meta.json"]
 
 
@@ -1919,7 +2029,43 @@ def test_short_body_search_stops_on_cyclic_exception_chain():
     assert att._is_short_body(error) is False
 
 
-def test_missing_kordoc_executable_is_converter_error(tmp_path):
-    source = tmp_path / "file.bin"
-    source.write_bytes(PDF)
-    assert att._run_kordoc(str(tmp_path / "no-kordoc"), source, tmp_path, 5) == ("failed", "converter_error")
+@pytest.mark.parametrize("code", [126, 127])
+def test_kordoc_wrapper_without_its_program_is_not_recorded(code, tmp_path, attachment_store):
+    attachment_store.fetched("7")
+    wrapper = tmp_path / "kordoc"
+    wrapper.write_text(f"#!/bin/sh\nexit {code}\n")
+    wrapper.chmod(0o755)
+    with pytest.raises(att.AttachmentCacheError, match=f"cannot start kordoc: exit code {code}"):
+        att.convert_key(attachment_store.root, "7", kordoc=str(wrapper), converter="kordoc test")
+    assert not (attachment_store.dir("7") / "convert.json").exists()
+
+
+def test_damaged_image_generation_stops_the_conversion(tmp_path):
+    stem = ".kordoc.tmp-test"
+    images = tmp_path / "stage" / "images" / stem
+    images.mkdir(parents=True)
+    (images / "image_001.png").write_bytes(b"image")
+    output = tmp_path / "stage" / f"{stem}.json"
+    output.write_text(json.dumps({"success": True, "markdown": "![image](image_001.png)",
+                                  "blocks": [{"type": "image", "text": "image_001.png"}]}))
+    generation = tmp_path / "images" / att._image_digest(images)
+    generation.mkdir(parents=True)
+    (generation / "image_001.png").write_bytes(b"damaged")
+    with pytest.raises(att.AttachmentCacheError, match="images differ"):
+        att._read_kordoc_output(output, tmp_path)
+
+
+def test_pending_time_in_the_future_restarts_at_the_current_time(attachment_store, preparation):
+    attachment_store.record("7", "fetch_pending.json",
+                            {"schema": 1, "first_failed_at": "2030-01-01T00:00:00Z", "reason": "http_500"})
+    preparation.results["7"] = "http_500"
+    with pytest.raises(att.AttachmentPending):
+        att.prepare_attachments(_key_corpus("7"), ["1"], att.PreparationOptions())
+    assert att.read_pending(attachment_store.dir("7"))["first_failed_at"] == "2026-12-01T00:00:00Z"
+
+
+def test_missing_kordoc_executable_is_not_recorded(tmp_path, attachment_store):
+    attachment_store.fetched("7")
+    with pytest.raises(att.AttachmentCacheError, match="cannot start kordoc"):
+        att.convert_key(attachment_store.root, "7", kordoc=str(tmp_path / "no-kordoc"), converter="kordoc test")
+    assert not (attachment_store.dir("7") / "convert.json").exists()

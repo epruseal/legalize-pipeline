@@ -130,7 +130,7 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 
 ## 자동 첨부 준비
 
-`admrules.update --prepare-attachments`는 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 준비 실패는 import와 게시를 차단합니다. 묶음 원문 첨부는 파일명마다 링크를 확인하며 정상 파일 앞뒤의 링크 없는 파일도 실패합니다. 기존 worktree 검증, fast-forward 및 `RebuildRequired`는 유지합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
+`admrules.update --prepare-attachments`는 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 첨부의 확정된 실패는 상태를 적고 게시하며, 일시 오류와 손상된 캐시는 import와 게시를 차단합니다(루트 `README.md`의 자동 첨부 준비 절). 묶음 원문의 링크 없는 파일은 게시를 막지 않습니다. 끝날 때의 요약에 `링크없음`으로 셉니다. 원 게시 충돌과 ID 재발급의 원천 증거 검증은 `수집실패`와 링크 없는 첨부를 계속 거부합니다. 기존 worktree 검증, fast-forward 및 `RebuildRequired`는 유지합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
 
 실패 재시도에는 `--retry-failed-attachments`를 명시합니다. 변환기와 timeout, 모의 시험 명령 및 미완료 운영 전환 절차는 루트 `README.md`의 자동 첨부 준비 절을 따릅니다.
 
