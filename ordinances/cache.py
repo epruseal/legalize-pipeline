@@ -15,6 +15,7 @@ from xml.etree import ElementTree
 from core.xml import parse_xml
 
 from core.atomic_io import atomic_write_bytes, atomic_write_text
+from core.http import drop_key_parameter
 
 from .config import ORDINANCE_CACHE_DIR
 
@@ -104,6 +105,9 @@ def get_history_entries() -> list[dict]:
 
 
 def put_history_entries(entries: list[dict]) -> None:
+    """Store the list without the API key that the source puts in the links (#178)."""
+    entries = [{field: drop_key_parameter(value) if isinstance(value, str) else value for field, value in entry.items()}
+               for entry in entries]
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     atomic_write_text(
         HISTORY_LIST_PATH,

@@ -123,6 +123,35 @@ def _redact_key(text: str, api_key: str) -> str:
     return _hide_spans(text, spans)
 
 
+def _escaped(digits: str) -> str:
+    """Return a pattern for one character as a percent escape (also nested) or a JS escape."""
+    return rf"(?:%(?:25)*{digits}|(?:\\|%(?:25)*5C)(?:u00|x){digits})"
+
+
+# An ``OC`` parameter of a URL in stored data. ``OC_VALUE`` is wider: a log can hide too much, but stored data must
+# keep the text around the key. After an escaped equals sign, an escaped delimiter of the same layer ends the value.
+_AND = rf"(?:&(?:amp;|#38;|#x26;)?|{_escaped('26')})"
+_NEXT_PARAMETER = re.compile(_AND, re.IGNORECASE)
+KEY_PARAMETER = re.compile(
+    rf"(?P<before>\?|{_escaped('3F')}|{_AND})(?:O|%(?:25)*[46]F)(?:C|%(?:25)*[46]3)"
+    r"(?:%(?P<layers>(?:25)*)3D(?P<escaped>(?:(?!%(?P=layers)(?:2[02367]|3[CE]|5C|0[9AD]))[^\s&#\"'<>\\])*)"
+    r"|(?:=|\\(?:u00|x)3D)(?P<value>[^\s&#\"'<>\\]*))",
+    re.IGNORECASE,
+)
+
+
+def drop_key_parameter(url: str) -> str:
+    """Remove each ``OC`` parameter from a link before the link goes into a file (#178).
+
+    ``***`` is for diagnostics. A stored link without the parameter works again with the key of its reader.
+    """
+    while match := KEY_PARAMETER.search(url):
+        after = _NEXT_PARAMETER.match(url, match.end())
+        # The parameter goes with one delimiter: the one after it, or the one before it when it is the last.
+        url = (url[:match.end("before")] + url[after.end():]) if after else url[:match.start()] + url[match.end():]
+    return url
+
+
 def _redact_exception(error: BaseException, api_key: str) -> None:
     """Hide the key in exception messages that callers can log, including nested exceptions."""
     def redact(value: object) -> object:
