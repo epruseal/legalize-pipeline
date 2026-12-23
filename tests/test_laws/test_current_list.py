@@ -63,7 +63,8 @@ class Upstream:
         for row in rows:
             law = ET.SubElement(root, "law")
             for tag, text in [("법령일련번호", row.mst), ("법령명한글", row.name), ("법령ID", row.id),
-                              ("공포일자", row.day), ("공포번호", row.number), ("제개정구분명", "일부개정")]:
+                              ("공포일자", row.day), ("공포번호", row.number), ("제개정구분명", "일부개정"),
+                              ("법령상세링크", f"/DRF/lawService.do?OC=fixture-key&target=law&MST={row.mst}")]:
                 ET.SubElement(law, tag).text = text
         return SimpleNamespace(content=ET.tostring(root, encoding="utf-8"))
 
@@ -241,9 +242,83 @@ def test_publication_failure_holds_newer_versions(repo, upstream, monkeypatch, d
         (_ for _ in ()).throw(RuntimeError("late failure")) if mst == "200" else original(mst, **kwargs)))
     assert run() == 0
     assert commits(repo) == ["100"]
+    if days[0] != RECENT:
+        # On the next day the list is damaged. The cache backfill must not publish the current version alone.
+        upstream.damage = DAMAGES["short"]
+        with pytest.raises(current_list.CurrentListError):
+            run()
+        assert commits(repo) == ["100"]
+        upstream.damage = None
     monkeypatch.setattr(update_mod, "get_law_detail", original)
     assert run() == 2
     assert commits(repo) == ["100", "200", "300"]
+
+
+@pytest.mark.parametrize("known", ["200", "300"])
+def test_known_detail_failure_does_not_hold(repo, upstream, monkeypatch, known):
+    """The allowlist has details that upstream never gives. The other versions must not wait for them."""
+    monkeypatch.setattr(current_list.detail_failure_allowlist, "accepted_entry",
+                        lambda mst, error: {} if mst == known else None)
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", "20250101", current=True)
+    upstream.broken.add(known)
+    publish(repo, upstream, "100")
+    assert run() == 1
+    assert commits(repo) == ["100", "300" if known == "200" else "200"]
+
+
+def test_empty_body_does_not_hold(repo, upstream, monkeypatch):
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", "20250101", current=True)
+    publish(repo, upstream, "100")
+    original = update_mod.law_to_markdown
+    monkeypatch.setattr(update_mod, "law_to_markdown", lambda detail: (
+        (_ for _ in ()).throw(ValueError("empty_body")) if detail["metadata"]["법령MST"] == "200" else original(detail)))
+    assert run() == 1
+    assert commits(repo) == ["100", "300"]
+
+
+@pytest.mark.parametrize("state", ["listed", "broken_file"])
+def test_cached_list_of_the_law(repo, upstream, state):
+    """Use a cached version that the response omits. A damaged cache file holds only its law."""
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", "20250101", current=True)
+    upstream.add("700", "20240701", name="새법", identity="009999", current=True)
+    publish(repo, upstream, "100")
+    if state == "listed":
+        api_client.record_law_history("민법", api_client.fetch_law_history("민법"))
+        upstream.lost_rows.add("200")
+        assert update_mod.update(compare_current=True) == 3
+        assert commits(repo) == ["100", "200", "700", "300"]
+    else:
+        cache.history_path_for("민법").write_text("{", encoding="utf-8")
+        assert update_mod.update(compare_current=True) == 1
+        assert commits(repo) == ["100", "700"]
+
+
+def test_different_identity_in_the_detail_holds_both(repo, upstream, monkeypatch):
+    upstream.add("100", "20240101")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "100")
+    original = current_list.search_laws
+    monkeypatch.setattr(current_list, "search_laws", lambda **kwargs: {
+        **(result := original(**kwargs)), "laws": [{**row, "법령ID": "777777"} for row in result["laws"]]})
+    # The search window gives the current version with its true 법령ID.
+    assert run() == 0
+    assert commits(repo) == ["100"]
+
+
+def test_rename_on_the_same_day_keeps_the_number_order(repo, upstream):
+    upstream.add("100", "20240101", name="하법")
+    upstream.add("200", "20250101", name="하법")
+    upstream.add("300", "20250101", name="가법", current=True)
+    publish(repo, upstream, "100")
+    assert run() == 2
+    assert commits(repo) == ["100", "200", "300"]
+    assert not ledger_path(repo).exists()
 
 
 def test_older_current_version_is_reported_only(repo, upstream, caplog):
@@ -324,9 +399,10 @@ def test_damaged_list_publishes_the_window_and_then_fails(repo, upstream, monkey
         publish(repo, upstream, "950")
     publish(repo, upstream, "100")
     upstream.damage = DAMAGES[damage]
-    with pytest.raises(RecoveryPending if pending else current_list.CurrentListError):
+    with pytest.raises(RecoveryPending if pending else current_list.CurrentListError) as error:
         cli(monkeypatch)
     assert "Cannot compare the current laws" in caplog.text
+    assert "fixture-key" not in caplog.text + str(error.value)
     assert commits(repo)[-1] == "900"
     assert set(json.loads((repo / "metadata.json").read_text())) == {"100", "900"} | ({"950"} if pending else set())
     assert ledger_path(repo).exists() == pending

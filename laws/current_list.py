@@ -9,7 +9,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from core.publication import document_fields, publication_state
+from core.publication import document_fields, publication_state, published
 from . import cache, detail_failure_allowlist
 from .api_client import fetch_law_history, get_law_detail, normalize_history_law_name, record_law_history, search_laws
 from .config import KR_DIR
@@ -17,6 +17,9 @@ from .converter import revision_order
 from .git_engine import head_law_snapshot
 
 logger = logging.getLogger(__name__)
+
+# Do not log other fields of a row. The detail link has the API key.
+_IDENTITY = ("법령일련번호", "법령ID", "법령명한글", "공포일자")
 
 PAGE_SIZE = 100
 # The list had 57 pages in 2026-12. A larger total shows a damaged response.
@@ -30,17 +33,35 @@ class CurrentListError(RuntimeError):
 class _Held(Exception):
     """A version up to the current one is unavailable, so the law must wait."""
 
+    def __init__(self, reason: str, other_id: str = ""):
+        super().__init__(reason)
+        self.other_id = other_id
+
 
 @dataclass
 class Comparison:
     """The unpublished current laws and the versions to publish for them."""
 
     rows: list[dict] = field(default_factory=list)
-    candidates: list[dict] = field(default_factory=list)
+    # By 법령일련번호. The values have the fields of a search row.
+    candidates: dict[str, dict] = field(default_factory=dict)
+    # The name of the cached list and the row to add to it, by 법령일련번호.
+    list_rows: dict[str, tuple[str, dict]] = field(default_factory=dict)
     # Current laws that predate the published version, by 법령MST.
     older: set[str] = field(default_factory=set)
     # Laws that must not get a newer version in this run: 법령ID and reason.
     held: dict[str, str] = field(default_factory=dict)
+
+    def record(self, mst: str) -> None:
+        """Add a selected version to the cached list of its law. Call this only just before the publication.
+
+        The cache backfill publishes a cached version without this comparison. A held version in the
+        cache could pass a version in between on a day with a damaged list. An older version in the
+        cache would go to the recovery ledger on each run (#47).
+        """
+        if mst in self.list_rows:
+            name, row = self.list_rows[mst]
+            record_law_history(name, [row])
 
 
 def fetch_current_laws() -> list[dict]:
@@ -61,8 +82,9 @@ def fetch_current_laws() -> list[dict]:
             raise CurrentListError(
                 f"The current law list changed on page {page}: totalCnt={total} then {result['totalCnt']}")
         for row in result["laws"]:
-            if not all(str(row.get(key) or "").strip() for key in ("법령일련번호", "법령ID", "법령명한글", "공포일자")):
-                raise CurrentListError(f"Page {page} of the current law list has a row without its identity: {row}")
+            identity = {key: str(row.get(key) or "").strip() for key in _IDENTITY}
+            if not all(identity.values()):
+                raise CurrentListError(f"Page {page} of the current law list has a row without its identity: {identity}")
             rows[row["법령일련번호"]] = row
         page += 1
     if len(rows) != total:
@@ -111,91 +133,69 @@ def _read_metadata(mst: str) -> dict | None:
         raise _Held(f"no detail for MST {mst}: {exc}") from exc
 
 
-def _fetch_entries(row: dict, title: str) -> dict[str, dict]:
-    """Read the version list of the law, also with the published title after a rename."""
+def _version_rows(row: dict, title: str) -> dict[str, tuple[str, dict]]:
+    """Return the list name and the row of each known version, by 법령일련번호.
+
+    After a rename, only the list of the published ``title`` has the versions before the rename.
+    """
     name, current = row["법령명한글"], row["법령일련번호"]
     names = [name]
     if title and normalize_history_law_name(title) != normalize_history_law_name(name):
         names.append(title)
-    entries = {}
+    versions: dict[str, tuple[str, dict]] = {}
     for query in names:
         try:
-            # Do not merge the cache. It would hide an empty response.
-            fetched = {entry["법령일련번호"]: entry for entry in fetch_law_history(query)}
+            # Read the response apart from the cache. The cache would hide an empty response.
+            fetched = fetch_law_history(query)
+            cached = cache.get_history(query) or []
         except Exception as exc:
             raise _Held(f"no version list for {query}: {exc}") from exc
-        if not fetched or (query == name and current not in fetched):
+        if not fetched or (query == name and current not in {entry["법령일련번호"] for entry in fetched}):
             raise _Held(f"incomplete version list for {query}")
-        entries = {**fetched, **entries}
-    return entries
+        versions.update({entry["법령일련번호"]: (query, entry) for entry in cached + fetched if entry.get("법령일련번호")})
+    return versions
 
 
-def _versions_to_publish(row: dict, head: tuple[tuple, str] | None) -> list[dict] | None:
-    """Return the unpublished versions after ``head`` up to the current one.
-
-    Return None when the current version predates ``head``.
-    """
+def _select(result: Comparison, row: dict, head: tuple[tuple, str] | None) -> None:
+    """Add the unpublished versions after ``head`` up to the current one to ``result``."""
     current, law_id = row["법령일련번호"], row["법령ID"]
     last, title = head or (("",), "")
     if _compact_date(row["공포일자"]) < last[0]:
-        return None
-    current_metadata = _read_metadata(current)
-    if current_metadata is None:
-        raise _Held(f"no detail for MST {current}: known upstream failure")
-    if current_metadata["법령ID"] != law_id:
-        raise _Held(f"the detail of MST {current} has 법령ID {current_metadata['법령ID']}")
-    current_order = _detail_order(current_metadata)
+        result.older.add(current)
+        return
+    metadata = _read_metadata(current)
+    if metadata and metadata["법령ID"] != law_id:
+        raise _Held(f"the detail of MST {current} has 법령ID {metadata['법령ID']}", metadata["법령ID"])
+    # The list row gives the order of a version with a known detail failure.
+    current_order = _detail_order(metadata or {**row, "법령MST": current})
     if current_order < last:
-        return None
-    entries = [{**entry, "법령ID": law_id} for entry in _fetch_entries(row, title).values()]
-    selected = []
-    for entry in _unpublished(entries):
-        mst = entry["법령일련번호"]
-        if not last[0] <= entry["공포일자"] <= current_order[0]:
+        result.older.add(current)
+        return
+    versions = _version_rows(row, title)
+    selected = {}
+    for mst, (_, entry) in versions.items():
+        if not last[0] <= entry.get("공포일자", "") <= current_order[0] or published(KR_DIR.parent, "laws", law_id, mst):
             continue
         # A different law can have the same name. Only the detail has the 법령ID.
-        metadata = current_metadata if mst == current else _read_metadata(mst)
-        if metadata is None or metadata["법령ID"] != law_id:
-            continue
-        if last < _detail_order(metadata) <= current_order:
-            selected.append(entry)
-    return selected
+        detail = metadata if mst == current else _read_metadata(mst)
+        if detail and detail["법령ID"] == law_id and last < _detail_order(detail) <= current_order:
+            # One title for all versions keeps their order on a day with a rename.
+            selected[mst] = {**entry, "법령ID": law_id, "법령명한글": row["법령명한글"],
+                             "공포번호": detail["공포번호"] or entry.get("공포번호", "")}
+    result.candidates.update(selected)
+    result.list_rows.update({mst: versions[mst] for mst in selected})
 
 
-def _record(row: dict, title: str, selected: list[dict]) -> None:
-    """Add the selected versions to the cached lists.
-
-    The other versions of the response stay out. An older unpublished version in the cache can become
-    a candidate of the cache backfill, and that backfill defers it on each run (#47).
-    """
-    name = row["법령명한글"]
-    lists: dict[str, list[dict]] = {}
-    for entry in selected:
-        same = normalize_history_law_name(entry["법령명한글"]) == normalize_history_law_name(name)
-        lists.setdefault(name if same else title, []).append(
-            {key: value for key, value in entry.items() if key != "법령ID"})
-    for law_name, entries in lists.items():
-        record_law_history(law_name, entries)
-
-
-def compare(rows: list[dict], *, write_cache: bool = True) -> Comparison:
+def compare(rows: list[dict]) -> Comparison:
     """Find the unpublished current laws and select the versions to publish."""
     result = Comparison(rows=_unpublished(rows))
     heads = _published_heads({row["법령ID"] for row in result.rows}) if result.rows else {}
     for row in result.rows:
-        head = heads.get(row["법령ID"])
         try:
-            selected = _versions_to_publish(row, head)
+            _select(result, row, heads.get(row["법령ID"]))
         except _Held as exc:
             logger.warning("Hold law_id=%s (%s): %s", row["법령ID"], row["법령명한글"], exc)
-            result.held[row["법령ID"]] = str(exc)
-            continue
-        if selected is None:
-            result.older.add(row["법령일련번호"])
-            continue
-        result.candidates.extend(selected)
-        if write_cache:
-            _record(row, head[1] if head else "", selected)
+            result.held.update({law_id: str(exc) for law_id in (row["법령ID"], exc.other_id) if law_id})
     logger.info("Current law comparison: listed=%s unpublished=%s candidates=%s older=%s held=%s",
                 len(rows), len(result.rows), len(result.candidates), len(result.older), len(result.held))
     return result
@@ -209,7 +209,7 @@ def report_unpublished(result: Comparison) -> int:
         if mst in result.older:
             reason = "older than the published version, needs a rebuild"
         else:
-            reason = result.held.get(row["법령ID"], "publication failed")
+            reason = result.held.get(row["법령ID"], "skipped or failed, see the messages above")
         logger.warning("Unpublished current law MST=%s law_id=%s %s: %s", mst, row["법령ID"], row["법령명한글"], reason)
     logger.info("Unpublished current laws: %s (older=%s)", len(remaining),
                 sum(row["법령일련번호"] in result.older for row in remaining))

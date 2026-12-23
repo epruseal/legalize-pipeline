@@ -50,6 +50,7 @@ laws/                  # 법령 파이프라인 (python -m laws.update)
   import_laws.py       # 전체 import (API/캐시/CSV 모드)
   rebuild.py           # Git 히스토리 재구성 (orphan branch)
   update.py            # 증분 업데이트 (최근 N일)
+  current_list.py      # 현행 목록과 게시 이력 비교 (update가 사용)
   generate_metadata.py # metadata.json, stats.json 생성
   validate.py          # 유효성 검증 (frontmatter, Unicode, 파일 일치)
   attachments.py       # 첨부 원문 수집과 변환 명령 (python -m laws.attachments fetch|convert|status)

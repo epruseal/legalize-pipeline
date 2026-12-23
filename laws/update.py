@@ -1,7 +1,8 @@
 """Incremental updater for new/amended laws.
 
 Uses search API to find recently changed laws, then fetches and commits
-only the new versions directly (no full history traversal).
+only the new versions directly (no full history traversal). It also compares
+the upstream list of current laws with Git and publishes the missing versions.
 
 Usage (from legalize-pipeline root):
     python -m laws.update                    # Update recent laws (default 14 days)
@@ -313,28 +314,27 @@ def update(
         logger.info("Skip the current law comparison: --law-type selects a part of the laws")
     elif compare_current:
         try:
-            comparison = current_list.compare(current_list.fetch_current_laws(), write_cache=not dry_run)
+            comparison = current_list.compare(current_list.fetch_current_laws())
         except current_list.CurrentListError as exc:
             # Publish the other candidates first. The search window can pass them before the next good run.
             logger.error("Cannot compare the current laws: %s", exc)
             list_error = exc
         else:
             seen_msts = {law.get("법령일련번호", "") for law in all_laws}
-            all_laws.extend(law for law in comparison.candidates if law["법령일련번호"] not in seen_msts)
+            all_laws.extend(law for mst, law in comparison.candidates.items() if mst not in seen_msts)
     held = comparison.held if comparison else {}
-    # The rows of a version list have no 법령ID. A failed detail must still hold the newer versions.
-    selected_ids = {law["법령일련번호"]: law["법령ID"] for law in comparison.candidates} if comparison else {}
+    # The other sources can give the same versions without a 법령ID, or with the title before a rename.
+    selected = comparison.candidates if comparison else {}
 
     # Checkpoints are only a cursor for the search window. Commit existence
     # must come from Git so a freshly cloned/generated result repo converges
     # even if the local checkpoint is stale or ahead.
-    new_laws = list(all_laws)
-    new_laws.sort(key=lambda x: entry_sort_key(
-        x.get("공포일자", ""),
-        x.get("법령명한글", ""),
-        x.get("공포번호", ""),
-        x.get("법령일련번호", ""),
-    ))
+    def order(law: dict):
+        law = selected.get(law.get("법령일련번호", ""), law)
+        return entry_sort_key(law.get("공포일자", ""), law.get("법령명한글", ""),
+                              law.get("공포번호", ""), law.get("법령일련번호", ""))
+
+    new_laws = sorted(all_laws, key=order)
 
     logger.info(f"Found {len(all_laws)} results, {len(new_laws)} commit candidates")
 
@@ -347,7 +347,7 @@ def update(
         name = law.get("법령명한글", "")
 
         file_path = None
-        law_id = law.get("법령ID") or selected_ids.get(mst, "")
+        law_id = law.get("법령ID") or selected.get(mst, {}).get("법령ID", "")
         try:
             # A matching MST commit is immutable. Check before resolving paths or
             # rewriting Markdown so duplicate search results cannot leave dirty,
@@ -405,6 +405,8 @@ def update(
                 logger.info(f"  [{i}/{len(new_laws)}] [DRY-RUN] MST={mst} {prom_date} {fetched_name} -> {file_path}")
                 continue
 
+            if comparison:
+                comparison.record(mst)
             abs_path.parent.mkdir(parents=True, exist_ok=True)
             abs_path.write_text(content, encoding="utf-8")
 
