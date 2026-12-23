@@ -189,11 +189,10 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 | `daily-admrule-update.yml` | 매일 21:00 | `python -m admrules.update --repo "$ADMRULE_KR_REPO" --days 14 --commit` | `admrules.validate`를 통과하면 `admrule-kr` push |
 | `daily-ordinance-update.yml` | 매일 22:00 | `python -m ordinances.update --repo "$ORDINANCE_KR_REPO" --days 14 --commit` | `ordinances.validate`를 통과하면 `ordinance-kr` push |
 | `daily-cache-refresh.yml` | 매일 23:00 | 아래 캐시 수집 명령 네 개 | 캐시 크기 요약, `cache.baseline`으로 파일 수 회귀 점검, 기준선 artifact 보관, 수집 실패 집계. 데이터 저장소에 push하지 않음 |
-| `weekly-cache-release.yml` | 일요일 00:00 | 필수 캐시 폴더를 확인하고 `tar`와 `zstd`로 묶어 나눈 뒤 `python -m cache.pack`으로 manifest 생성 | 조각 크기 점검, 조각이 둘 이상이면 이어 붙여 압축을 풀고 파일 목록이 나오는지 점검, `legalize-kr/legalize-pipeline` 릴리스 게시, 최근 4개를 남기고 오래된 캐시 릴리스 삭제(삭제 실패는 무시) |
 
 - cron은 UTC로 적혀 있습니다. 표의 시각은 9시간을 더한 값입니다.
 - 표의 검증 명령은 모듈 이름만 적습니다. 옵션은 워크플로 파일에서 확인합니다.
-- 여섯 워크플로는 동시 실행 그룹 `workspace-cache`를 함께 써서 한 번에 하나만 실행됩니다. 앞 작업이 길어지거나 GitHub 예약이 지연되면 예약 시각보다 늦게 시작합니다.
+- 다섯 워크플로는 동시 실행 그룹 `workspace-cache`를 함께 써서 한 번에 하나만 실행됩니다. 앞 작업이 길어지거나 GitHub 예약이 지연되면 예약 시각보다 늦게 시작합니다.
 - Actions 밖에서 직접 실행한 명령은 이 그룹에 들지 않아 정기 실행과 겹칠 수 있습니다. 같은 캐시나 실패 원장을 쓰는 수동 작업은 예약 시각을 피하고, 실행 중이거나 대기 중인 워크플로가 없는지 확인한 뒤 시작합니다. 예약 시각 직후에는 지연된 실행이 아직 목록에 없을 수 있으므로, 그날의 실행이 끝난 것을 확인합니다.
 
 워크플로는 명령을 실행하기 전에 다음을 준비합니다. 순서는 워크플로마다 조금 다릅니다.
@@ -201,9 +200,11 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 1. 필요한 데이터 저장소와 이 저장소를 `LEGALIZE-KR-WORKSPACE-ROOT/` 아래에 checkout
 2. `LEGALIZE_CACHE_DIR` secret으로 주입된 영속 캐시를 `LEGALIZE-KR-WORKSPACE-ROOT/.cache`에 심볼릭 링크로 연결
 3. 러너 Python 버전 확인, venv 생성과 의존성 설치
-4. 데이터 저장소에 push하는 네 워크플로는 git 작성자 설정, `daily-cache-refresh.yml`과 `weekly-cache-release.yml`은 디스크 여유 점검, 주간 릴리스는 `zstd` 버전 확인
+4. 데이터 저장소에 push하는 네 워크플로는 git 작성자 설정, `daily-cache-refresh.yml`은 디스크 여유 점검
 
-`daily-cache-refresh.yml`은 다음 명령을 차례로 실행합니다. 하나가 실패해도 나머지를 실행하고, 마지막 단계에서 워크플로를 실패로 끝냅니다. 워크플로 파일의 `env`가 법령 명령의 요청 간격(`LAW_API_REQUEST_DELAY_SECONDS`)과, 행정규칙과 자치법규 명령이 검사하는 일일 요청 예산(`LAW_API_DAILY_BUDGET`)을 정합니다. 이 값 없이 직접 실행하면 코드의 기본값이 적용됩니다.
+`daily-cache-refresh.yml`은 다음 명령을 차례로 실행합니다. 하나가 실패해도 나머지를 실행하고, 마지막 단계에서 워크플로를 실패로 끝냅니다. 워크플로 파일의 `env`가 법령 명령의 요청 간격(`LAW_API_REQUEST_DELAY_SECONDS`)과, 행정규칙과 자치법규 명령이 검사하는 일일 요청 예산(`LAW_API_DAILY_BUDGET`)을 정합니다. 이 값 없이 직접 실행하면 코드의 기본값이 적용됩니다. `daily-admrule-update.yml`도 같은 장부를 쓰므로 예산 값을 같게 둡니다.
+
+행정규칙 명령은 게시된 옛 문서를 읽으므로 `admrule-kr`을 필터 없이 checkout합니다. 러너에 `filter: blob:none`으로 만든 checkout이 남아 있으면 필터 설정이 이어지므로 그 폴더를 한 번 지웁니다.
 
 ```bash
 python -m laws.fetch_cache --refresh-history --history-name-file laws/data/history_seed_names.txt --law-repo "$LEGALIZE_KR_REPO" --workers 5

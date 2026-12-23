@@ -3,11 +3,13 @@
 import builtins
 import os
 import sys
+from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
 
 import pytest
 import requests
+import yaml
 
 from admrules import absent_published_details, cache, source_run, update
 from core import http, quota_budget as budget
@@ -115,3 +117,26 @@ def test_retry_still_checks_daily_limit(tmp_path, monkeypatch):
     finally:
         source_run.active.reset(token)
     assert calls == ['2'] and budget.used_today() == 1
+
+
+def test_daily_update_has_the_budget_of_the_cache_refresh(tmp_path, monkeypatch):
+    # #156: both workflows use one ledger. With the default budget, the requests of the cache
+    # refresh stop the update.
+    def workflow_env(name):
+        path = Path(__file__).resolve().parents[2] / f'.github/workflows/daily-{name}.yml'
+        return yaml.load(path.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)['env']
+
+    update_env, cache_env = workflow_env('admrule-update'), workflow_env('cache-refresh')
+    for name in ('LEGALIZE_CACHE_DIR', 'LAW_API_DAILY_BUDGET'):
+        assert update_env[name] == cache_env[name]
+    daily = budget._parse_budget(update_env['LAW_API_DAILY_BUDGET'])
+    monkeypatch.setattr(budget, 'STATE_FILE', tmp_path / 'quota.json')
+    budget.record_requests(100_000, corpus='ordinances')
+    monkeypatch.setattr(budget, 'DEFAULT_DAILY_BUDGET', budget._parse_budget(None))
+    with pytest.raises(budget.DailyLimitExceeded):
+        source_run.check_budget(1)
+    monkeypatch.setattr(budget, 'DEFAULT_DAILY_BUDGET', daily)
+    left = int(daily * 0.70) - 100_000
+    source_run.check_budget(left)
+    with pytest.raises(budget.DailyLimitExceeded):
+        source_run.check_budget(left + 1)
