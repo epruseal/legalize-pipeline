@@ -33,6 +33,7 @@ core/                  # 파이프라인 공통 인프라
   throttle.py          # 스레드 안전 rate limiter
   counter.py           # 스레드 안전 진행 카운터
   attachments.py       # 별표와 별지 원문 링크 키, 첨부 캐시, 수집, kordoc 변환, 본문 덧붙임
+  attachment_ledger.py # 새 판과 바뀐 판의 첨부 준비 (prepare-new)와 준비를 마친 상세의 장부
   frontmatter.py       # 작업 트리 반복 스캔용 YAML front matter 파싱 캐시 (결과는 사본으로 반환)
   git_index.py         # Git index 체크섬 대조, 잘린 index와 커밋이 있는데 없는 index 거부 (python3 -m core.git_index)
   compiler_handoff.py  # compiler 공포일 및 발령일 기준본 인수 검사
@@ -53,7 +54,7 @@ laws/                  # 법령 파이프라인 (python -m laws.update)
   current_list.py      # 현행 목록과 게시 이력 비교 (update가 사용)
   generate_metadata.py # metadata.json, stats.json 생성
   validate.py          # 유효성 검증 (frontmatter, Unicode, 파일 일치)
-  attachments.py       # 첨부 원문 수집과 변환 명령 (python -m laws.attachments fetch|convert|status)
+  attachments.py       # 첨부 원문 수집과 변환 명령 (python -m laws.attachments fetch|convert|status|prepare-new)
 precedents/            # 판례 파이프라인 (python -m precedents.fetch_cache)
   __init__.py          # 패키지 마커
   config.py            # 캐시 경로, API 설정 (LAW_OC 공유)
@@ -65,7 +66,7 @@ precedents/            # 판례 파이프라인 (python -m precedents.fetch_cach
 .github/workflows/     # CI/CD (daily-laws-update.yml, daily-precedent-update.yml 등)
 ```
 
-`admrules/attachments.py`와 `ordinances/attachments.py`는 행정규칙과 자치법규에 같은 첨부 명령을 제공합니다.
+`admrules/attachments.py`와 `ordinances/attachments.py`는 행정규칙과 자치법규에 같은 첨부 명령을 제공합니다. `prepare-new`는 법령과 행정규칙에만 있습니다.
 첨부 명령의 순서(fetch, convert, 빌드), 저장소 모드 불변식, kordoc 설치는 `README.md`의 첨부 원문 절에 있습니다.
 
 ### 런타임 워크스페이스
