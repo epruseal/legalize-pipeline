@@ -113,6 +113,8 @@ def _hide_spans(text: str, spans: list[tuple[int, int]]) -> str:
 def _redact_key(text: str, api_key: str) -> str:
     """Hide authentication values in diagnostics without changing the request.
 
+    Also use this for each error message that holds text of a response. The source can repeat the request URL in it (#199).
+
     Both rules find their matches in the original text, so a key that overlaps an ``OC`` name
     cannot remove the name before the value is found (#67).
     """

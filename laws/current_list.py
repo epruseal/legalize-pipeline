@@ -9,12 +9,13 @@ import logging
 import re
 from dataclasses import dataclass, field
 
+from core.http import _redact_key
 from core.publication import document_fields, publication_state, published
 from . import cache, detail_failure_allowlist
 from .api_client import (
     NoResultError, fetch_law_history, get_law_detail, normalize_history_law_name, record_law_history, search_laws,
 )
-from .config import KR_DIR
+from .config import KR_DIR, LAW_API_KEY
 from .converter import revision_order
 from .git_engine import head_law_snapshot
 
@@ -37,7 +38,7 @@ class _Held(Exception):
     """A version up to the current one is unavailable, so the law must wait."""
 
     def __init__(self, reason: str, law_id: str = ""):
-        super().__init__(reason)
+        super().__init__(_redact_key(reason, LAW_API_KEY))
         self.law_id = law_id
 
 
@@ -101,7 +102,8 @@ def fetch_current_laws() -> list[dict]:
         for row in result["laws"]:
             identity = {key: str(row.get(key) or "").strip() for key in _IDENTITY}
             if not all(identity.values()):
-                raise CurrentListError(f"Page {page} of the current law list has a row without its identity: {identity}")
+                raise CurrentListError(_redact_key(
+                    f"Page {page} of the current law list has a row without its identity: {identity}", LAW_API_KEY))
             rows[row["법령일련번호"]] = row
         page += 1
     if len(rows) != total:
