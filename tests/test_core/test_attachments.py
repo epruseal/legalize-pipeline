@@ -1779,6 +1779,8 @@ def test_status_images_reports_damage_only_with_the_option(attachment_store, cap
     assert att.run_cli(corpus, ["status", "--all", "--images"]) == int(found)
     checked = capsys.readouterr()
     assert "그림" not in plain.out + plain.err
+    lost = damage in ("missing folder", "no images", "images is a file")
+    assert f"그림폴더: {1 if lost else 2}\n" in checked.out  # A stray file is not a folder.
     assert checked.out.startswith(plain.out) and f"그림손상: {int(found)}\n" in checked.out
     assert ("100 (document a): " in checked.err) == found and "200" not in checked.err
     assert _files(attachment_store.root) == before
@@ -1799,6 +1801,24 @@ def test_status_images_continues_after_an_unreadable_folder(attachment_store, ca
     captured = capsys.readouterr()
     assert "변환됨: 2\n" in captured.out and "그림손상: 2\n" in captured.out
     assert "100 (document a): " in captured.err and "200 (document a): " in captured.err
+
+
+@pytest.mark.parametrize("old", [False, True], ids=["digest", "old"])
+@pytest.mark.parametrize("others", [[], ["200"]], ids=["alone", "before a damaged key"])
+def test_status_images_reports_an_image_without_read_permission(attachment_store, capsys, old, others):
+    _skip_if_root("no_permission")
+    image = _with_images(attachment_store, "100", old) / "image_001.png"
+    for key in others:
+        (_with_images(attachment_store, key, old=False) / "image_001.png").write_bytes(b"bad")
+    image.chmod(0)
+    try:
+        assert att.run_cli(_corpus({"a": [_item(k) for k in ["100", *others]]}), ["status", "--all", "--images"]) == 1
+    finally:
+        image.chmod(0o644)
+    captured = capsys.readouterr()
+    assert f"그림손상: {1 + len(others)}\n" in captured.out
+    assert "100 (document a): " in captured.err and "cannot read the image" in captured.err
+    assert all(f"{key} (document a): " in captured.err for key in others)
 
 
 def test_status_images_checks_keys_without_a_valid_conversion(attachment_store, capsys):
