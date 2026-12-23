@@ -93,12 +93,23 @@ def test_explicit_retry_keeps_a_transient_failure_final(attachment_store, prepar
     assert not (attachment_store.dir("7") / "fetch_pending.json").exists()
 
 
-def test_many_pending_attachments_end_the_tries(attachment_store, preparation):
-    keys = [str(number) for number in range(100, 100 + att.MAX_PENDING + 5)]
+def test_many_attachments_without_a_response_end_the_tries(attachment_store, preparation):
+    keys = [str(number) for number in range(100, 100 + att.MAX_NO_RESPONSE + 5)]
     preparation.results.update(dict.fromkeys(keys, "network_error"))
-    with pytest.raises(att.AttachmentPending, match=f"{att.MAX_PENDING} attachments"):
+    with pytest.raises(att.AttachmentPending) as error:
         att.prepare_attachments(_key_corpus(*keys), ["1"], att.PreparationOptions())
-    assert len(preparation.calls) == att.MAX_PENDING
+    assert len(preparation.calls) == error.value.no_response == att.MAX_NO_RESPONSE
+
+
+@pytest.mark.parametrize("reason", ["http_503", "http_429", "truncated"])
+def test_one_waiting_period_covers_many_answered_failures(reason, attachment_store, preparation):
+    keys = [str(number) for number in range(100, 100 + 2 * att.MAX_NO_RESPONSE + 5)]
+    preparation.results.update(dict.fromkeys(keys, reason))
+    corpus, options = _key_corpus(*keys), att.PreparationOptions()
+    with pytest.raises(att.AttachmentPending, match=f"{len(keys)} attachments"):
+        att.prepare_attachments(corpus, ["1"], options)
+    preparation.now = "2026-12-04T00:00:00Z"
+    assert att.prepare_attachments(corpus, ["1"], options) == {f"수집실패:{reason}": len(keys)}
 
 
 @pytest.mark.parametrize("state", ["damaged", "missing", "no_kordoc", "kordoc_start", "source_changed"])

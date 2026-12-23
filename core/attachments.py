@@ -49,8 +49,8 @@ DEFAULT_DELAY = 1.0
 DEFAULT_CONVERT_TIMEOUT = 120.0
 # After this period, preparation records a transient fetch failure as a final failure.
 PENDING_PERIOD = timedelta(days=3)
-# After this number of pending attachments, the source is probably not available. A run stops its tries.
-MAX_PENDING = 10
+# After this number of attachments without a response, a run stops its tries. Each one can wait for minutes.
+MAX_NO_RESPONSE = 10
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # The spec fixes no socket timeout. A hung socket becomes a network error.
 REQUEST_TIMEOUT = (30, 120)
@@ -67,6 +67,10 @@ class AttachmentCacheError(RuntimeError):
 
 class AttachmentPending(AttachmentCacheError):
     """A transient fetch failure waits for the next run."""
+
+    def __init__(self, message: str, no_response: int = 0):
+        super().__init__(message)
+        self.no_response = no_response
 
 
 # ---------------------------------------------------------------------------
@@ -1266,7 +1270,7 @@ def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOpt
                 raise AttachmentCacheError(f"{key}: file.bin differs from meta.json")
         _count_status(directory, key, Counter(), Counter())
     failures = +links
-    pending = 0
+    pending = no_response = 0
     fetcher = Fetcher()
     kordoc = resolve_kordoc(options.kordoc)
     converter = None
@@ -1280,7 +1284,8 @@ def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOpt
                 logger.error("%s attachment %s of document %s is pending: %s since %s",
                              corpus.name, key, document_id, record["reason"], record["first_failed_at"])
                 pending += 1
-                if pending == MAX_PENDING:
+                no_response += record["reason"] == "network_error"
+                if no_response == MAX_NO_RESPONSE:
                     break
                 continue
             counts: Counter = Counter()
@@ -1302,7 +1307,8 @@ def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOpt
         fetcher.session.close()
     if pending:
         raise AttachmentPending(
-            f"{corpus.name}: {pending} attachments are pending after transient fetch failures. The next run tries again.")
+            f"{corpus.name}: {pending} attachments are pending after transient fetch failures. The next run tries again.",
+            no_response)
     configure_rendering(root)
     return failures
 
