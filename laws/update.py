@@ -15,7 +15,7 @@ import logging
 from collections import Counter
 from datetime import datetime, timedelta
 
-from core.attachments import MAX_NO_RESPONSE, AttachmentCacheError, AttachmentPending, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
+from core.attachments import MAX_NO_RESPONSE, AttachmentCacheError, AttachmentPending, Fetcher, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from .api_client import get_law_detail, get_law_history, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
@@ -319,7 +319,8 @@ def update(
 
     committed = 0
     attachment_failures: Counter = Counter()
-    pending_documents = no_response = 0
+    attachment_fetcher = Fetcher()  # One for all laws, so the limit of the tries is for the run.
+    pending_documents = 0
     errors = 0
     preview_owners = {}
     selected_candidates = False
@@ -356,11 +357,11 @@ def update(
             selected_candidates = True
             if attachment_preparation is not None and not dry_run:
                 try:
-                    attachment_failures.update(prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation))
-                except AttachmentPending as exc:
+                    attachment_failures.update(prepare_attachments(
+                        ATTACHMENT_CORPUS, [mst], attachment_preparation, attachment_fetcher))
+                except AttachmentPending:
                     pending_documents += 1
-                    no_response += exc.no_response
-                    if no_response >= MAX_NO_RESPONSE:
+                    if attachment_fetcher.no_response >= MAX_NO_RESPONSE:
                         break
                 if pending_documents:
                     # Publish nothing more. Only try the other attachments, so that one waiting period covers all.

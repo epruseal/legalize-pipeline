@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.network_guard import network_guard, network_guard_session  # noqa: F401
+from tests.network_guard import network_guard, pytest_sessionfinish  # noqa: F401
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 

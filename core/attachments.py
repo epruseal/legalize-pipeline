@@ -49,7 +49,8 @@ DEFAULT_DELAY = 1.0
 DEFAULT_CONVERT_TIMEOUT = 120.0
 # After this period, preparation records a transient fetch failure as a final failure.
 PENDING_PERIOD = timedelta(days=3)
-# After this number of attachments without a response, a run stops its tries. Each one can wait for minutes.
+# After this number of network_error results, a run stops its tries. Each one can wait for minutes, also
+# when the source stops in the middle of a body.
 MAX_NO_RESPONSE = 10
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # The spec fixes no socket timeout. A hung socket becomes a network error.
@@ -67,10 +68,6 @@ class AttachmentCacheError(RuntimeError):
 
 class AttachmentPending(AttachmentCacheError):
     """A transient fetch failure waits for the next run."""
-
-    def __init__(self, message: str, no_response: int = 0):
-        super().__init__(message)
-        self.no_response = no_response
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +545,10 @@ def make_session() -> requests.Session:
 
 
 class Fetcher:
-    """Download originals with manual redirects, retries and a fixed request gap."""
+    """Download originals with manual redirects, retries and a fixed request gap.
+
+    no_response counts the keys that fetch_key tried with this object and that gave network_error.
+    """
 
     def __init__(self, session: requests.Session | None = None, *, delay: float = DEFAULT_DELAY,
                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic):
@@ -557,6 +557,7 @@ class Fetcher:
         self._sleep = sleep
         self._clock = clock
         self._last_request: float | None = None
+        self.no_response = 0
 
     def _get(self, url: str):
         if self._last_request is not None:
@@ -668,10 +669,11 @@ def _judge_body(content: bytes, headers, attempts: int) -> FetchResult:
 
 def fetch_key(fetcher: Fetcher, root: Path, key: str, *, retry_failed: bool = False,
               defer_transient: bool = False) -> str:
-    """Fetch one key. Return fetched, failed, skipped or pending.
+    """Fetch one key. Return fetched, failed, skipped, pending or not_tried.
 
     With defer_transient, a transient failure writes fetch_pending.json and no meta.json, so the next run
     fetches the key again. A transient failure after PENDING_PERIOD becomes a final failure.
+    Then the fetcher also sends no request after MAX_NO_RESPONSE, and the result is not_tried.
     """
     with locked_key(root, key) as directory:
         meta = read_meta(directory, key)
@@ -682,8 +684,11 @@ def fetch_key(fetcher: Fetcher, root: Path, key: str, *, retry_failed: bool = Fa
                 return "skipped"
         # Read this record before the request. A damaged record must stop the run for every result.
         pending = read_pending(directory) if defer_transient and meta is None else None
+        if defer_transient and fetcher.no_response >= MAX_NO_RESPONSE:
+            return "not_tried"
         url = download_url(key)
         result = fetcher.download(url)
+        fetcher.no_response += result.reason == "network_error"
         record = {"schema": SCHEMA, "key": key, "url": url, "status": result.status,
                   "fetched_at": _now(), "attempts": result.attempts}
         if result.status == "ok":
@@ -1230,15 +1235,17 @@ def apply_preparation_arguments(args: argparse.Namespace) -> PreparationOptions 
     return None
 
 
-def prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOptions) -> Counter:
+def prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOptions,
+                        fetcher: Fetcher | None = None) -> Counter:
     """Prepare every selected attachment before the caller renders or publishes documents.
 
     Return the number of recorded failures by state and reason. The documents show these failures.
     Raise AttachmentPending when the next run must fetch a key again.
+    A run with many calls gives the same fetcher to each call, so MAX_NO_RESPONSE is for the run.
     Raise another AttachmentCacheError for a damaged cache or an unusable converter.
     """
     try:
-        return _prepare_attachments(corpus, ids, options)
+        return _prepare_attachments(corpus, ids, options, fetcher or Fetcher())
     except OSError as exc:
         raise AttachmentCacheError(f"{corpus.name}: attachment cache I/O failed") from exc
 
@@ -1254,7 +1261,7 @@ def log_attachment_failures(corpus: Corpus, failures: Counter) -> None:
                 corpus.name, sum(shown.values()), details or "none", failures.get("링크없음", 0))
 
 
-def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOptions) -> Counter:
+def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOptions, fetcher: Fetcher) -> Counter:
     root = default_cache_root()
     errors: list[str] = []
     keys, links = _collect(corpus, ids, errors)
@@ -1270,23 +1277,26 @@ def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOpt
                 raise AttachmentCacheError(f"{key}: file.bin differs from meta.json")
         _count_status(directory, key, Counter(), Counter())
     failures = +links
-    pending = no_response = 0
-    fetcher = Fetcher()
+    pending = 0
+    stopped = False
     kordoc = resolve_kordoc(options.kordoc)
     converter = None
     worker = KordocWorker(kordoc)  # Starts on the first conversion.
     try:
         for key, document_id in keys.items():
             directory = key_dir(root, key)
-            if fetch_key(fetcher, root, key, retry_failed=options.retry_failed, defer_transient=True) == "pending":
+            outcome = fetch_key(fetcher, root, key, retry_failed=options.retry_failed, defer_transient=True)
+            if outcome == "not_tried":
+                logger.error("%s fetch stops before attachment %s of document %s: %d attachments gave no response",
+                             corpus.name, key, document_id, fetcher.no_response)
+                stopped = True
+                break
+            if outcome == "pending":
                 # Try the other keys too, so that one waiting period covers all of them.
                 record = read_pending(directory)
                 logger.error("%s attachment %s of document %s is pending: %s since %s",
                              corpus.name, key, document_id, record["reason"], record["first_failed_at"])
                 pending += 1
-                no_response += record["reason"] == "network_error"
-                if no_response == MAX_NO_RESPONSE:
-                    break
                 continue
             counts: Counter = Counter()
             _count_status(directory, key, counts, Counter())
@@ -1304,11 +1314,11 @@ def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOpt
                 raise AttachmentCacheError(f"{key}: attachment preparation incomplete")
     finally:
         worker.close()
-        fetcher.session.close()
-    if pending:
+        fetcher.session.close()  # The next use of the session opens a new connection.
+    if pending or stopped:
         raise AttachmentPending(
-            f"{corpus.name}: {pending} attachments are pending after transient fetch failures. The next run tries again.",
-            no_response)
+            f"{corpus.name}: {pending} attachments are pending after transient fetch failures"
+            f"{' and the others were not tried' if stopped else ''}. The next run tries again.")
     configure_rendering(root)
     return failures
 

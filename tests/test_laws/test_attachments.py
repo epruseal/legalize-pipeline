@@ -245,7 +245,7 @@ def test_damaged_cache_stops_import_law_with_history(tmp_path, monkeypatch, atta
 
 @pytest.mark.parametrize("no_response,tried", [
     (0, ["31", "32", "33", "34"]),
-    (attachments.MAX_NO_RESPONSE // 2, ["31", "32", "33"]),  # The second pending law reaches the limit.
+    (attachments.MAX_NO_RESPONSE - 1, ["31", "32", "33"]),  # The second pending law reaches the limit.
 ])
 def test_update_tries_the_next_laws_after_a_transient_failure(tmp_path, monkeypatch, sample_law_detail, caplog, no_response, tried):
     import laws.update as update_mod
@@ -263,10 +263,11 @@ def test_update_tries_the_next_laws_after_a_transient_failure(tmp_path, monkeypa
     monkeypatch.setattr(update_mod, "commit_law", commit)
     monkeypatch.setattr("laws.import_laws.finalize_revision", MagicMock())
 
-    def prepare(corpus, ids, options):
+    def prepare(corpus, ids, options, fetcher):
         prepared.extend(ids)
         if ids != ["31"]:
-            raise attachments.AttachmentPending(f"pending {ids[0]}", no_response)
+            fetcher.no_response += no_response
+            raise attachments.AttachmentPending(f"pending {ids[0]}")
         return {"링크오류": 1}
 
     monkeypatch.setattr(update_mod, "prepare_attachments", prepare)

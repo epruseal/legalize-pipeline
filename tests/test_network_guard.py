@@ -43,6 +43,27 @@ CASES = {
 LATE = "threading.Thread(target=lambda: (time.sleep(.3), request('http://192.0.2.1/'))).start()"
 
 
+# This thread starts its request after the end of all tests and fixtures.
+LATE_CONFTEST = """
+import threading
+import pytest
+from core import http
+event = threading.Event()
+def request():
+    event.wait()
+    try:
+        http.make_request("http://192.0.2.1/", {}, throttle=http.Throttle(0), api_key="", max_retries=0)
+    except BaseException:
+        pass
+thread = threading.Thread(target=request)
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionfinish():
+    thread.start()
+    event.set()
+    thread.join()
+"""
+
+
 def run_pytest(folder, bodies):
     path = folder / "test_case.py"
     path.write_text(HEADER + "".join(f"\ndef test_{name}():\n    {body}\n" for name, body in bodies.items()))
@@ -71,6 +92,12 @@ def test_external_access_fails_the_test(blocked, case):
 @pytest.mark.parametrize("next_test", [{}, {"next": "time.sleep(.6)"}])
 def test_late_thread_fails_the_run(tmp_path, next_test):
     result = run_pytest(tmp_path, {"late": LATE + ("" if next_test else "; time.sleep(.6)"), **next_test})
+    assert result.returncode == 1 and "socket.getaddrinfo '192.0.2.1'" in result.stdout, result.stdout + result.stderr
+
+
+def test_thread_after_the_last_fixture_fails_the_run(tmp_path):
+    (tmp_path / "conftest.py").write_text(LATE_CONFTEST)
+    result = run_pytest(tmp_path, {"pass": "pass"})
     assert result.returncode == 1 and "socket.getaddrinfo '192.0.2.1'" in result.stdout, result.stdout + result.stderr
 
 

@@ -75,11 +75,12 @@ def network_guard():
     _report()
 
 
-@pytest.fixture(scope="session", autouse=True)
-def network_guard_session():
-    """Report an attempt that a thread made after its test ended."""
-    yield
-    _report()
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session):
+    """Fail the run for an attempt that a thread made after the last test or in the end of a fixture."""
+    if _attempts:
+        print("\nnetwork access is blocked:\n  " + "\n  ".join(_attempts))
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 sys.addaudithook(_audit)

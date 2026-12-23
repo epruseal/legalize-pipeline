@@ -166,3 +166,20 @@ def test_damaged_cache_keeps_the_repository(daily, attachment_store):
     with pytest.raises(attachments.AttachmentCacheError):
         run()
     assert git(repo, "rev-parse", "HEAD") == head and not git(repo, "status", "--porcelain")
+
+
+@pytest.mark.parametrize("daily", ["laws"], indirect=True)
+def test_limit_without_a_response_covers_all_laws_of_a_run(daily):
+    """Each law has its own preparation, and the limit is for the run."""
+    corpus, repo, cache, source, run = daily
+    limit = attachments.MAX_NO_RESPONSE
+    first = [str(number) for number in range(2001, 2000 + limit)]
+    second = [str(number) for number in range(3001, 3001 + limit)]
+    (cache / "detail/501.xml").write_bytes(law("000001", "가법", "501", "20200101", "20200201", "본문", first))
+    (cache / "detail/601.xml").write_bytes(law("000002", "나법", "601", "20200115", "20200301", "본문", second))
+    source["reasons"].update(dict.fromkeys(first + second, "network_error"))
+    head = git(repo, "rev-parse", "HEAD")
+    with pytest.raises(attachments.AttachmentPending):
+        run()
+    assert source["requests"] == first + second[:1]
+    assert git(repo, "rev-parse", "HEAD") == head

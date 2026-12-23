@@ -96,9 +96,37 @@ def test_explicit_retry_keeps_a_transient_failure_final(attachment_store, prepar
 def test_many_attachments_without_a_response_end_the_tries(attachment_store, preparation):
     keys = [str(number) for number in range(100, 100 + att.MAX_NO_RESPONSE + 5)]
     preparation.results.update(dict.fromkeys(keys, "network_error"))
-    with pytest.raises(att.AttachmentPending) as error:
+    with pytest.raises(att.AttachmentPending, match=f"{att.MAX_NO_RESPONSE} attachments"):
         att.prepare_attachments(_key_corpus(*keys), ["1"], att.PreparationOptions())
-    assert len(preparation.calls) == error.value.no_response == att.MAX_NO_RESPONSE
+    assert len(preparation.calls) == att.MAX_NO_RESPONSE
+
+
+def test_final_failures_without_a_response_also_count_for_the_limit(attachment_store, preparation):
+    """The limit counts the tries of this run. The records of earlier runs send no request."""
+    old = [str(number) for number in range(100, 100 + att.MAX_NO_RESPONSE)]
+    preparation.results.update(dict.fromkeys(old, "network_error"))
+    options = att.PreparationOptions()
+    with pytest.raises(att.AttachmentPending):
+        att.prepare_attachments(_key_corpus(*old), ["1"], options)
+    preparation.now = "2026-12-04T00:00:00Z"
+    preparation.calls.clear()
+    with pytest.raises(att.AttachmentPending, match="0 attachments are pending"):
+        att.prepare_attachments(_key_corpus(*old, "7"), ["1"], options)
+    assert preparation.calls == [f"fetch {key}" for key in old] and att.rendering_root() is None
+    preparation.calls.clear()
+    assert att.prepare_attachments(_key_corpus(*old, "7"), ["1"], options) == {"수집실패:network_error": len(old)}
+    assert preparation.calls == ["fetch 7", "convert"]
+
+
+def test_final_failures_up_to_the_limit_do_not_stop_a_complete_preparation(attachment_store, preparation):
+    keys = [str(number) for number in range(100, 100 + att.MAX_NO_RESPONSE)]
+    attachment_store.converted("999", "본문\n")
+    for key in keys:
+        attachment_store.record(key, "fetch_pending.json",
+                                {"schema": 1, "first_failed_at": "2026-11-01T00:00:00Z", "reason": "network_error"})
+    preparation.results.update(dict.fromkeys(keys, "network_error"))
+    assert att.prepare_attachments(_key_corpus(*keys, "999"), ["1"], att.PreparationOptions()) == {
+        "수집실패:network_error": len(keys)}
 
 
 @pytest.mark.parametrize("reason", ["http_503", "http_429", "truncated"])
