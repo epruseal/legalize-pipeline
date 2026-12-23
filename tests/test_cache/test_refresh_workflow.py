@@ -21,6 +21,8 @@ def test_admrule_refresh_uses_published_history():
     checkout = next(step['with'] for step in steps
                     if step.get('with', {}).get('repository') == 'legalize-kr/admrule-kr')
     assert checkout['fetch-depth'] == '0'
+    # The comparison with the published documents reads old blobs, so the checkout must be complete (#156).
+    assert 'filter' not in checkout
     fetch = next(step for step in steps if step.get('id') == 'fetch_admrules')
     assert f'--published-repo "$GITHUB_WORKSPACE/{checkout["path"]}"' in fetch['run']
 

@@ -198,10 +198,9 @@ def update(
     from core.recovery import pending
     pending(KR_DIR.parent)
     if not LAW_API_KEY:
+        # Stop before main() writes metadata.json (#143).
         logger.error("No API key (LAW_OC) configured. Cannot update.")
-        if not dry_run:
-            require_resolved(KR_DIR.parent)
-        return 0
+        raise SystemExit(1)
 
     reset_path_registry()
     if not dry_run:
