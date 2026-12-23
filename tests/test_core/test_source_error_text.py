@@ -127,6 +127,12 @@ def test_unexpected_precedent_response_hides_the_key(source, caplog, call, body,
     assert "Failed prec_id 123" in caplog.text and "synthetic" not in caplog.text and "other-value" not in caplog.text
 
 
+def test_wrong_precedent_serial_hides_the_key(source):
+    source.body["text"] = f"<PrecService><판례정보일련번호>?OC=other-value {KEY}</판례정보일련번호></PrecService>"
+    with pytest.raises(RuntimeError, match=r"ID=123 returned invalid 판례정보일련번호=\?OC=\*\*\* \*\*\*$"):
+        precedents.api_client.get_precedent_detail("123")
+
+
 def test_wrong_admrule_serial_hides_the_key(source, monkeypatch):
     monkeypatch.setattr(admrules.cache, "LAW_API_KEY", KEY, raising=False)
     source.body["text"] = f"<AdmRulService><ID>?OC=other-value {KEY}</ID></AdmRulService>"
