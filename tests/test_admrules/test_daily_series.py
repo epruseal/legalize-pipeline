@@ -404,6 +404,8 @@ STOPS = {
     "빠진 판의 상세에 상태가 둘": (dict(a=rev(state="past", wrong="two")), "Invalid source detail", dict(a=A), dict(a=PATH)),
     "정정할 상세의 상태를 모름": (dict(a=rev(name="{} 정정", wrong="status")), "Invalid source detail", dict(a=A), dict(a=PATH)),
     "게시한 판의 상세가 폐지로 바뀜": (dict(a=rev(state="past", repeal=True)), "current identity set differs", dict(a=A), dict(a=PATH)),
+    "새 판은 비현행이고 문서의 판은 현행": (dict(a=rev(state="hidden"), b=rev(day=1, state="past")), "current identity set differs",
+                          dict(a=PAST, b=rev(day=1)), dict(b=PATH)),
     "무결과인데 연혁 목록에 있음": ({}, "Missing live details", dict(a=A), dict(a=PATH)),
 }
 
@@ -505,6 +507,19 @@ def test_limit_counts_a_rule_with_an_older_repeal(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="left the current list: count=1 limit=1"):
         world.run()
     assert world.calls == []
+
+
+def test_limit_does_not_count_an_old_repeal_that_is_now_in_force(tmp_path, monkeypatch):
+    """The list of the window no longer has the repeal, but history has it."""
+    old = repealed(-20, effective=1)
+    world = World(tmp_path, monkeypatch, {"규정": {0: dict(a=A, r=old), 1: dict(a=PAST, r=old)}, "기준": {}})
+    world.publish_first_day()
+    world.run()
+    assert len(world.documents()) == 2
+    world.day = 1
+    monkeypatch.setattr(snapshot, "ABSENT_RULE_LIMIT", 1)
+    assert [subject for subject, _, _ in world.run()] == [TREE]
+    assert world.documents().keys() == {world.serials["기준", "a"]}
 
 
 @pytest.mark.parametrize("later", [repealed(1, effective=5), rev(day=1, effective=3, state="lost", repeal=True)], ids=["postponed", "lost"])
