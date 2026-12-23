@@ -29,7 +29,7 @@ _EMPTY_HISTORY_RETRIES = min(MAX_RETRIES, 3)
 
 
 class MissingLawIdError(RuntimeError):
-    """The source returned a detail without a 법령ID, such as an error page (#205)."""
+    """The source returned XML without a 법령ID, such as a notice (#205). make_request refuses an HTML page."""
 
 
 class NoResultError(MissingLawIdError):

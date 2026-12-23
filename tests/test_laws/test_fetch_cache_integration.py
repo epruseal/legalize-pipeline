@@ -245,9 +245,9 @@ def test_fetch_detail_task_counts_an_answer_without_a_law(monkeypatch, known):
     """The answer is not a fetched detail (#205). The allowlist can accept it."""
     from core.counter import Counter
 
-    entry = {"law_name": "깨진법", "reason": "upstream_error_page", "expected_error": "has no 법령ID"}
+    entry = {"law_name": "깨진법", "reason": "upstream_no_law_id", "expected_error": "has no 법령ID"}
     monkeypatch.setattr(detail_failure_allowlist, "active_entry", lambda mst, **kwargs: entry if known else None)
-    responses_lib.add(responses_lib.GET, f"{LAW_API_BASE}/lawService.do", body=b"<html/>", status=200)
+    responses_lib.add(responses_lib.GET, f"{LAW_API_BASE}/lawService.do", body=b"<Law>temporary message</Law>", status=200)
     counter = Counter()
     fetch_cache._fetch_detail_task("123", "", counter)
     assert counter.snapshot() == (0, 0, 0 if known else 1)

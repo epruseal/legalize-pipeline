@@ -17,8 +17,7 @@ from laws import import_laws, update as update_mod
 from laws import converter
 
 DETAIL_XML = (Path(__file__).parents[1] / "fixtures/detail_response.xml").read_bytes()
-ERROR_PAGE = """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Error</title>
-<script type="text/javascript">alert("XML 파싱중 오류 발생"); history.back();</script></head><body></body></html>""".encode()
+NO_LAW = b"<Law>temporary message</Law>"  # make_request already refuses an HTML page.
 RECENT = (date.today() - timedelta(days=3)).strftime("%Y%m%d")
 
 
@@ -331,7 +330,7 @@ def test_version_that_upstream_does_not_have(repo, upstream, caplog, answer, exp
 
 @pytest.mark.parametrize("prepare", [False, True])
 def test_answer_without_a_law_is_requested_again(repo, upstream, monkeypatch, prepare):
-    """An error page that the version check of the search window gets must not hold the law on later days (#205)."""
+    """A notice that the version check of the search window gets must not hold the law on later days (#205)."""
     prepared = []
     monkeypatch.setattr(update_mod, "configure_preparation_rendering", lambda **kwargs: None)
     monkeypatch.setattr(update_mod, "prepare_attachments", lambda corpus, ids, *args: prepared.extend(ids) or {})
@@ -340,7 +339,7 @@ def test_answer_without_a_law_is_requested_again(repo, upstream, monkeypatch, pr
     upstream.add("200", "20240601")
     upstream.add("300", RECENT, current=True)
     upstream.add("700", RECENT, name="새법", identity="009999", current=True)
-    upstream.answers["200"] = ERROR_PAGE
+    upstream.answers["200"] = NO_LAW
     publish(repo, upstream, "100")
     assert run(**options) == 1
     assert commits(repo) == ["100", "700"] and cache.get_detail("200") is None
@@ -360,7 +359,7 @@ def test_answer_without_a_law_on_a_day_with_a_hold(repo, upstream):
     publish(repo, upstream, "100")
     publish(repo, upstream, "700")
     upstream.broken.add("200")
-    upstream.answers["710"] = ERROR_PAGE
+    upstream.answers["710"] = NO_LAW
     assert run() == 0
     assert cache.get_detail("710") is None
 

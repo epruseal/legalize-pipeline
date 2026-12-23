@@ -95,9 +95,9 @@ def test_get_law_detail_api_error():
 
 @responses_lib.activate
 @pytest.mark.parametrize("body, error", [
-    ("<html><head><title>Error</title></head><body/></html>", api_client.MissingLawIdError),
-    ("<법령><기본정보><법령ID> </법령ID><법령명_한글>민법</법령명_한글></기본정보></법령>", api_client.MissingLawIdError),
-    ("<Law>일치하는 법령이 없습니다.  법령명을 확인하여 주십시오.</Law>", api_client.NoResultError),
+    ("<Law>temporary message</Law>", "MissingLawIdError"),
+    ("<법령><기본정보><법령ID> </법령ID><법령명_한글>민법</법령명_한글></기본정보></법령>", "MissingLawIdError"),
+    ("<Law>일치하는 법령이 없습니다.  법령명을 확인하여 주십시오.</Law>", "NoResultError"),
 ])
 @pytest.mark.parametrize("write_cache", [True, False])
 def test_get_law_detail_without_law_id(body, error, write_cache):
@@ -105,7 +105,7 @@ def test_get_law_detail_without_law_id(body, error, write_cache):
     responses_lib.add(responses_lib.GET, f"{LAW_API_BASE}/lawService.do", body=body.encode(), status=200)
     with pytest.raises(api_client.MissingLawIdError) as raised:
         api_client.get_law_detail("253527", write_cache=write_cache)
-    assert type(raised.value) is error and "253527" in str(raised.value)
+    assert type(raised.value).__name__ == error and "253527" in str(raised.value)
     assert law_cache.get_detail("253527") is None
     law_cache.put_detail("253527", body.encode())
     assert api_client.get_law_detail("253527")["metadata"]["법령ID"].strip() == ""
