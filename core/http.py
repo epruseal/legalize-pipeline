@@ -164,11 +164,16 @@ def make_request(
     max_retries: int = 3,
     backoff_base: float = 2.0,
     non_retry_statuses: Collection[int] = (),
+    non_retry_error: Callable[[requests.RequestException], bool] | None = None,
     on_attempt: Callable[[], None] | None = None,
     charge_daily: Callable[[], None] | None = None,
     timeout: float = 30,
 ) -> requests.Response:
-    """Make a throttled HTTP GET with retry and exponential backoff."""
+    """Make a throttled HTTP GET with retry and exponential backoff.
+
+    ``non_retry_error`` gets each request error and returns True to stop the retries. The error
+    messages do not hold the key. The request and response objects of the error still hold it.
+    """
     params["OC"] = api_key
 
     for attempt in range(max_retries + 1):
@@ -209,7 +214,7 @@ def make_request(
         except requests.RequestException as e:
             _redact_exception(e, api_key)
             status = e.response.status_code if e.response is not None else None
-            if status in non_retry_statuses:
+            if status in non_retry_statuses or (non_retry_error is not None and non_retry_error(e)):
                 raise
             if attempt == max_retries:
                 raise

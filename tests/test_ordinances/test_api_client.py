@@ -119,7 +119,7 @@ def test_search_ordinances_stops_after_malformed_xml_retries(monkeypatch):
 def test_get_ordinance_detail_fetches_and_caches(monkeypatch):
     calls = []
 
-    def fake_request(url, params, *, on_attempt=None, timeout=30, non_retry_statuses=()):
+    def fake_request(url, params, *, on_attempt=None, timeout=30, non_retry_statuses=(), **kwargs):
         assert on_attempt is None
         assert timeout == 120
         assert non_retry_statuses == {404}
@@ -146,7 +146,7 @@ def test_get_ordinance_detail_fetches_and_caches(monkeypatch):
 def test_get_ordinance_detail_prefers_mst_when_available(monkeypatch):
     calls = []
 
-    def fake_request(url, params, *, on_attempt=None, timeout=30, non_retry_statuses=()):
+    def fake_request(url, params, *, on_attempt=None, timeout=30, non_retry_statuses=(), **kwargs):
         assert on_attempt is None
         assert timeout == 120
         assert non_retry_statuses == {404}
