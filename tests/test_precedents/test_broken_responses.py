@@ -213,9 +213,10 @@ def test_the_cache_collection_counts_the_list_and_each_detail(cli):
 
 
 @pytest.mark.parametrize("command", ["update", "fetch_cache"])
-def test_a_smaller_total_on_a_later_page_makes_the_list_incomplete(cli, cache_dir, command):
+@pytest.mark.parametrize("total", [0, 100])
+def test_a_smaller_total_on_a_later_page_makes_the_list_incomplete(cli, cache_dir, command, total):
     serials = [str(number) for number in range(1, 101)]
-    assert cli(command, [FULL_PAGE, _page(0)], {serial: _detail(serial) for serial in serials})[0] == 1
+    assert cli(command, [FULL_PAGE, _page(total)], {serial: _detail(serial) for serial in serials})[0] == 1
     assert prec_cache.get_detail("100") is not None and not (cache_dir / "precedent_ids.json").exists()
 
 
