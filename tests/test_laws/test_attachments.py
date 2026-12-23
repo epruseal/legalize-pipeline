@@ -243,9 +243,10 @@ def test_damaged_cache_stops_import_law_with_history(tmp_path, monkeypatch, atta
     assert not (tmp_path / "repo").exists()
 
 
-def test_update_tries_every_law_after_a_transient_failure(tmp_path, monkeypatch, sample_law_detail):
+def test_update_tries_every_law_after_a_transient_failure(tmp_path, monkeypatch, sample_law_detail, caplog):
     import laws.update as update_mod
 
+    caplog.set_level("INFO")
     commit, cursor, prepared = MagicMock(return_value=True), MagicMock(), []
     monkeypatch.setattr(update_mod, "KR_DIR", tmp_path / "kr")
     monkeypatch.setattr(update_mod, "LAW_API_KEY", "test-key")
@@ -265,8 +266,10 @@ def test_update_tries_every_law_after_a_transient_failure(tmp_path, monkeypatch,
         return {"링크오류": 1}
 
     monkeypatch.setattr(update_mod, "prepare_attachments", prepare)
-    with pytest.raises(attachments.AttachmentPending, match="pending 32"):
+    with pytest.raises(attachments.AttachmentPending, match="2 documents have pending"):
         update_mod.update(augment_history=False, attachment_preparation=attachments.PreparationOptions())
     assert prepared == ["31", "32", "33"]
+    # The first law is published, so the log keeps its failures.
+    assert "laws attachment failures in the selected documents: 1 (링크오류=1), without a link: 0" in caplog.messages
     assert commit.call_count == 1  # The law before the pending one stays published.
     cursor.assert_not_called()

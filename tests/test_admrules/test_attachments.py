@@ -178,6 +178,16 @@ def test_fetch_cache_published_repo_uses_run_mode(published, monkeypatch, flag, 
     assert snapshot.load_current_snapshot()["refreshed_details"] == refetched
 
 
+def test_source_link_without_a_name_is_prepared(tmp_path, monkeypatch, attachment_store):
+    # The document shows this link, so the preparation must fetch it.
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("9", ATTACHMENT_ONLY.replace("<첨부파일명>원문.pdf</첨부파일명>", "").encode("utf-8"))
+    monkeypatch.setattr(attachments.Fetcher, "download", lambda *args: attachments.FetchResult("failed", 1, reason="http_404"))
+    failures = attachments.prepare_attachments(admrule_attachments.CORPUS, ["9"], attachments.PreparationOptions())
+    assert failures == {"수집실패:http_404": 1}
+    assert "미수집" not in xml_to_markdown(cache.get_detail("9"))
+
+
 def test_command_includes_retired_serials_and_source_attachments(tmp_path, monkeypatch, attachment_store, capsys):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     cache.put_detail("1", XML.encode("utf-8"))

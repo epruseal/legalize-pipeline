@@ -76,7 +76,32 @@ def test_automatic_preparation(state, calls, failures, attachment_store, prepara
     assert att.rendering_root() == store.root
 
 
-@pytest.mark.parametrize("state", ["damaged", "missing", "damaged_pending", "no_kordoc", "kordoc_start", "source_changed"])
+@pytest.mark.parametrize("result", [None, "http_404", "http_500"])
+def test_damaged_pending_record_stops_before_the_request(result, attachment_store, preparation):
+    path = attachment_store.record("7", "fetch_pending.json", {"schema": 1, "first_failed_at": "yesterday", "reason": "http_500"})
+    preparation.results["7"] = result
+    with pytest.raises(att.AttachmentCacheError, match="first_failed_at"):
+        att.prepare_attachments(_key_corpus("7"), ["1"], att.PreparationOptions())
+    assert preparation.calls == [] and path.exists()
+
+
+def test_explicit_retry_keeps_a_transient_failure_final(attachment_store, preparation):
+    attachment_store.fetch_failed("7", "http_404", 404)
+    preparation.results["7"] = "http_503"
+    options = att.PreparationOptions(retry_failed=True)
+    assert att.prepare_attachments(_key_corpus("7"), ["1"], options) == {"수집실패:http_503": 1}
+    assert not (attachment_store.dir("7") / "fetch_pending.json").exists()
+
+
+def test_many_pending_attachments_end_the_tries(attachment_store, preparation):
+    keys = [str(number) for number in range(100, 100 + att.MAX_PENDING + 5)]
+    preparation.results.update(dict.fromkeys(keys, "network_error"))
+    with pytest.raises(att.AttachmentPending, match=f"{att.MAX_PENDING} attachments"):
+        att.prepare_attachments(_key_corpus(*keys), ["1"], att.PreparationOptions())
+    assert len(preparation.calls) == att.MAX_PENDING
+
+
+@pytest.mark.parametrize("state", ["damaged", "missing", "no_kordoc", "kordoc_start", "source_changed"])
 def test_automatic_preparation_stops(state, attachment_store, preparation, monkeypatch):
     store = attachment_store
     corpus = _key_corpus("7")
@@ -85,9 +110,6 @@ def test_automatic_preparation_stops(state, attachment_store, preparation, monke
         store.write("7", "converted.md", "broken")
     elif state == "missing":
         corpus.attachments_for = lambda _: None
-    elif state == "damaged_pending":
-        store.record("7", "fetch_pending.json", {"schema": 1, "first_failed_at": "yesterday", "reason": "http_500"})
-        preparation.results["7"] = "http_500"
     elif state == "no_kordoc":
         monkeypatch.setattr(att, "kordoc_version", lambda executable: None)
     elif state == "kordoc_start":
@@ -109,7 +131,10 @@ def test_recorded_failures_do_not_stop_the_other_attachments(attachment_store, p
     assert (attachment_store.dir("9") / "converted.md").exists()
     caplog.set_level("INFO")
     att.log_attachment_failures(_key_corpus(), failures)
-    assert caplog.messages == ["test attachment failures in the selected documents: 2 (수집실패:html_error=1, 수집실패:http_404=1)"]
+    assert caplog.messages == ["test attachment failures in the selected documents: 2 (수집실패:html_error=1, 수집실패:http_404=1), without a link: 0"]
+    caplog.clear()
+    att.log_attachment_failures(_key_corpus(), collections.Counter({"링크없음": 3}))
+    assert caplog.messages == ["test attachment failures in the selected documents: 0 (none), without a link: 3"]
 
 
 @pytest.mark.parametrize("reason", ["network_error", "truncated", "http_429", "http_500", "http_503"])

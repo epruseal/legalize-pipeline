@@ -15,7 +15,7 @@ import logging
 from collections import Counter
 from datetime import datetime, timedelta
 
-from core.attachments import AttachmentCacheError, AttachmentPending, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
+from core.attachments import MAX_PENDING, AttachmentCacheError, AttachmentPending, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from .api_client import get_law_detail, get_law_history, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
@@ -319,7 +319,7 @@ def update(
 
     committed = 0
     attachment_failures: Counter = Counter()
-    attachment_pending: AttachmentPending | None = None
+    pending_documents = 0
     errors = 0
     preview_owners = {}
     selected_candidates = False
@@ -357,9 +357,11 @@ def update(
             if attachment_preparation is not None and not dry_run:
                 try:
                     attachment_failures.update(prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation))
-                except AttachmentPending as exc:
-                    attachment_pending = attachment_pending or exc
-                if attachment_pending is not None:
+                except AttachmentPending:
+                    pending_documents += 1
+                    if pending_documents == MAX_PENDING:
+                        break
+                if pending_documents:
                     # Publish nothing more. Only try the other attachments, so that one waiting period covers all.
                     continue
                 complete, content = prepare_revision(mst, meta, file_path, True, lambda: law_to_markdown(detail))
@@ -451,14 +453,15 @@ def update(
             if i % 50 == 0:
                 logger.info(f"Progress: {i}/{len(new_laws)} (committed={committed}, errors={errors})")
 
-    if attachment_pending is not None:
-        raise attachment_pending
+    if attachment_preparation is not None and not dry_run:
+        # Documents published before a pending one also need this line.
+        log_attachment_failures(ATTACHMENT_CORPUS, attachment_failures)
+    if pending_documents:
+        raise AttachmentPending(f"laws: {pending_documents} documents have pending attachments. The next run tries again.")
     if not dry_run and selected_candidates:
         set_last_update(format_date(today))
 
     logger.info(f"Update done: committed={committed}, errors={errors}")
-    if attachment_preparation is not None and not dry_run:
-        log_attachment_failures(ATTACHMENT_CORPUS, attachment_failures)
     if not dry_run:
         require_resolved(KR_DIR.parent, committed=committed)
     return committed

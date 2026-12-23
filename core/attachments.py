@@ -49,6 +49,8 @@ DEFAULT_DELAY = 1.0
 DEFAULT_CONVERT_TIMEOUT = 120.0
 # After this period, preparation records a transient fetch failure as a final failure.
 PENDING_PERIOD = timedelta(days=3)
+# After this number of pending attachments, the source is probably not available. A run stops its tries.
+MAX_PENDING = 10
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # The spec fixes no socket timeout. A hung socket becomes a network error.
 REQUEST_TIMEOUT = (30, 120)
@@ -674,6 +676,8 @@ def fetch_key(fetcher: Fetcher, root: Path, key: str, *, retry_failed: bool = Fa
                 return "skipped"
             if meta["status"] == "failed" and not retry_failed:
                 return "skipped"
+        # Read this record before the request. A damaged record must stop the run for every result.
+        pending = read_pending(directory) if defer_transient and meta is None else None
         url = download_url(key)
         result = fetcher.download(url)
         record = {"schema": SCHEMA, "key": key, "url": url, "status": result.status,
@@ -686,7 +690,6 @@ def fetch_key(fetcher: Fetcher, root: Path, key: str, *, retry_failed: bool = Fa
             _remove(directory / "fetch_pending.json")
             return "fetched"
         if defer_transient and meta is None and is_transient_fetch_reason(result.reason):
-            pending = read_pending(directory)
             # min() ignores a first failure in the future, which a wrong clock can leave.
             first = min(pending["first_failed_at"], record["fetched_at"]) if pending else record["fetched_at"]
             if _parse_time(record["fetched_at"]) - _parse_time(first) < PENDING_PERIOD:
@@ -1237,10 +1240,14 @@ def prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOpti
 
 
 def log_attachment_failures(corpus: Corpus, failures: Counter) -> None:
-    """Write one summary line at the end of an update."""
-    details = ", ".join(f"{label}={count}" for label, count in sorted(failures.items()))
-    logger.info("%s attachment failures in the selected documents: %d (%s)",
-                corpus.name, sum(failures.values()), details or "none")
+    """Write one summary line at the end of an update.
+
+    A document does not show an attachment without a link, so the line counts it apart from the failures.
+    """
+    shown = {label: count for label, count in sorted(failures.items()) if label != "링크없음"}
+    details = ", ".join(f"{label}={count}" for label, count in shown.items())
+    logger.info("%s attachment failures in the selected documents: %d (%s), without a link: %d",
+                corpus.name, sum(shown.values()), details or "none", failures.get("링크없음", 0))
 
 
 def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOptions) -> Counter:
@@ -1273,6 +1280,8 @@ def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOpt
                 logger.error("%s attachment %s of document %s is pending: %s since %s",
                              corpus.name, key, document_id, record["reason"], record["first_failed_at"])
                 pending += 1
+                if pending == MAX_PENDING:
+                    break
                 continue
             counts: Counter = Counter()
             _count_status(directory, key, counts, Counter())

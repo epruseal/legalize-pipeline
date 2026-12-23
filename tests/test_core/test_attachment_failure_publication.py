@@ -1,7 +1,9 @@
 """The daily updates publish documents that have recorded attachment failures (#188)."""
 
 import json
+import socket
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,6 +32,8 @@ def ordinance(serial, name, keys):
 def daily(request, tmp_path, monkeypatch, attachment_store):
     """One update command over two documents: one with failing attachments, one without."""
     corpus = request.param
+    monkeypatch.setattr(socket, "create_connection", lambda *args, **kwargs: pytest.fail("network"))
+    monkeypatch.setattr(socket.socket, "connect", lambda *args: pytest.fail("network"))
     monkeypatch.setattr(attachments, "DEFAULT_DELAY", 0)
     repo, cache = tmp_path / "repo", tmp_path / "cache"
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
@@ -50,17 +54,23 @@ def daily(request, tmp_path, monkeypatch, attachment_store):
         def run():
             return update.update(augment_history=False, attachment_preparation=options)
     elif corpus == "admrules":
+        from admrules import api_client
         from admrules import cache as storage
         from admrules import update
+        details = {}
         monkeypatch.setattr(storage, "CACHE_DIR", cache)
-        (cache / "501.xml").write_bytes(rule("R1", "501", "가 지침", "20200101", "20200201", "본문", KEYS))
-        (cache / "601.xml").write_bytes(rule("R2", "601", "나 지침", "20200115", "20200301", "본문", [GOOD]))
-        rows = [{"행정규칙일련번호": "501"}, {"행정규칙일련번호": "601"}]
+        monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=details[params["ID"]]))
+        details["501"] = rule("R1", "501", "가 지침", "20200101", "20200201", "본문", KEYS)
+        details["601"] = rule("R2", "601", "나 지침", "20200115", "20200301", "본문", [GOOD])
+        for serial, raw in details.items():
+            (cache / f"{serial}.xml").write_bytes(raw)
+        rows = [{"행정규칙ID": identity, "행정규칙일련번호": serial, "현행연혁구분": "현행", "제개정구분명": "일부개정"}
+                for identity, serial in (("R1", "501"), ("R2", "601"))]
         monkeypatch.setattr(update, "fetch_all_current", lambda **kw: rows)
         monkeypatch.setattr(update, "fetch_details", lambda *args, **kw: Counter())
 
         def run():
-            stats = update.run(repo=repo, limit=2, commit=True, attachment_preparation=options)
+            stats = update.run(repo=repo, commit=True, attachment_preparation=options)
             assert stats["errors"] == 0
             return stats["committed"]
     else:
@@ -115,7 +125,7 @@ def test_documents_with_recorded_failures_are_published(daily, caplog):
         assert text.count(state) == 1
     assert text.count("변환상태: 변환됨") == 2 and "미수집" not in text and "미변환" not in text
     assert (f"{corpus} attachment failures in the selected documents: 4 (링크오류=1, 변환실패:unsupported_format=1, "
-            "수집실패:html_error=1, 수집실패:http_404=1)") in caplog.messages
+            "수집실패:html_error=1, 수집실패:http_404=1), without a link: 0") in caplog.messages
     # The next run with the same cache sends no request and makes no commit.
     head = git(repo, "rev-parse", "HEAD")
     source["requests"].clear()
