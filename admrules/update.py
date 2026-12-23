@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
+from core.git_engine import require_own_repository
 from core.github_actions import report_partial_fetch
 from core.recovery import pending
 
@@ -139,6 +140,9 @@ def run(
     compiler_manifest: Path | None = None,
     compiler_attachments: str | None = None,
 ) -> dict[str, int]:
+    if commit:
+        # The full update imports into a candidate worktree, then moves the branch of this repository.
+        require_own_repository(repo)
     from core.compiler_handoff import require_compiler_handoff
     require_compiler_handoff(repo, "admrules", manifest=compiler_manifest, attachments=compiler_attachments,
                              full_commit=commit and limit is None and knd is None and not org,

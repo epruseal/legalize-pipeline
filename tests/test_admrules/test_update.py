@@ -2,6 +2,7 @@
 
 from admrules import update
 import pytest
+from tests.git_fault import new_repo
 
 
 def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
@@ -34,6 +35,7 @@ def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
 
 
 def test_run_fetches_then_imports(tmp_path, monkeypatch):
+    new_repo(tmp_path)
     class Counter:
         def snapshot(self):
             return (1, 2, 3)
@@ -66,6 +68,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
 
 
 def test_run_imports_only_uncommitted_current_serials(tmp_path, monkeypatch):
+    new_repo(tmp_path)
     class Counter:
         def snapshot(self):
             return (2, 0, 0)

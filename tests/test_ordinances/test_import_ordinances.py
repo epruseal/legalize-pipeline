@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from ordinances import import_ordinances
+from tests.git_fault import new_repo
 from .test_converter import SAMPLE_XML
 
 
@@ -23,6 +24,7 @@ def test_import_from_cache_writes_markdown(tmp_path, monkeypatch):
 
 
 def test_import_from_cache_skips_head_scan_when_no_serials_need_import(tmp_path, monkeypatch):
+    new_repo(tmp_path)
     monkeypatch.setattr(
         import_ordinances,
         "_current_paths_by_identity",
@@ -35,6 +37,7 @@ def test_import_from_cache_skips_head_scan_when_no_serials_need_import(tmp_path,
 
 
 def test_import_from_cache_commits_in_date_order(tmp_path, monkeypatch):
+    new_repo(tmp_path)
     old_xml = SAMPLE_XML.replace("<자치법규ID>2000111</자치법규ID>", "<자치법규ID>200</자치법규ID>").replace(
         "<자치법규일련번호>12345</자치법규일련번호>",
         "<자치법규일련번호>2000</자치법규일련번호>",
@@ -92,6 +95,7 @@ def test_import_from_cache_removes_stale_path_when_ordinance_name_changes(tmp_pa
 
 
 def test_import_from_cache_commits_stale_path_deletion(tmp_path, monkeypatch):
+    new_repo(tmp_path)
     old_xml = SAMPLE_XML.replace("서울특별시 테스트 조례", "이전 조례").replace(
         "<자치법규일련번호>12345</자치법규일련번호>",
         "<자치법규일련번호>1</자치법규일련번호>",
@@ -107,16 +111,14 @@ def test_import_from_cache_commits_stale_path_deletion(tmp_path, monkeypatch):
         "<공포일자>20240201</공포일자>",
     )
     details = {"1": old_xml.encode("utf-8"), "2": new_xml.encode("utf-8")}
-    commits = []
+    commits, commit = [], import_ordinances.commit_ordinance
     monkeypatch.setattr(import_ordinances.cache, "list_cached_ids", lambda: ["1", "2"])
     monkeypatch.setattr(import_ordinances.cache, "get_detail", lambda serial, **kwargs: details[serial])
     monkeypatch.setattr(
         import_ordinances,
         "commit_ordinance",
-        lambda repo, path, msg, date, ordinance_id, serial, **kwargs: commits.append(
-            (path, kwargs.get("stale_paths", []))
-        )
-        or True,
+        lambda repo, path, *args, **kwargs: commits.append((path, kwargs.get("stale_paths", [])))
+        or commit(repo, path, *args, **kwargs),
     )
 
     counters = import_ordinances.import_from_cache(tmp_path, commit=True)
@@ -161,6 +163,7 @@ def test_import_from_cache_deletes_repealed_ordinance_from_head(tmp_path, monkey
 
 
 def test_import_from_cache_commits_repeal_without_cached_predecessor(tmp_path, monkeypatch):
+    new_repo(tmp_path)
     repeal_xml = SAMPLE_XML.replace(
         "<제개정정보>일부개정</제개정정보>",
         "<제개정정보>폐지</제개정정보>",
@@ -326,7 +329,7 @@ def test_import_body_lifetimes_and_publication(tmp_path, monkeypatch):
         published.clear()
         Raw.peak = Markdown.peak = Source.peak = 0
         keys = [str(n) for n in range(1, size + 1)]
-        counters = import_ordinances.import_from_cache(tmp_path / str(size), commit=True, serials=keys[::-1])
+        counters = import_ordinances.import_from_cache(new_repo(tmp_path / str(size)), commit=True, serials=keys[::-1])
         assert counters == dict(written=size // 2, committed=size, deleted=0, skipped=0, errors=0)
         assert rendered == sorted(keys)
         assert published == keys
@@ -337,8 +340,7 @@ def test_import_body_lifetimes_and_publication(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("stage", ["write", "read", "source", "attachment"])
 def test_staging_failure_keeps_old_path(tmp_path, monkeypatch, stage):
-    repo = tmp_path / "repo"
-    repo.mkdir()
+    repo = new_repo(tmp_path / "repo")
     old = repo / "본문.md"
     original = "---\n자치법규ID: 2000111\n---\n기존".encode()
     old.write_bytes(original)
@@ -376,7 +378,7 @@ def test_staging_failure_keeps_old_path(tmp_path, monkeypatch, stage):
         import_ordinances.AttachmentCacheError if stage == "attachment" else OSError, match="staging"
     ):
         import_ordinances.import_from_cache(repo, serials=["1", "2"], commit=True)
-    assert list(repo.iterdir()) == [old]
+    assert sorted(repo.iterdir()) == [repo / ".git", old]
     assert old.read_bytes() == original
     assert list(tmp_path.iterdir()) == [repo]
 
@@ -426,7 +428,7 @@ def test_equal_priority_replacement_drops_previous_source(tmp_path, monkeypatch)
 
     monkeypatch.setattr(import_ordinances.cache, "get_detail", lambda key, **kw: next(records))
     monkeypatch.setattr(import_ordinances, "commit_ordinance_deletion", delete)
-    repo = tmp_path / "repo"
+    repo = new_repo(tmp_path / "repo")
     counts = import_ordinances.import_from_cache(repo, serials=["12345", "12345"], commit=True)
     assert counts["committed"] == 1
     meta = import_ordinances.parse_ordinance_xml(clean)["metadata"]

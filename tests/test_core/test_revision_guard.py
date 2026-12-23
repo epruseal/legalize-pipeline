@@ -9,7 +9,7 @@ import pytest
 
 from admrules import import_admrules
 from core import git_engine
-from core.publication import PublicationReadError, document_fields
+from core.publication import PublicationReadError, discard_state, document_fields, publication_state
 from core.revision_guard import RevisionGuard, lost_documents
 from ordinances import import_ordinances
 from tests.git_fault import git, new_repo, wrap_git
@@ -33,14 +33,15 @@ class Collector:
         self.module = {"ordinances": import_ordinances, "admrules": import_admrules}[corpus]
         self.corpus = corpus
         self.details: dict[str, bytes] = {}
-        monkeypatch.setattr(self.module.cache, "get_detail", lambda serial, **kwargs: self.details[serial])
+        self.cached: dict[str, bytes] = {}  # Details that are not in the input.
+        monkeypatch.setattr(self.module.cache, "get_detail",
+                            lambda serial, **kwargs: self.details.get(serial) or self.cached.get(serial))
 
-    def run(self, repo: Path, *revisions: tuple) -> dict:
+    def run(self, repo: Path, *revisions: tuple, commit: bool = True) -> dict:
         template = ORDINANCE if self.corpus == "ordinances" else ADMRULE
         self.details = {serial: template.format(id=identity, serial=serial, name=name, date=date, kind=kind).encode()
                         for identity, serial, name, date, kind in revisions}
-        return self.module.import_from_cache(repo, serials=list(self.details), commit=True)
-
+        return self.module.import_from_cache(repo, serials=list(self.details), commit=commit)
 
     def serials(self, repo: Path) -> set[str]:
         """Return the serial of each published revision."""
@@ -209,8 +210,8 @@ def test_later_revisions_continue_after_a_failed_revision(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("fail", [True, False], ids=["after-a-failed-rename", "without-a-failure"])
-def test_other_identity_takes_the_path_of_a_document(tmp_path, monkeypatch, fail):
-    """A partial rule import does not reserve the path of a document that is not in its input (#166)."""
+def test_later_rename_after_another_identity_with_the_same_name(tmp_path, monkeypatch, fail):
+    """The other identity gets a suffix (#166), and the rename deletes only the document of its own identity."""
     collector = Collector("admrules", monkeypatch)
     repo = seeded(collector, tmp_path / "repo", FIRST)
     other = ("2", "107", "대상", "20200701", "제정")
@@ -221,6 +222,7 @@ def test_other_identity_takes_the_path_of_a_document(tmp_path, monkeypatch, fail
     assert stopped or not fail
     assert (counters["errors"], counters["committed"]) == (int(fail), 2)
     assert sorted(collector.documents(repo).values()) == [("1", "108"), ("2", "107")]
+    assert names(repo) == ["대상_107", "새이름"]
 
 
 def test_rule_body_older_than_a_published_repeal_waits_for_recovery(tmp_path, monkeypatch):
@@ -231,6 +233,91 @@ def test_rule_body_older_than_a_published_repeal_waits_for_recovery(tmp_path, mo
     assert names(repo) == ["다른문서"]
     assert collector.run(repo, FIRST, OTHER, REPEAL, ("1", "102", "대상", "20200301", "폐지"), AGAIN)["committed"] == 2
     assert names(repo) == ["다른문서", "새이름"]
+
+
+@pytest.mark.parametrize("reread", [False, True], ids=["same-process", "new-process"])
+def test_rule_body_older_than_a_repeal_that_is_not_in_the_input_waits_for_recovery(tmp_path, monkeypatch, caplog, reread):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER, REPEAL)
+    if reread:
+        discard_state(repo)
+    counters = collector.run(repo, BODY)
+    assert (counters["committed"], counters["errors"], counters["recovery_pending"]) == (0, 0, 1)
+    assert "ID=1 has a newer repeal or document in HEAD" in caplog.text
+    assert names(repo) == ["다른문서"]
+    # A newer body of the same identity and an older body of another identity do not wait.
+    assert collector.run(repo, AGAIN, ("3", "104", "셋째", "20200301", "제정"))["committed"] == 2
+    assert names(repo) == ["다른문서", "새이름", "셋째"]
+
+
+def test_two_commits_of_one_repeal_give_the_newer_date(tmp_path):
+    """The order of the commits and the way of the read do not change the date."""
+    for days in (["2021-01-01", "2023-01-01"], ["2023-01-01", "2021-01-01"]):
+        repo = new_repo(tmp_path / days[0], commit="first")
+        state = publication_state(repo)
+        for day in days:
+            git_engine.commit_with_historical_date(repo, [], "고시: 대상 (3)\n\n행정규칙일련번호: 103\n행정규칙ID: 1\n제개정구분: 폐지", day, allow_empty=True)
+        assert publication_state(repo) is state
+        assert state.repeals == {"1": {"103": "2023-01-01"}}
+        discard_state(repo)
+        assert publication_state(repo).repeals == state.repeals
+
+
+def test_failed_rule_body_waits_for_recovery_after_the_next_repeal(tmp_path, monkeypatch):
+    """The body fails and the second repeal is published. The next input has only the body (#161)."""
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER, REPEAL)
+    body, repeal = ("1", "115", "새이름", "20210201", "일부개정"), ("1", "120", "대상", "20210301", "폐지")
+    with monkeypatch.context() as patch:
+        stop_once(patch, "commit", kill=False)
+        counters = collector.run(repo, body, repeal)
+    assert (counters["committed"], counters["errors"]) == (1, 1)
+    counters = collector.run(repo, body)
+    assert (counters["committed"], counters["recovery_pending"]) == (0, 1)
+    assert names(repo) == ["다른문서"]
+
+
+def test_rule_body_after_a_repeal_before_1970(tmp_path, monkeypatch):
+    """The commit of the repeal has 1970-01-01. The detail in the input or in the cache gives the order."""
+    collector = Collector("admrules", monkeypatch)
+    first, repeal = ("1", "101", "대상", "19600101", "제정"), ("1", "103", "대상", "19650101", "폐지")
+    repo = seeded(collector, tmp_path / "input", first, repeal)
+    assert collector.run(repo, repeal, ("1", "105", "대상", "19680101", "제정"))["committed"] == 1
+    repo = seeded(collector, tmp_path / "later", first, repeal)
+    assert collector.run(repo, ("1", "106", "대상", "19700102", "제정"))["committed"] == 1
+    # Without the detail of the repeal, the body waits. It does not bring back a deleted rule.
+    repo = seeded(collector, tmp_path / "unknown", first, repeal)
+    repeal_detail = collector.details["103"]
+    assert collector.run(repo, ("1", "105", "대상", "19680101", "제정"))["recovery_pending"] == 1
+    repo = seeded(collector, tmp_path / "cached", first, repeal)
+    collector.cached = {"103": repeal_detail}
+    assert collector.run(repo, ("1", "105", "대상", "19680101", "제정"))["committed"] == 1
+
+
+@pytest.mark.parametrize(("published", "corrected", "waits"), [
+    ("20210101", "20230101", True), ("20230101", "20210101", False), ("20210101", "", False), ("20230101", "", True),
+])
+def test_source_can_correct_the_date_of_a_published_repeal(tmp_path, monkeypatch, published, corrected, waits):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, ("1", "103", "대상", published, "폐지"))
+    collector.cached = {"103": ADMRULE.format(id="1", serial="103", name="대상", date=corrected, kind="폐지").encode()}
+    counters = collector.run(repo, ("1", "105", "대상", "20220101", "제정"))
+    assert (counters["committed"], counters.get("recovery_pending", 0)) == (int(not waits), int(waits))
+
+
+@pytest.mark.parametrize(("serial", "waits"), [("102", True), ("104", False)])
+def test_serial_gives_the_order_on_the_day_of_a_repeal(tmp_path, monkeypatch, serial, waits):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, REPEAL)
+    counters = collector.run(repo, ("1", serial, "대상", REPEAL[3], "제정"))
+    assert (counters["committed"], counters.get("recovery_pending", 0)) == (int(not waits), int(waits))
+
+
+def test_import_without_a_commit_does_not_use_the_order_check_of_a_repeal(tmp_path, monkeypatch):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, REPEAL)
+    counters = collector.run(repo, BODY, commit=False)
+    assert (counters["written"], counters.get("recovery_pending", 0)) == (1, 0)
 
 
 def test_rule_body_older_than_a_lost_document_waits_for_recovery(tmp_path, monkeypatch):
@@ -296,6 +383,28 @@ def test_failed_revision_keeps_the_changes_of_the_user(tmp_path, monkeypatch, co
             assert collector.run(repo, FIRST, revision)["errors"] == 1
         assert target.read_text() == text + "작업 트리의 변경\n"
         assert (git(repo, "ls-files", "-s"), git(repo, "status", "--porcelain")) == (index, status)
+
+
+def test_failure_after_a_commit_does_not_restore_an_old_staged_change(tmp_path, monkeypatch, collector):
+    """The first commit replaces the staged change of the user. The second revision fails."""
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
+    target = document(repo, "대상")
+    target.write_text(target.read_text() + "스테이지한 변경\n")
+    git(repo, "add", "-A")
+    real, commits = subprocess.run, []
+
+    def run(args, *rest, **kwargs):
+        if args[0] == "git" and "commit" in args:
+            commits.append(args)
+            if len(commits) == 2:
+                return subprocess.CompletedProcess(args, 128, *(("", "") if kwargs.get("text") else (b"", b"")))
+        return real(args, *rest, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", run)
+        counters = collector.run(repo, FIRST, OTHER, BODY, ("1", "111", "대상", "20200901", "일부개정"))
+    assert (counters["committed"], counters["errors"]) == (1, 1)
+    assert git(repo, "status", "--porcelain") == ""
 
 
 def test_interrupted_revision_is_put_back(tmp_path, monkeypatch, collector):
@@ -482,6 +591,18 @@ def test_repeal_keeps_a_document_that_the_index_lost(tmp_path, collector):
     absent = ("9", "106", "없는문서", "20210101", "폐지")
     assert collector.run(repo, FIRST, OTHER, absent)["committed"] == 1
     assert names(repo) == ["다른문서", "대상"]
+
+
+def test_revision_keeps_a_file_that_is_back_at_a_lost_path(tmp_path, collector):
+    repo = seeded(collector, tmp_path / "repo", FIRST, OTHER)
+    target = document(repo, "대상")
+    target.unlink()
+    guard = RevisionGuard(repo, collector.module._document_key, {}, commit=True)
+    assert set(guard.lost_owners().values()) == {"1"}
+    target.write_text("다른 문서")
+    with guard.revision("1", ("2021-01-01", 103)) as stale_paths:
+        assert stale_paths == []
+    assert target.read_text() == "다른 문서"
 
 
 def test_repeal_keeps_a_newer_lost_revision(tmp_path, collector):

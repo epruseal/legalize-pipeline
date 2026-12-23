@@ -2,6 +2,7 @@
 
 from admrules import import_admrules
 import pytest
+from tests.git_fault import new_repo
 
 
 def test_import_from_cache_writes_markdown(tmp_path, monkeypatch):
@@ -25,6 +26,7 @@ def test_import_from_cache_writes_markdown(tmp_path, monkeypatch):
 
 
 def test_import_from_cache_commits_in_date_order(tmp_path, monkeypatch):
+    new_repo(tmp_path)
     old_xml = """
     <AdmRulService>
       <행정규칙일련번호>200</행정규칙일련번호>
@@ -239,6 +241,7 @@ def test_history_replay_keeps_latest_non_current_publication(tmp_path, monkeypat
 
 
 def test_import_from_cache_commits_stale_path_deletion(tmp_path, monkeypatch):
+    new_repo(tmp_path)
     old_xml = """
     <AdmRulService>
       <행정규칙ID>123</행정규칙ID>
@@ -256,13 +259,14 @@ def test_import_from_cache_commits_stale_path_deletion(tmp_path, monkeypatch):
     )
     new_xml = new_xml.replace(b">111<", b">222<")
     details = {"111": old_xml, "222": new_xml}
-    commits = []
+    commits, commit = [], import_admrules.commit_admrule
     monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["111", "222"])
     monkeypatch.setattr(import_admrules.cache, "get_detail", lambda serial: details[serial])
     monkeypatch.setattr(
         import_admrules,
         "commit_admrule",
-        lambda repo, path, msg, date, serial, **kwargs: commits.append((path, kwargs.get("stale_paths", []))) or True,
+        lambda repo, path, *args, **kwargs: commits.append((path, kwargs.get("stale_paths", [])))
+        or commit(repo, path, *args, **kwargs),
     )
 
     counters = import_admrules.import_from_cache(tmp_path, commit=True)
@@ -275,6 +279,7 @@ def test_import_from_cache_commits_stale_path_deletion(tmp_path, monkeypatch):
 
 
 def test_import_from_cache_commits_repeal_deletion(tmp_path, monkeypatch):
+    new_repo(tmp_path)
     active_xml = """
     <AdmRulService>
       <행정규칙ID>92956</행정규칙ID>
@@ -302,11 +307,12 @@ def test_import_from_cache_commits_repeal_deletion(tmp_path, monkeypatch):
     deleted = []
     monkeypatch.setattr(import_admrules.cache, "list_cached_serials", lambda: ["222", "111"])
     monkeypatch.setattr(import_admrules.cache, "get_detail", lambda serial: details[serial])
-    monkeypatch.setattr(import_admrules, "commit_admrule", lambda *args, **kwargs: True)
+    delete = import_admrules.commit_admrule_deletion
     monkeypatch.setattr(
         import_admrules,
         "commit_admrule_deletion",
-        lambda repo, path, msg, date, serial, **kwargs: deleted.append((path, serial)) or True,
+        lambda repo, path, msg, date, serial, **kwargs: deleted.append((path, serial))
+        or delete(repo, path, msg, date, serial, **kwargs),
     )
 
     counters = import_admrules.import_from_cache(tmp_path, commit=True)
