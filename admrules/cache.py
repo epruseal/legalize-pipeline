@@ -4,8 +4,9 @@ import os
 from pathlib import Path
 
 from core.atomic_io import atomic_write_bytes
+from core.http import _redact_key
 
-from .config import ADMRULE_CACHE_DIR
+from .config import ADMRULE_CACHE_DIR, LAW_API_KEY
 
 CACHE_DIR = Path(os.environ["LEGALIZE_ADMRULE_CACHE_DIR"]) if os.environ.get("LEGALIZE_ADMRULE_CACHE_DIR") else ADMRULE_CACHE_DIR
 
@@ -27,7 +28,8 @@ def detail_serial(root, serial_no: str | None = None) -> str:
     values = {value for tag in ("행정규칙일련번호", "admrulSeq", "ID")
               for node in root.iter(tag) if (value := (node.text or "").strip())}
     if len(values) != 1 or (serial_no is not None and values != {str(serial_no)}):
-        raise RuntimeError(f"admrule detail serial mismatch: requested={serial_no} returned={sorted(values)}")
+        raise RuntimeError(_redact_key(
+            f"admrule detail serial mismatch: requested={serial_no} returned={sorted(values)}", LAW_API_KEY))
     return next(iter(values))
 
 

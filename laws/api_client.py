@@ -18,7 +18,7 @@ from .config import (
     REQUEST_DELAY_SECONDS,
 )
 from .history_allowlist import load_allowlist as load_empty_history_allowlist
-from core.http import make_request
+from core.http import _redact_key, make_request
 from core.throttle import Throttle
 from core.xml import parse_xml
 
@@ -32,7 +32,7 @@ def _raise_if_api_error(root: ElementTree.Element, context: str) -> None:
     result = root.findtext("result", "")
     if result and "실패" in result:
         message = root.findtext("msg", "")
-        raise RuntimeError(f"API error for {context}: {result} - {message}")
+        raise RuntimeError(_redact_key(f"API error for {context}: {result} - {message}", LAW_API_KEY))
 
 
 def _raise_if_html_api_error(text: str, context: str) -> None:
@@ -46,7 +46,7 @@ def _raise_if_html_api_error(text: str, context: str) -> None:
     message = ""
     if message_match:
         message = unescape(re.sub(r"<[^>]+>", "", message_match.group(1)).strip())
-    raise RuntimeError(f"API error for {context}: {result} - {message}")
+    raise RuntimeError(_redact_key(f"API error for {context}: {result} - {message}", LAW_API_KEY))
 
 # Restrict repair to references that contain CDATA and XML whitespace.
 _REF_NAME = "조문참고자료"
