@@ -29,6 +29,8 @@ class Upstream:
         self.broken = set()        # MSTs with a failed detail request
         self.answers = {}          # detail responses without a law, by MST
         self.lost_rows = set()     # MSTs that the version list omits
+        self.undated = set()       # MSTs without a date in the version list
+        self.listed_ids = {}       # a different 법령ID in the current list, by MST
         self.empty_lists = set()   # names with an empty version list
         self.damage = None         # change the rows and the total of one page of the current list
         self.requests = []
@@ -63,14 +65,14 @@ class Upstream:
         ET.SubElement(root, "page").text = str(page)
         for row in rows:
             law = ET.SubElement(root, "law")
-            for tag, text in [("법령일련번호", row.mst), ("법령명한글", row.name), ("법령ID", row.id),
-                              ("공포일자", row.day), ("공포번호", row.number), ("제개정구분명", "일부개정"),
+            for tag, text in [("법령일련번호", row.mst), ("법령명한글", row.name),
+                              ("법령ID", self.listed_ids.get(row.mst, row.id)), ("공포일자", row.day), ("공포번호", row.number), ("제개정구분명", "일부개정"),
                               ("법령상세링크", f"/DRF/lawService.do?OC=fixture-key&target=law&MST={row.mst}")]:
                 ET.SubElement(law, tag).text = text
         return SimpleNamespace(content=ET.tostring(root, encoding="utf-8"))
 
-    def detail(self, mst):
-        row = self.versions[mst]
+    def detail(self, mst, **changes):
+        row = SimpleNamespace(**{**vars(self.versions[mst]), **changes})
         tree = ET.fromstring(DETAIL_XML)
         for tag, text in [("공포일자", row.day), ("공포번호", row.number), ("법령명_한글", row.name), ("법령ID", row.id)]:
             tree.find(".//" + tag).text = text
@@ -82,8 +84,11 @@ class Upstream:
         rows = [row for row in self.versions.values() if row.name == query and row.mst not in self.lost_rows]
         return "<table>" + "".join(
             f'<tr><td>1</td><td><a href="?MST={row.mst}">{row.name}</a></td><td></td><td>일부개정</td><td>법률</td>'
-            f"<td>제 {row.number}호</td><td>{row.day[:4]}.{int(row.day[4:6])}.{int(row.day[6:])}</td><td>2026.1.1</td></tr>"
+            f"<td>제 {row.number}호</td><td>{self._dot_date(row)}</td><td>2026.1.1</td></tr>"
             for row in rows) + "</table>"
+
+    def _dot_date(self, row):
+        return "" if row.mst in self.undated else f"{row.day[:4]}.{int(row.day[4:6])}.{int(row.day[6:])}"
 
 
 @pytest.fixture
@@ -123,6 +128,12 @@ def publish(repo, upstream, mst):
     subprocess.run(["git", "-C", str(repo), "add", "kr"], check=True)
     message = import_laws.build_commit_msg(row.name, "법률", mst, detail["metadata"])
     subprocess.run(["git", "-C", str(repo), "commit", "-m", message], check=True, capture_output=True)
+    list_in_cache(upstream, mst)
+
+
+def list_in_cache(upstream, mst):
+    """Add a version to the cached list of its law."""
+    row = upstream.versions[mst]
     api_client.record_law_history(row.name, [{
         "법령일련번호": mst, "법령명한글": row.name, "제개정구분명": "일부개정", "법령구분": "법률",
         "공포번호": row.number, "공포일자": row.day, "시행일자": row.day}])
@@ -198,9 +209,7 @@ def test_unavailable_version_holds_the_law(repo, upstream, caplog, fault, day):
     if fault != "current_detail":
         # The cached list and detail make the current version a candidate of the cache backfill.
         api_client.get_law_detail("300")
-        api_client.record_law_history("민법", [{
-            "법령일련번호": "300", "법령명한글": "민법", "제개정구분명": "일부개정", "법령구분": "법률",
-            "공포번호": "300", "공포일자": day, "시행일자": day}])
+        list_in_cache(upstream, "300")
     if fault == "middle_detail":
         upstream.broken.add("200")
     elif fault == "current_detail":
@@ -229,15 +238,19 @@ def test_unavailable_version_holds_the_law(repo, upstream, caplog, fault, day):
 
 
 @pytest.mark.parametrize("days", [("20240601", "20250101"), (RECENT, RECENT)])
-def test_publication_failure_holds_newer_versions(repo, upstream, monkeypatch, days):
-    """A detail that fails after the comparison must not let the current version pass.
+@pytest.mark.parametrize("listed", [False, True])
+def test_publication_failure_holds_newer_versions(repo, upstream, monkeypatch, days, listed):
+    """A version that fails after the comparison must not let the current version pass.
 
     With the recent dates the refresh of the version list gives version 200, and its row has no 법령ID.
+    When the cached list already has the current version, its detail alone would start the cache backfill.
     """
     upstream.add("100", "20240101")
     upstream.add("200", days[0])
     upstream.add("300", days[1], current=True)
     publish(repo, upstream, "100")
+    if listed:
+        list_in_cache(upstream, "300")
     original = update_mod.get_law_detail
     monkeypatch.setattr(update_mod, "get_law_detail", lambda mst, **kwargs: (
         (_ for _ in ()).throw(RuntimeError("late failure")) if mst == "200" else original(mst, **kwargs)))
@@ -253,6 +266,25 @@ def test_publication_failure_holds_newer_versions(repo, upstream, monkeypatch, d
     monkeypatch.setattr(update_mod, "get_law_detail", original)
     assert run() == 2
     assert commits(repo) == ["100", "200", "300"]
+
+
+def test_publication_uses_the_compared_detail(repo, upstream, monkeypatch):
+    """Upstream can give a damaged answer after the comparison."""
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", "20250101", current=True)
+    publish(repo, upstream, "100")
+    original = current_list.compare
+
+    def compare(rows):
+        result = original(rows)
+        upstream.answers["200"] = b"<Law>temporary message</Law>"
+        return result
+
+    monkeypatch.setattr(current_list, "compare", compare)
+    assert run() == 2
+    assert commits(repo) == ["100", "200", "300"]
+    assert cache.get_detail("200") == upstream.detail("200")
 
 
 @pytest.mark.parametrize("known", ["200", "300"])
@@ -297,7 +329,7 @@ def test_empty_body_does_not_hold(repo, upstream, monkeypatch):
     assert commits(repo) == ["100", "300"]
 
 
-@pytest.mark.parametrize("state", ["listed", "broken_file"])
+@pytest.mark.parametrize("state", ["listed", "{", "[null]", '{"a": 1}', '[{"법령일련번호": "200"}]'])
 def test_cached_list_of_the_law(repo, upstream, state):
     """Use a cached version that the response omits. A damaged cache file holds only its law."""
     upstream.add("100", "20240101")
@@ -311,21 +343,41 @@ def test_cached_list_of_the_law(repo, upstream, state):
         assert update_mod.update(compare_current=True) == 3
         assert commits(repo) == ["100", "200", "700", "300"]
     else:
-        cache.history_path_for("민법").write_text("{", encoding="utf-8")
+        cache.history_path_for("민법").write_text(state, encoding="utf-8")
         assert update_mod.update(compare_current=True) == 1
         assert commits(repo) == ["100", "700"]
 
 
-def test_different_identity_in_the_detail_holds_the_law(repo, upstream, monkeypatch, caplog):
+def test_different_identity_in_the_detail_holds_the_law(repo, upstream, caplog):
+    """The cache backfill also gives version 300, and the publication uses the 법령ID of the detail."""
     upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
     upstream.add("300", "20250101", current=True)
+    upstream.listed_ids["300"] = "777777"
     publish(repo, upstream, "100")
-    original = current_list.search_laws
-    monkeypatch.setattr(current_list, "search_laws", lambda **kwargs: {
-        **(result := original(**kwargs)), "laws": [{**row, "법령ID": "777777"} for row in result["laws"]]})
+    api_client.get_law_detail("300")
+    list_in_cache(upstream, "300")
     assert run() == 0
     assert commits(repo) == ["100"]
-    assert "Hold law_id=777777" in caplog.text
+    assert "Unpublished current law MST=300 law_id=777777 민법: the detail of MST 300 has 법령ID 001234" in caplog.text
+    upstream.listed_ids.clear()
+    assert run() == 2
+    assert commits(repo) == ["100", "200", "300"]
+
+
+@pytest.mark.parametrize("fault", ["200", "300", "undated"])
+def test_missing_order_fields_on_the_same_day(repo, upstream, fault):
+    """Fill an empty number of the detail from the list, and an empty date of the list from the detail."""
+    upstream.add("100", "20241231")
+    upstream.add("200", "20250101", number="20")
+    upstream.add("300", "20250101", number="30", current=True)
+    if fault == "undated":
+        upstream.undated.add("200")
+    else:
+        upstream.answers[fault] = upstream.detail(fault, number="")
+    publish(repo, upstream, "100")
+    assert run() == 2
+    assert commits(repo) == ["100", "200", "300"]
 
 
 def test_rename_on_the_same_day_keeps_the_number_order(repo, upstream):
@@ -364,6 +416,23 @@ def test_renamed_law_uses_both_version_lists(repo, upstream):
     assert commits(repo) == ["100", "200", "300"]
     assert [entry["법령일련번호"] for entry in cache.get_history("옛이름법")] == ["100", "200"]
     assert [entry["법령일련번호"] for entry in cache.get_history("새이름법")] == ["300"]
+
+
+def test_renamed_version_clears_its_failure(repo, upstream, monkeypatch):
+    """The failure ledger must have the title of the version. A different title keeps the entry."""
+    upstream.add("100", "20240101", name="옛이름법")
+    upstream.add("200", "20240601", name="옛이름법")
+    upstream.add("300", "20250101", name="새이름법", current=True)
+    publish(repo, upstream, "100")
+    original = update_mod.get_law_detail
+    monkeypatch.setattr(update_mod, "get_law_detail", lambda mst, **kwargs: (
+        (_ for _ in ()).throw(RuntimeError("late failure")) if mst == "200" else original(mst, **kwargs)))
+    assert run() == 0
+    assert set(failures.get_failed_msts()) == {"200"}
+    monkeypatch.setattr(update_mod, "get_law_detail", original)
+    assert run() == 2
+    assert commits(repo) == ["100", "200", "300"]
+    assert not failures.get_failed_msts()
 
 
 def test_other_law_with_the_same_name_is_ignored(repo, upstream):

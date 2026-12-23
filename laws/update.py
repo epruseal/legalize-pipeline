@@ -187,10 +187,10 @@ def update(
     backfill_discovered_history: bool = True,
     backfill_missing_from_cache: bool = False,
     cache_backfill_recent_days: int = DEFAULT_RECENT_DAYS,
-    compare_current: bool = False,
     attachment_preparation: PreparationOptions | None = None,
     compiler_manifest=None,
     compiler_attachments: str | None = None,
+    compare_current: bool = False,
 ) -> int:
     """Query API for recently amended laws and import their latest versions."""
     from core.compiler_handoff import require_compiler_handoff
@@ -321,16 +321,17 @@ def update(
             list_error = exc
         else:
             seen_msts = {law.get("법령일련번호", "") for law in all_laws}
-            all_laws.extend(law for mst, law in comparison.candidates.items() if mst not in seen_msts)
+            all_laws.extend(version.row for mst, version in comparison.versions.items() if mst not in seen_msts)
     held = comparison.held if comparison else {}
-    # The other sources can give the same versions without a 법령ID, or with the title before a rename.
-    selected = comparison.candidates if comparison else {}
+    selected = comparison.versions if comparison else {}
 
     # Checkpoints are only a cursor for the search window. Commit existence
     # must come from Git so a freshly cloned/generated result repo converges
     # even if the local checkpoint is stale or ahead.
     def order(law: dict):
-        law = selected.get(law.get("법령일련번호", ""), law)
+        version = selected.get(law.get("법령일련번호", ""))
+        if version:
+            law = {**law, **version.sort_fields}
         return entry_sort_key(law.get("공포일자", ""), law.get("법령명한글", ""),
                               law.get("공포번호", ""), law.get("법령일련번호", ""))
 
@@ -347,18 +348,28 @@ def update(
         name = law.get("법령명한글", "")
 
         file_path = None
-        law_id = law.get("법령ID") or selected.get(mst, {}).get("법령ID", "")
+        version = selected.get(mst)
+        # A row of a version list from the other sources has no 법령ID.
+        law_id = version.row["법령ID"] if version else law.get("법령ID", "")
         try:
+            if version and law_id in held:
+                logger.warning("Hold MST=%s (%s): %s", mst, name, held[law_id])
+                continue
+            if version and not dry_run:
+                # Publish the detail that the comparison checked. A second request can give a different answer.
+                current_list.store_detail(mst, version.raw_xml)
             # A matching MST commit is immutable. Check before resolving paths or
             # rewriting Markdown so duplicate search results cannot leave dirty,
             # uncommitted files behind when commit_law's defensive dedup skips.
-            detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
+            detail = get_law_detail(mst, write_cache=False) if dry_run or held else get_law_detail(mst)
             meta = detail["metadata"]
             from .import_laws import _published_or_exact, finalize_revision, require_clean_documents
             law_type = meta.get("법령구분", "")
 
             fetched_name = meta.get("법령명한글", name)
             law_id = meta.get("법령ID", "")
+            if held and not dry_run and law_id not in held:
+                current_list.store_detail(mst, detail["raw_xml"])
             meta["제개정구분"] = law.get("제개정구분명", meta.get("제개정구분", ""))
             if not meta.get("공포번호"):
                 meta["공포번호"] = law.get("공포번호", "")
