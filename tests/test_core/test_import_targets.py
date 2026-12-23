@@ -283,6 +283,37 @@ def test_render_does_not_hide_a_rule_of_another_identity(tmp_path, monkeypatch):
     assert rules.run(repo, SAME_NAME, commit=False)["written"] == 1
     assert reported(rules.run(repo, SAME_NAME)) == 1
     assert list(rules.documents(repo).values()) == [("1", "101")]
+    git(repo, "checkout", "-q", "--", ".")
+    assert reported(rules.run(repo, SAME_NAME)) == 0
+    assert sorted(rules.documents(repo).values()) == [("1", "101"), ("3", "150")]
+
+
+@pytest.mark.parametrize("name", ["대상", "새이름"])
+@pytest.mark.parametrize("kind", ["일부개정", "폐지"])
+@pytest.mark.parametrize(("serial", "date"), [("105", "20200601"), ("130", "20220101")], ids=["past", "new"])
+def test_rule_behind_the_file_of_another_rule_waits(tmp_path, monkeypatch, serial, date, kind, name):
+    """A render put another rule at the path of the only document of the identity (#171)."""
+    rules = Collector("admrules", monkeypatch)
+    repo = seeded(rules, tmp_path / "repo", ("1", "110", "대상", "20210101", "제정"))
+    document(repo, "대상").unlink()
+    assert rules.run(repo, SAME_NAME, commit=False)["written"] == 1
+    tip = git(repo, "rev-parse", "HEAD")
+    for _ in range(2):
+        counters = rules.run(repo, ("1", serial, name, date, kind))
+        assert (counters["errors"], counters.get("recovery_pending", 0)) == (1, 0)
+    assert git(repo, "rev-parse", "HEAD") == tip and work_tree(repo) == ["대상"]
+    git(repo, "checkout", "-q", "--", ".")
+    assert reported(rules.run(repo, ("1", serial, name, date, kind))) == (serial == "105")
+    assert list(rules.documents(repo).values()) == ([("1", "110")] if serial == "105" else [("1", "130")] * (kind != "폐지"))
+
+
+def test_rule_replaces_its_own_file_without_front_matter(tmp_path, monkeypatch):
+    rules = Collector("admrules", monkeypatch)
+    repo = seeded(rules, tmp_path / "repo", FIRST)
+    document(repo, "대상").write_text("")
+    assert reported(rules.run(repo, ("1", "120", "대상", "20210601", "폐지"))) == 1
+    assert rules.run(repo, ("1", "130", "대상", "20220101", "일부개정"))["committed"] == 1
+    assert list(rules.documents(repo).values()) == [("1", "130")]
 
 
 @pytest.mark.parametrize("corrected", [False, True])

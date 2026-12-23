@@ -131,6 +131,17 @@ def _is_hidden(repo_dir: Path, state, path: str, shown: dict, identity: str, ver
     return owner != identity or published > version
 
 
+def _is_covered(state, path: str, identity: str) -> bool:
+    """Tell whether HEAD has a document of ``identity`` that a revision with the body ``path`` does not replace.
+
+    Use this only when the work tree has no document of ``identity`` and none is missing from it. The file of
+    another rule, or a file without a readable identity, then covers the document (#171).
+    """
+    blob = state.paths.get(path.encode())
+    replaced = blob is not None and str(state.fields[blob].get("행정규칙ID") or "") == identity
+    return state.counts[("admrules", identity)] > replaced
+
+
 def _frontmatter_from_markdown(path: Path) -> dict:
     try:
         text = path.read_text(encoding="utf-8")
@@ -378,9 +389,11 @@ def import_from_cache(
                     continue
                 current = _frontmatter_from_markdown(repo_dir / previous_path) if previous_path else {}
                 owner, version = _document_key(current)
-                hidden = direct and any(
-                    _is_hidden(repo_dir, state, path, current if path == previous_path else {}, entry["identity"], _sort_key(entry)[:2])
-                    for path in {previous_path, None if entry["repeal"] else rel_path} if path)
+                hidden = direct and (
+                    owner != entry["identity"] and not guard.newest_lost(entry["identity"])
+                    and _is_covered(state, rel_path, entry["identity"])
+                    or any(_is_hidden(repo_dir, state, path, current if path == previous_path else {}, entry["identity"], _sort_key(entry)[:2])
+                           for path in {previous_path, rel_path} if path))
                 del state  # A later read must not hold two states.
                 if previous_path and owner != entry["identity"]:
                     if original_publications is not None:
@@ -392,12 +405,16 @@ def import_from_cache(
                     if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):
                         defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                     continue
-                if hidden or direct and _sort_key(entry)[:2] < max(
+                if direct and _sort_key(entry)[:2] < max(
                         () if entry["repeal"] else _newest_repeal(repeals), guard.newest_lost(entry["identity"])):
-                    logger.warning("Deferred admrule serial=%s: ID=%s has a newer repeal or document in HEAD, or HEAD has another rule at its path",
+                    logger.warning("Deferred admrule serial=%s: ID=%s has a newer repeal or document in HEAD",
                                    entry["serial"], entry["identity"])
                     defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                     continue
+                if hidden:
+                    # A recovery record would stay after the correction of the work tree. An error does not.
+                    raise ValueError(f"The work tree hides a document of HEAD: serial={entry['serial']} ID={entry['identity']}; "
+                                     "make the documents of the work tree the same as in HEAD, then run the import again")
                 if original_publications is not None and not entry["repeal"]:
                     reset_path_registry()
                     reserve_publication_paths(repo_dir, original_publications)

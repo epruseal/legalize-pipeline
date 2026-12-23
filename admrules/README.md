@@ -62,7 +62,8 @@ A new rule with the same name gets a suffix, also when the owner of the path lea
 A rebuild in a repository without a commit does not reserve the paths of an earlier render.
 Before you use `--commit`, make the documents of the work tree the same as in `HEAD`.
 The output of an import without `--commit` can hide a newer document or another rule of `HEAD`.
-The revision that would replace such a document also waits for recovery.
+The import does not publish a revision that would replace the hidden document, or a revision of the hidden rule at another path.
+It counts an error. Make the documents the same as in `HEAD`, then run the same command again.
 With `--commit`, the target must be the top folder of its own Git repository. If it is not, the import stops before it writes a file.
 Commit your own changes to a document before an import. A published revision or a killed import overwrites them.
 After a failed commit, the import does not restore the stages of a merge conflict or a `git add -N` mark.
