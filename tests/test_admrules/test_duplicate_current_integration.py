@@ -19,7 +19,8 @@ def duplicate_source(tmp_path, monkeypatch, fixtures_dir):
     source = fixtures_dir / "admrule_duplicate_current_2088530"
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fetch_cache, "sleep", lambda _: None)
+    monkeypatch.setattr(api_client, "sleep", lambda _: None)
     monkeypatch.setattr(update, "_date_range", lambda days: "20261014~20261028")
     requests = []
 
@@ -127,7 +128,7 @@ def test_duplicate_current_source_through_daily_entrypoints(tmp_path, monkeypatc
     ("missing_status", RuntimeError, "Unknown current admrule status"),
     ("wrong_identity", RuntimeError, "Current admrule identity mismatch"),
     ("wrong_serial", RuntimeError, "detail serial mismatch"),
-    ("no_result", RuntimeError, "no admrule detail"),
+    ("no_result", api_client.NoResultError, "Missing live details"),
     ("api_error", RuntimeError, "API error"),
     ("network_error", Timeout, "read timed out"),
     ("malformed_xml", ElementTree.ParseError, "no element found"),

@@ -8,6 +8,7 @@ Scope:
 - `cache.py`: raw history detail XML cache under `.cache/admrule/`.
 - `checkpoint.py`: resumable page/detail checkpoint.
 - `fetch_cache.py`: `history=True` / `nw=2` history list and detail cache fetch loop.
+- `detail_xml.py`: detail parser that accepts annex titles of only NUL characters.
 - `converter.py`: raw XML to Markdown/frontmatter.
 - `render_spec.md`: path and frontmatter rendering contract mirrored by the Rust compiler.
 - `byls_metadata.py`: attachment metadata helpers.
@@ -19,22 +20,46 @@ Scope:
 The default fetch omits `knd` and collects all rule types with `nw=2`.
 An explicit `--knd` restricts a probe to the requested types.
 The collector rejects incomplete pages, duplicate serials within a query, and changing totals.
-A full successful fetch moves withdrawn XML into `admrule/retired/` after it saves the current selection.
+A full successful fetch moves withdrawn XML into `admrule/retired/` after it saves the current selection. XML is withdrawn if no list has it and the selection does not use it.
 Python and Rust retain this XML in publication history. Active XML takes precedence for duplicate serials.
 The cache analyzer includes archived XML with the same precedence.
 Failed or partial fetches do not archive XML.
 Detail responses must contain the requested serial before they replace cached XML.
 
-Verified upstream detail failures use serial-specific exceptions in `data/known_detail_failures.yaml`.
-Each exception matches a recorded error and has an expiration date.
-The collector counts these failures as `known_failures` and retries them on each fetch.
-It does not cache no-result XML or mark the serial as processed.
-Unknown serials, changed errors, and expired exceptions still stop a full fetch.
-An exception cannot bypass the required detail for a listed current rule.
+The cache keeps the exact response bytes. `detail_xml.py` reads a `별표제목` under `AdmRulService/별표/별표단위` as an empty title if its CDATA has only NUL characters.
+Any other NUL is a parse error. Before the collector caches such a response, it checks the identity, the list row and the article text.
+The `recovered` counter is a subset of `fetched`.
 
-The exception for `2100000287624` expires on 2026-12-03.
-Its evidence is in `tests/fixtures/admrule_no_result_2100000287624.json` at the repository root.
-The no-result response does not establish legal repeal.
+If the pages of a list do not agree, the collector discards the list. It starts again from the first page after 30, 90 and 180 seconds.
+If a list and a detail do not agree on an ID or on the current status, it repeats the complete collection once.
+Then it stops. It does not replace the snapshot, archive XML or publish.
+A repeated collection of the daily update uses a new source run. For the source targets of that run, it drops the response and the decision of the earlier collection.
+For other revisions, the detail cache keeps each valid response, also if the collection fails. Before publication, the pipeline compares the selected details with their original publications.
+
+The collector accepts a no-result response only if the message is one of the known sentences. It waits and requests the serial again.
+Two no-result responses never replace XML.
+If a list still has the revision, the collector waits 30 seconds, reads the lists again and requests that serial again.
+If the new lists do not have the serial, the daily update reads the history list of its issue date.
+It allows one more restart after 90 seconds for a different serial. The same serial without a result stops the collection.
+Transport errors, malformed responses and unexpected serials do not confirm a missing detail.
+
+The collector requests a cached historical revision again if it has no publication. This includes future revisions marked `연혁`.
+`fetch_cache` does this only with `--published-repo` and finds publications from the commit messages.
+The daily update uses the publication evidence in Git, so it finds a revision that only a message names. If the request fails, the update does not publish the cached copy.
+
+Two identical XML error pages on the first two attempts identify a failure of the source.
+A full fetch with `--published-repo` can record it under `unresolved_history` in the snapshot. All of these conditions must be true:
+
+- The revision is history, has no cached detail and has no publication.
+- The current list and the previous selection do not have it.
+- Another revision of the same ministry and issue date returns a detail that agrees with its list row.
+
+The next full fetch requests it again. In all other cases the page is an error.
+
+`data/known_detail_failures.yaml` has exceptions for three published revisions that return this error page (#45).
+A published revision cannot become unresolved history. Each exception matches only the digest of the page and has an expiration date.
+The collector counts them as `known_failures` and requests them on each full fetch.
+Do not add a no-result response to this file. An exception cannot bypass the detail of a listed current rule.
 
 `import_admrules.py` writes revisions in `발령일자`, `행정규칙일련번호`, path order.
 The rule identity is `행정규칙ID`, falling back to `행정규칙일련번호` only when
@@ -107,10 +132,10 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 
 아래는 충돌 판본의 처리입니다.
 
-- 당회 응답은 한 번만 수집합니다. 응답의 명시적 ID와 일련번호, 종류, 원문 유무를 확인합니다. 충돌 판본에는 상세 부재 면제를 적용하지 않습니다. 다른 판본의 면제는 유지합니다.
+- 당회 응답은 한 번만 수집합니다. 원천이 수집 중에 바뀌어 처음부터 다시 수집하면 앞 응답을 버리고 다시 요청합니다. 응답의 명시적 ID와 일련번호, 종류, 원문 유무를 확인합니다. 충돌 판본에는 상세 부재 면제를 적용하지 않습니다. 다른 판본의 면제는 유지합니다.
 - `source-evidence/<실행 ID>/`에 판본별 XML, 렌더링 결과, 관측 시각과 검증 해시를 보존합니다. `source_run.replay`는 따로 보관한 영수증 해시와 파일을 대조합니다. 이 대조는 그 실행만 재현하며 새 실행의 원천 증명이 아닙니다.
 - 원 게시 이력은 유지합니다. 현행 선택분만 표식 없는 현행 트리 커밋으로 정정합니다. 비현행판은 증거만 남깁니다. 다음 증분은 이전 결정표를 재사용하지 않습니다.
-- 목록, 일반 상세, 누락 복구와 충돌 조회는 기존 일일 예산을 공유합니다. HTTP 재시도도 요청마다 차감합니다. 같은 실행의 응답 재사용은 차감하지 않습니다. 한도 초과나 원천 확인 실패는 게시를 중단합니다. 다른 코퍼스와 병렬로 예산 파일을 쓰지 마십시오.
+- 목록, 일반 상세, 누락 복구와 충돌 조회는 기존 일일 예산을 공유합니다. HTTP 재시도와 무결과 재확인도 요청마다 차감합니다. 전체 증분 게시가 아닌 실행도 시도마다 한도를 검사하고 장부에 적습니다. `fetch_cache --skip-quota-check`는 한도를 검사하지 않고 장부에만 적습니다. 같은 실행의 응답 재사용은 차감하지 않습니다. 한도 초과나 원천 확인 실패는 게시를 중단합니다. 다른 코퍼스와 병렬로 예산 파일을 쓰지 마십시오.
 - 증분 게시에서 기게시 상세를 복구하기 직전에 일련번호 중복, 캐시 적중과 유효한 면제를 제외합니다. 결손이 없으면 검사하지 않습니다. 결손이 있으면 일일 장부의 여유와 활성 예약의 잔량을 각각 확인합니다. 예약 모듈이 없는 구버전은 일일 장부만 확인합니다. 한쪽이라도 결손 수보다 적으면 복구 요청을 보내지 않고 전체 결손 수(`count`)를 보고합니다. 같은 값이면 허용합니다.
 - 일괄 검사는 예산을 차감하거나 확보하지 않습니다. 동시 사용이나 재시도로 복구가 중단될 수 있습니다. 격리 실행에서는 송신할 때마다 예약 잔량과 미결 상태를 먼저 확인합니다. 일일 장부는 한 번 읽고 같은 데이터로 한도를 검사하고 기록합니다. 두 한도가 동시에 소진되면 예약 오류가 우선합니다.
 - 정상 한도 거부 시 해당 시도는 양쪽 사용량을 늘리지 않습니다. 예약 거부는 봉인을 유지하고 일일 거부는 다시 봉인합니다. 예외가 실행 범위 밖으로 전파되면 정산하지 않고 예약 원금 전액을 미결로 유지합니다.
@@ -174,40 +199,42 @@ For the daily update of an attachment-rendering effective-date baseline (`core.e
 The effective-date update keeps the first published detail XML in an original store (`--originals`).
 A refetch that changes only `현행여부` in `행정규칙기본정보` does not stop the update. See the section "행정규칙 게시 원본 보관소" of the top-level README.
 
-## Known upstream gaps
-
-Some serials appear in the `nw=2` search index but their detail lookup fails
-permanently: the API answers `필수 입력값이 존재하지 않습니다` no matter how often
-it is retried, which points at a defect on the 법령정보센터 side rather than a
-transient error. As of 2026-06-16 this affected 124 of 138,590 serials (0.09%).
-Those serials are never cached and are therefore excluded from compiler input.
-
-`detail_failure_allowlist.py` + `data/known_detail_failures.yaml` are the
-mechanism for accepting such failures deliberately; each entry carries an
-`expires_on` so an accepted gap is re-checked instead of being forgotten.
-
 ## Current selection
 
 A full fetch also collects `nw=1` without a date or kind filter.
 This response includes historical rows, so only rows marked `현행` select a current revision.
 Explicit repeals are recorded as exclusions.
+Both lists can also show a repeal while the current list still has the revision that it repeals.
+The pipeline removes that revision only if all of these conditions are true:
+
+- The issue date and the effective date of the repeal have arrived in Korea.
+- The current list has one revision of the ID, and the repeal is the only later candidate.
+- Both live details say `N`. The detail of the repeal has the kind and the dates of its list row.
+
+The exclusion records the serial of the repeal and the removed revision in `listed_serial`.
+If the live detail of the listed revision says `Y`, that revision stays current. An unavailable repeal, a conflicting detail or a difference between the two lists stops the update.
 The pipeline saves `.cache/admrule/current_snapshot.json` after all selected details are available.
-Its schema contains `schema_version: 1`, `observed_on` (KST date), `rules` (ID to serial), `excluded`, `supplemental`, and `conflicts`.
+Its schema contains `schema_version: 1`, `observed_on` (KST date), `rules` (ID to serial), `excluded`, `supplemental`, and `conflicts`. It has `unresolved_history` when an entry is pending.
 A missing search row does not prove repeal.
 The pipeline rechecks absent candidates whose latest cached detail says `Y`.
 It retains a candidate if the live detail still says `Y` and records this discrepancy in `supplemental`.
 Daily updates recheck these retained rules even outside the publication window.
 If the current list omits a rule, the pipeline probes its live detail.
-An explicit no-result response adds `live_detail_no_result` to `excluded`.
+A repeated no-result response for a revision that no list has adds `live_detail_no_result` to `excluded`.
+Before the daily update accepts such an exclusion, it reads the history list of the issue date of that revision.
+If the issue date is unknown, it reads the complete history list.
+This check does not find a historical row whose issue date the source changed. The full fetch does.
 It preserves cached XML and publication history and retries the excluded detail on later runs.
 This exclusion does not establish legal repeal.
 A no-result response for a listed current rule still stops the update.
 API errors or unexpected response roots stop this recheck without replacing the selection.
-`conflicts` records selected rows whose cached detail still says `N`. The selection preserves these rows instead of silently dropping them.
+`conflicts` records selected rows whose detail says `N`. The selection preserves these rows instead of silently dropping them.
 The selection follows the API classification. It does not infer legal validity from an effective date alone.
 If the current list selects an older revision than the history list, previous snapshot, or published tree, the pipeline rechecks the competing details before saving a snapshot.
 A unique live current revision can replace the listed revision once its effective date has arrived.
 A newer revision that explicitly returns no result remains in cached history and is recorded in `excluded`.
+If all newer revisions return no result, the only listed revision stays selected, also when its detail says `N` (#48).
+If a newer detail is available but no detail is current, the update stops.
 If an omitted ID's serial is now assigned to a different ID, the selection records the reassignment only when the live status agrees with the selected revision for that new ID.
 The older revision can stay current when the live details confirm that selection.
 An ambiguous result stops the update before replacing the snapshot.

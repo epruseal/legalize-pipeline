@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from admrules import api_client, cache, source_run, update
+from admrules import api_client, cache, fetch_cache, source_run, update
 from admrules.converter import xml_to_markdown
 from admrules.import_admrules import build_commit_msg, import_from_cache, metadata_from_raw
 from admrules.snapshot import RebuildRequired
@@ -272,3 +272,68 @@ def test_attachment_failure_preserves_snapshot(conflict, monkeypatch):
         update.run(repo=conflict.repo, commit=True, attachment_preparation=PreparationOptions())
     assert not (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).exists()
     assert cache.get_detail('1') is None
+
+
+def test_retry_requests_the_targets_again_and_drops_the_first_reading(conflict, monkeypatch):
+    """A retry must not mix the responses of two source versions (#156)."""
+    case = conflict
+    waits = []
+    monkeypatch.setattr(fetch_cache, 'sleep', waits.append)
+    late = detail('1', name='다시 받은 규정')
+    listings = []
+
+    def listing(**kwargs):
+        if 'date_range' in kwargs:
+            listings.append(source_run.active.get().directory)
+            if len(listings) == 2:
+                case.response = late
+        return [source_row('1', 행정규칙ID='123' if len(listings) == 2 else '999')]
+
+    monkeypatch.setattr(update, 'fetch_all_current', listing)
+    assert update.run(repo=case.repo, commit=True)['errors'] == 0
+    first, second = listings
+    assert first != second and waits == []
+    assert case.calls == ['1', '1'] and quota_budget.used_today() == 2
+    # Only the second reading has a decision, and only it reaches the cache and the current tree.
+    assert not (first / '1.json').exists() and (second / '1.json').exists()
+    assert (first / '1.xml').read_bytes() == case.response.replace('다시 받은 규정'.encode(), '새 규정'.encode())
+    assert cache.get_detail('1') == late
+    assert [path.read_bytes() for path in case.repo.rglob('본문.md')] == [xml_to_markdown(late).encode()]
+
+
+def test_failed_retry_keeps_the_branch_the_cache_and_the_snapshot(conflict, monkeypatch):
+    case = conflict
+    head = git(case.repo, 'rev-parse', 'HEAD')
+    before = cache.get_detail('1')
+    monkeypatch.setattr(update, 'fetch_all_current', lambda **kwargs: [source_row('1', 행정규칙ID='999')])
+    with pytest.raises(api_client.SourceChanged, match='identity mismatch'):
+        update.run(repo=case.repo, commit=True)
+    assert case.calls == ['1', '1']
+    assert git(case.repo, 'rev-parse', 'HEAD') == head
+    assert cache.get_detail('1') == before
+    assert not (cache.CACHE_DIR / 'current_snapshot.json').exists()
+    assert source_run.active.get() is None
+
+
+def test_new_collection_cannot_spend_past_the_daily_limit(conflict, monkeypatch):
+    """A new collection checks the shared daily limit before it requests the targets again."""
+    case = conflict
+    monkeypatch.setattr(quota_budget, 'DEFAULT_DAILY_BUDGET', 2)
+    before = cache.get_detail('1')
+    monkeypatch.setattr(update, 'fetch_all_current', lambda **kwargs: [source_row('1', 행정규칙ID='999')])
+    with pytest.raises(quota_budget.DailyLimitExceeded):
+        update.run(repo=case.repo, commit=True)
+    assert case.calls == ['1'] and quota_budget.used_today() == 1
+    assert cache.get_detail('1') == before
+
+
+def test_missing_target_is_requested_again_after_a_pause(conflict, monkeypatch):
+    case = conflict
+    waits = []
+    monkeypatch.setattr(api_client, 'sleep', lambda _: None)
+    good, case.response = case.response, '<Law>일치하는 행정규칙이 없습니다.</Law>'.encode()
+    monkeypatch.setattr(fetch_cache, 'sleep', lambda delay: (waits.append(delay), setattr(case, 'response', good)))
+    assert update.run(repo=case.repo, commit=True)['errors'] == 0
+    assert waits == [30] and case.calls == ['1', '1', '1']
+    assert quota_budget.used_today() == 3
+    assert cache.get_detail('1') == good

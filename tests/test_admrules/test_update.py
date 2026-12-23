@@ -20,7 +20,6 @@ def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
     events = []
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [{"행정규칙일련번호": "1"}])
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
-    monkeypatch.setattr(update, "_committed_serials", lambda repo: set())
     monkeypatch.setattr(update, "write_current_snapshot", lambda *args, **kwargs: events.append("snapshot") or {"rules": {"id": "2"}, "refreshed_details": 0})
 
     def prepare(corpus, ids, options):
@@ -42,8 +41,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
 
     calls = []
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: calls.append(("fetch", kwargs)) or [{"행정규칙일련번호": "1"}])
-    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit: calls.append(("details", entries, workers, limit)) or Counter())
-    monkeypatch.setattr(update, "_committed_serials", lambda repo: set())
+    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit, **kwargs: calls.append(("details", entries, workers, limit)) or Counter())
     monkeypatch.setattr(
         update,
         "import_from_cache",
@@ -83,8 +81,7 @@ def test_run_imports_only_uncommitted_current_serials(tmp_path, monkeypatch):
             {"행정규칙일련번호": "2"},
         ],
     )
-    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit: Counter())
-    monkeypatch.setattr(update, "_committed_serials", lambda repo: {"1"})
+    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit, **kwargs: Counter())
     monkeypatch.setattr(
         update,
         "import_from_cache",
@@ -107,7 +104,6 @@ def _published_without_detail(tmp_path, monkeypatch, *removed, repeal=False):
     from tests.test_admrules.test_snapshot import detail, init_repo
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     repo = tmp_path / "repo"
     init_repo(repo)
     sources = {"1": detail("1", issue="20240101"),
@@ -214,7 +210,6 @@ def test_run_recovers_published_details_before_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(handoff, "require_compiler_handoff", lambda *args, **kwargs: None)
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [])
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
-    monkeypatch.setattr(update, "_committed_serials", lambda repo: set())
     monkeypatch.setattr(update, "write_current_snapshot", lambda *args, **kwargs: pytest.fail("snapshot before recovery"))
     with pytest.raises(RebuildRequired, match=r"count=1 serials=1$"):
         update.run(repo=repo, commit=True)
@@ -369,7 +364,6 @@ def test_run_pre_recovery_skips_listed_absent_detail(tmp_path, monkeypatch):
     monkeypatch.setattr(handoff, "require_compiler_handoff", lambda *args, **kwargs: None)
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [])
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
-    monkeypatch.setattr(update, "_committed_serials", lambda repo: set())
 
     def snapshot(*args, **kwargs):
         raise Reached
@@ -535,3 +529,15 @@ def test_publish_refuses_a_broken_head_reference(tmp_path):
     with pytest.raises(PublicationReadError) as error:
         update._publish_incremental(repo, [], {"rules": {}, "required_body_ids": []})
     assert not isinstance(error.value, RebuildRequired)
+
+
+def test_daily_window_ends_on_the_korean_date(monkeypatch):
+    from datetime import datetime, timezone
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 22, 16, 0, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(update, 'datetime', Clock)
+    assert update._date_range(14) == '20261209~20261223'

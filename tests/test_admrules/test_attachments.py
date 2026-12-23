@@ -144,7 +144,6 @@ def published(tmp_path, monkeypatch, attachment_store):
     monkeypatch.setattr(update, "fetch_all_current", lambda **kw: [
         {"행정규칙ID": "123", "행정규칙일련번호": "1", "현행연혁구분": "현행", "제개정구분명": "제정"}
     ] if kw.get("history") is False else [])
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     return SimpleNamespace(repo=repo, calls=calls, store=attachment_store)
 
 

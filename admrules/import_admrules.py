@@ -9,9 +9,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
-from core.xml import parse_xml
-
-
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
 from core.recovery import RecoveryStateError, defer_revision, pending
@@ -31,6 +28,7 @@ from .converter import (
     reset_path_registry,
     xml_to_markdown,
 )
+from .detail_xml import parse_detail
 from .git_engine import commit_admrule, commit_admrule_deletion
 from .snapshot import RebuildRequired
 
@@ -42,7 +40,7 @@ def _text(root: ElementTree.Element, tag: str) -> str:
 
 
 def metadata_from_raw(raw_xml: bytes | str) -> dict:
-    root, _raw = parse_xml(raw_xml, context="admrule import")
+    root, _raw = parse_detail(raw_xml, context="admrule import")
     return {
         "행정규칙ID": _text(root, "행정규칙ID"),
         "행정규칙일련번호": cache.validate_detail(raw_xml),

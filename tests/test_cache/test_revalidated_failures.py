@@ -34,19 +34,27 @@ def test_revalidated_errors_remain_quarantined_and_expire(target, module, monkey
     failures = Mock()
     if target == "ordin":
         monkeypatch.setattr(module, "append_failure", failures)
-    removed_serials = set(REMOVED_NUL_SERIALS) if target == "ordin" else set()
+    removed_serials = set(REMOVED_NUL_SERIALS) if target == "ordin" else {
+        # An annex title of only NUL characters. The reader accepts it (#156).
+        record["id"] for record in records if "not well-formed" in record["error"]
+    }
     counter = Counter()
     removed_counter = Counter()
     removed = []
     for record in records:
         serial = record.get("mst", record["id"])
-        error = RuntimeError(record["error"])
         is_removed = serial in removed_serials
+        if target == "admrul" and not is_removed:
+            # The current client identifies the recorded page by its digest.
+            assert allowlist.accepted_entry(serial, record["error"], today=date(2026, 11, 2)) is None
+            error = RuntimeError("sha256=" + record["sha256"])
+        else:
+            error = RuntimeError(record["error"])
         if is_removed:
             removed.append(record)
         if target == "admrul":
             monkeypatch.setattr(module, "get_admrule_detail", Mock(side_effect=error))
-            module._fetch_detail_task(serial, counter)
+            module._fetch_detail_task(serial, removed_counter if is_removed else counter)
         else:
             monkeypatch.setattr(module, "get_ordinance_detail", Mock(side_effect=error))
             module._fetch_detail_task(
@@ -61,7 +69,7 @@ def test_revalidated_errors_remain_quarantined_and_expire(target, module, monkey
     assert len(removed) == len(removed_serials)
     assert removed_counter.snapshot_all().get("errors", 0) == len(removed)
     assert removed_counter.snapshot_all().get("known_failures", 0) == 0
-    assert failures.call_count == len(removed)
+    assert failures.call_count == (len(removed) if target == "ordin" else 0)
     processed.assert_not_called()
 
 

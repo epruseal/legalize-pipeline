@@ -32,6 +32,10 @@ def init_repo(path):
     subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.invalid"], check=True)
 
 
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
 def rebuild_repo(repo, monkeypatch):
     import sys
 
@@ -83,7 +87,6 @@ def test_repeal_without_predecessor_preserves_publication_in_git(tmp_path, monke
 
 def test_future_revision_stays_in_history_and_current_body_is_restored(tmp_path, monkeypatch):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     monkeypatch.setattr(fetch_cache.checkpoint, "mark_detail_processed", lambda *args: None)
     cache.put_detail("1", detail("1"))
     cache.put_detail("2", detail("2", name="새 규정", status="N", issue="20260201", effective="20990101"))
@@ -126,6 +129,8 @@ def test_future_revision_stays_in_history_and_current_body_is_restored(tmp_path,
     ("multiple_live_current", None),
     ("unknown_live_status", None),
     ("no_live_current", None),
+    ("noncurrent_and_withdrawn", None),
+    ("listed_repeal", None),
 ])
 def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario, expected):
     from types import SimpleNamespace
@@ -133,7 +138,6 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
     from admrules import api_client
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     older = detail("1")
     newer = detail("2", issue="20240201", effective="20240201")
     cache.put_detail("1", older)
@@ -144,6 +148,9 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
     repo = tmp_path / "out"
     init_repo(repo)
     published = ["1"] if scenario == "future_effective" else ["1", "2"]
+    if scenario == "noncurrent_and_withdrawn":
+        cache.put_detail("3", detail("3", issue="20240301"))
+        published.append("3")
     assert import_from_cache(repo, serials=published, commit=True)["committed"] == len(published)
     path = next(repo.rglob("본문.md"))
     before = path.read_bytes()
@@ -151,19 +158,26 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
     before_manifest = manifest.read_bytes()
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
     history = [source_row("2", 발령일자="20240201", 시행일자="20240201")]
-    if scenario in {"outside_lookback", "withdrawn"}:
+    if scenario in {"outside_lookback", "withdrawn", "listed_repeal"}:
         history = []
     if scenario == "future_effective":
         history = [source_row("2", 발령일자="20240201", 시행일자="20990101", 현행연혁구분="연혁")]
 
+    if expected == "2" or scenario in {"no_live_current", "noncurrent_and_withdrawn"}:
+        older = detail("1", status="N")
+    if scenario == "listed_repeal":
+        older = detail("1", status="N", amendment="폐지", code="200404")
     responses = {
-        "1": detail("1", status="N") if expected == "2" or scenario == "no_live_current" else older,
+        "1": older,
         "2": {
             "withdrawn": "<Law>일치하는 행정규칙이 없습니다.</Law>".encode(),
+            "listed_repeal": "<Law>일치하는 행정규칙이 없습니다.</Law>".encode(),
             "unknown_live_status": detail("2", issue="20240201", effective="20240201", status=""),
             "newer_noncurrent": detail("2", issue="20240201", effective="20240201", status="N"),
             "no_live_current": detail("2", issue="20240201", effective="20240201", status="N"),
+            "noncurrent_and_withdrawn": detail("2", issue="20240201", effective="20240201", status="N"),
         }.get(scenario, newer),
+        "3": "<Law>일치하는 행정규칙이 없습니다.</Law>".encode(),
     }
     requests = []
 
@@ -174,8 +188,8 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
         return SimpleNamespace(content=responses[serial])
 
     monkeypatch.setattr(api_client, "_request", request)
-    monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [source_row("1")]
-                        if kwargs.get("history") is False else history)
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: history if "date_range" in kwargs else [source_row("1")])
+    monkeypatch.setattr(update, "listed_history", lambda serials, issued: [])
 
     if expected is None:
         with pytest.raises(RuntimeError, match="Current admrule revision conflict"):
@@ -326,7 +340,6 @@ def test_absent_rule_no_result_excludes_current_but_preserves_history(tmp_path, 
     from types import SimpleNamespace
     from admrules import api_client
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     cache.put_detail("1", detail("1"))
     withdrawn = detail("2", name="목록에서 제외된 규정").replace(b">123<", b">456<")
     cache.put_detail("2", withdrawn)
@@ -340,6 +353,7 @@ def test_absent_rule_no_result_excludes_current_but_preserves_history(tmp_path, 
     rows = [source_row("1")]
     monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kwargs: rows)
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: rows)
+    monkeypatch.setattr(update, "listed_history", lambda serials, issued: [])
     if entrypoint == "update":
         with pytest.raises(snapshot.RebuildRequired, match="rebuild required"):
             update.run(repo=repo, commit=True)
@@ -428,7 +442,6 @@ def test_missing_id_is_excluded_only_when_live_detail_has_a_supported_reassignme
 @pytest.mark.parametrize("entrypoint", ["update", "import"])
 def test_archive_only_revision_does_not_skip_main_import(tmp_path, monkeypatch, entrypoint):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     cache.put_detail("1", detail("1"))
     repo = tmp_path / "out"
     init_repo(repo)
@@ -507,7 +520,6 @@ def test_current_cached_non_current_detail_is_refetched_through_api(tmp_path, mo
     from admrules import api_client
     from types import SimpleNamespace
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     monkeypatch.setattr(fetch_cache.checkpoint, "mark_detail_processed", lambda *args: None)
     cache.put_detail("1", detail("1", status="N"))
     calls = []
@@ -740,3 +752,442 @@ def test_live_attachment_only_rule_preserves_original_file_links(tmp_path, monke
     assert converter.has_current_content(fresh)
     assert validate_frontmatter(path) == []
     assert validate_current_snapshot(repo, cache.CACHE_DIR / snapshot.SNAPSHOT_NAME) == []
+
+
+@pytest.mark.parametrize("entrypoint", ["full", "daily"])
+def test_effective_repeal_supersedes_stale_listing_but_preserves_issued_history(tmp_path, monkeypatch, entrypoint):
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", detail("1"))  # Previously current, still cached as Y.
+    cache.put_detail("2", detail("2", issue="20240201", effective="20240301", status="N",
+                                 amendment="폐지", code="200404"))
+    cache.put_detail("3", detail("3", name="별도 규정").replace(b">123<", b">456<"))
+    listed = [source_row("1"), source_row("3", 행정규칙ID="456")]
+    repeal = source_row("2", 현행연혁구분="연혁", 발령일자="20240201", 시행일자="20240301",
+                        제개정구분명="폐지", 제개정구분코드="200404")
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    assert import_from_cache(repo, commit=True)["committed"] == 3
+    before = git(repo, "rev-parse", "HEAD")
+    calls = []
+
+    def live(serial, *, refresh):
+        assert refresh
+        calls.append(serial)
+        if serial == "1":
+            cache.put_detail(serial, detail(serial, status="N"))
+        return cache.get_detail(serial)
+
+    monkeypatch.setattr(api_client, "get_admrule_detail", live)
+    if entrypoint == "full":
+        monkeypatch.setattr(fetch_cache, "fetch_all_current",
+                            lambda **kw: listed if kw.get("history") is False else [*listed, repeal])
+        fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
+    else:
+        # The current inventory also carries history outside the daily issue window.
+        monkeypatch.setattr(update, "fetch_all_current",
+                            lambda **kw: [] if "date_range" in kw else [*listed, repeal])
+        update.run(repo=repo, workers=1, commit=True)
+    result = snapshot.load_current_snapshot()
+    assert result["rules"] == {"456": "3"}
+    assert result["required_body_ids"] == ["456"]
+    assert result["excluded"] == [{"id": "123", "serial": "2", "listed_serial": "1", "reason": "repeal"}]
+    assert result["conflicts"] == []
+    assert {"1", "2"} <= set(calls)
+    assert git(repo, "rev-parse", "HEAD") == before
+    assert cache.get_detail("1") and cache.get_detail("2")
+    assert validate_current_snapshot(repo, cache.CACHE_DIR / snapshot.SNAPSHOT_NAME) == []
+
+
+@pytest.mark.parametrize("case", [
+    "live_current", "future", "missing_date", "changed_detail", "changed_kind", "changed_predecessor", "re_enactment",
+    "unavailable",
+])
+def test_unconfirmed_repeal_cannot_remove_a_listing(tmp_path, monkeypatch, case):
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", detail("1"))
+    listed = [source_row("1")]
+    original = snapshot.write_current_snapshot(listed, history_entries=[])
+    effective = {"future": "20990101", "missing_date": ""}.get(case, "20240301")
+    repeal = source_row("2", 현행연혁구분="연혁", 발령일자="20240201", 시행일자=effective,
+                        제개정구분명="타법폐지", 제개정구분코드="200410")
+
+    def live(serial, *, refresh):
+        if serial == "1":
+            return detail("1", status="Y" if case == "live_current" else "N",
+                          issue="20240401" if case == "changed_predecessor" else "20240101")
+        if case == "unavailable":
+            raise api_client.NoResultError("unavailable", {serial: {None}})
+        if case == "re_enactment":
+            return detail("2", status="N", amendment="폐지제정", code="200407", issue="20240201", effective=effective)
+        if case == "changed_kind":
+            return detail("2", status="N", amendment="폐지", code="200404", issue="20240201", effective=effective)
+        return detail("2", status="N", amendment="타법폐지", code="200410", issue="20240201",
+                      effective="20240401" if case == "changed_detail" else effective)
+
+    monkeypatch.setattr(api_client, "get_admrule_detail", live)
+    if case in {"changed_detail", "changed_kind", "changed_predecessor", "re_enactment", "unavailable"}:
+        with pytest.raises(api_client.SourceChanged):
+            snapshot.write_current_snapshot(listed, history_entries=[repeal])
+        assert snapshot.load_current_snapshot() == original
+    else:
+        assert snapshot.write_current_snapshot(listed, history_entries=[repeal])["rules"] == {"123": "1"}
+
+
+@pytest.mark.parametrize("field, value", [("시행일자", "20240302"), ("제개정구분코드", "200410"), ("제개정구분명", "타법폐지")])
+def test_lists_must_agree_on_a_repeal(tmp_path, monkeypatch, field, value):
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", detail("1"))
+    monkeypatch.setattr(api_client, "get_admrule_detail", lambda *args, **kwargs: pytest.fail("detail before the list check"))
+    repeal = source_row("2", 현행연혁구분="연혁", 발령일자="20240201", 시행일자="20240301",
+                        제개정구분명="폐지", 제개정구분코드="200404")
+    with pytest.raises(api_client.SourceChanged, match="different admrule repeals: 123/2"):
+        snapshot.write_current_snapshot([source_row("1"), repeal], history_entries=[{**repeal, field: value}])
+    assert snapshot.load_current_snapshot() is None
+
+
+@pytest.mark.parametrize("entrypoint", ["update", "fetch_cache"])
+def test_withdrawn_later_revision_does_not_override_current_list(tmp_path, monkeypatch, entrypoint):
+    """Replay the 58424 source transition observed on December 16 and 17."""
+    from types import SimpleNamespace
+
+    from admrules import api_client, checkpoint
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
+    listed, withdrawn, replacement = "2100000281328", "2100000289334", "2100000289642"
+    cache.put_detail(listed, detail(listed, issue="20260608"))
+    issued = detail(withdrawn, issue="20261207")
+    cache.put_detail(withdrawn, issued)
+    snapshot.write_current_snapshot([source_row(withdrawn)], history_entries=[])
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    assert import_from_cache(repo, commit=True)["committed"] == 2
+    base = git(repo, "rev-parse", "HEAD")
+    responses = {
+        listed: detail(listed, issue="20260608", status="N"),
+        withdrawn: "<Law>일치하는 행정규칙이 없습니다.</Law>".encode(),
+        replacement: detail(replacement, issue="20261207"),
+    }
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=responses[params["ID"]]))
+    rows = [source_row(listed)]
+    monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: rows)
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kw: rows)
+    monkeypatch.setattr(update, "listed_history", lambda serials, issued: [])
+
+    if entrypoint == "update":
+        with pytest.raises(snapshot.RebuildRequired):
+            update.run(repo=repo, workers=1, commit=True)
+    else:
+        fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
+        assert (cache.CACHE_DIR / "retired" / f"{withdrawn}.xml").read_bytes() == issued
+    selection = snapshot.load_current_snapshot()
+    assert selection["rules"] == {"123": listed}
+    assert selection["conflicts"] == [{"id": "123", "serial": listed, "reason": "current_list_detail_disagreement"}]
+    assert selection["excluded"] == [{"id": "123", "serial": withdrawn, "reason": "live_detail_no_result"}]
+    assert cache.get_detail(listed) == responses[listed]
+    assert cache.get_detail(withdrawn) == issued
+    assert git(repo, "rev-parse", "HEAD") == base
+    assert not git(repo, "status", "--porcelain")
+
+    rows[:] = [source_row(replacement)]
+    update.run(repo=repo, workers=1, commit=True)
+    assert snapshot.load_current_snapshot()["rules"] == {"123": replacement}
+    assert snapshot.load_current_snapshot()["conflicts"] == []
+    assert git(repo, "rev-parse", "HEAD^") == base
+    assert validate_current_snapshot(repo, cache.CACHE_DIR / snapshot.SNAPSHOT_NAME) == []
+
+
+def test_retry_cannot_forget_previous_identity_after_refresh(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from admrules import api_client
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", detail("1"))
+    cache.put_detail("2", detail("2").replace(b">123<", b">456<"))
+    before = snapshot.write_current_snapshot([source_row("1"), source_row("2", 행정규칙ID="456")])
+    live = detail("2", status="N").replace(b">123<", b">789<")
+    monkeypatch.setattr(api_client, "_request", lambda *args: SimpleNamespace(content=live))
+    attempt = fetch_cache.retry_source_change(snapshot.write_current_snapshot)
+    with pytest.raises(RuntimeError, match="Supplemental admrule identity mismatch"):
+        attempt([source_row("1")], history_entries=[])
+    assert snapshot.load_current_snapshot() == before
+
+
+@pytest.mark.parametrize("full_check", [False, True])
+def test_recheck_unpublished_future_revision_before_import(tmp_path, monkeypatch, full_check):
+    from types import SimpleNamespace
+
+    from admrules import api_client, checkpoint
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    git(repo, "commit", "--allow-empty", "-m", "initial commit")
+    cache.put_detail("1", detail("1"))
+    cache.put_detail("2", detail("2", issue="20230101", status="N"))
+    import_from_cache(repo, commit=True)
+    if not full_check:
+        # A message without a published document is not a publication.
+        (repo / "README.md").write_text("안내\n", encoding="utf-8")
+        git(repo, "add", "README.md")
+        git(repo, "commit", "-m", "README\n\n행정규칙일련번호: 3")
+    base = git(repo, "rev-parse", "HEAD")
+    # nw=1 also includes future revisions classified as history.
+    rows = [source_row("1"), source_row("2", 현행연혁구분="연혁"),
+            source_row("3", 현행연혁구분="연혁", 발령일자="20241201", 시행일자="20990101")]
+    stale = detail("3", issue="20241201", effective="20990101", status="N")
+    cache.put_detail("3", stale)
+    fresh = stale.replace("본문 3".encode(), "정정된 본문".encode())
+    calls = []
+
+    def request(url, params):
+        serial = params["ID"]
+        calls.append(serial)
+        return SimpleNamespace(content={"1": detail("1"), "3": fresh}[serial])
+
+    monkeypatch.setattr(api_client, "_request", request)
+    monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: rows)
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kw: rows)
+    if full_check:
+        fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
+        assert git(repo, "rev-parse", "HEAD") == base
+    else:
+        assert update.run(repo=repo, commit=True, workers=1)["committed"] == 1
+        event = git(repo, "log", "-1", "--format=%H", "--grep=^행정규칙일련번호: 3$")
+        path = next(repo.rglob("본문.md")).relative_to(repo).as_posix()
+        assert "정정된 본문" in git(repo, "show", f"{event}:{path}")
+    assert calls.count("3") == 1 and "2" not in calls
+    assert cache.get_detail("3") == fresh
+    assert snapshot.load_current_snapshot()["rules"] == {"123": "1"}
+
+
+@pytest.mark.parametrize("entrypoint", ["fetch", "update"])
+@pytest.mark.parametrize("second", ["recovered", "unavailable", "timeout", "wrong_serial", "malformed", "api_error"])
+def test_omitted_current_rule_needs_two_explicit_no_results(tmp_path, monkeypatch, entrypoint, second):
+    from types import SimpleNamespace
+    from xml.etree import ElementTree
+
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    rows = [source_row("1")]
+    cache.put_detail("1", detail("1"))
+    original = detail("2", name="두번째 규정").replace(b">123<", b">456<")
+    cache.put_detail("2", original)
+    previous = snapshot.write_current_snapshot(rows + [source_row("2", 행정규칙ID="456")])
+    module = fetch_cache if entrypoint == "fetch" else update
+    monkeypatch.setattr(module, "fetch_all_current", lambda **kwargs: rows)
+    monkeypatch.setattr(update, "listed_history", lambda serials, issued: [])
+    missing = "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
+    responses = iter([missing, {"recovered": original, "unavailable": missing, "timeout": TimeoutError(),
+                                "wrong_serial": detail("3"), "malformed": b"<Law>",
+                                "api_error": "<Law><result>실패</result></Law>".encode()}[second]])
+    calls = []
+
+    def request(url, params):
+        if params["ID"] == "1":
+            return SimpleNamespace(content=detail("1"))
+        calls.append(params["ID"])
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return SimpleNamespace(content=response)
+
+    monkeypatch.setattr(api_client, "_request", request)
+    monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
+    run = (lambda: fetch_cache.refresh(skip_quota_check=True)) if entrypoint == "fetch" else (
+        lambda: update.run(repo=tmp_path / "out", workers=1))
+    if second in {"recovered", "unavailable"}:
+        run()
+        selection = snapshot.load_current_snapshot()
+        if second == "recovered":
+            assert selection["rules"] == previous["rules"]
+            assert not selection["excluded"]
+            assert (cache.CACHE_DIR / "2.xml").read_bytes() == original
+        else:
+            assert selection["rules"] == {"123": "1"}
+            assert selection["excluded"] == [{"id": "456", "serial": "2", "reason": "live_detail_no_result"}]
+    else:
+        with pytest.raises({"timeout": TimeoutError, "malformed": ElementTree.ParseError}.get(second, RuntimeError)):
+            run()
+        assert snapshot.load_current_snapshot() == previous
+        assert not (cache.CACHE_DIR / "retired").exists()
+    assert calls == ["2", "2"]
+    assert cache.get_detail("2") == original
+
+
+@pytest.mark.parametrize("same_identity", [True, False])
+def test_history_listing_blocks_exclusion_even_if_omitted_from_current(tmp_path, monkeypatch, same_identity):
+    from types import SimpleNamespace
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
+    rows = [source_row("1")]
+    cache.put_detail("1", detail("1"))
+    previous = snapshot.write_current_snapshot(rows)
+    identity = "123" if same_identity else "456"
+    xml = detail("2", issue="20240201").replace(b">123<", f">{identity}<".encode())
+    cache.put_detail("2", xml)
+    history = [source_row("2", 행정규칙ID=identity, 발령일자="20240201", 현행연혁구분="연혁")]
+    missing = "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(
+        content=missing if params["ID"] == "2" else detail("1")))
+    with pytest.raises(api_client.NoResultError):
+        snapshot.write_current_snapshot(rows, history_entries=history)
+    assert snapshot.load_current_snapshot() == previous
+    assert cache.get_detail("2") == xml
+
+
+def test_different_withdrawals_on_consecutive_inventories(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from admrules import api_client, checkpoint
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
+    monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
+    waits = []
+    monkeypatch.setattr(fetch_cache, "sleep", waits.append)
+    monkeypatch.setattr(fetch_cache, "committed_serials", lambda repo: {"1"})
+    rows = [source_row("1")]
+    cache.put_detail("1", detail("1"))
+    snapshot.write_current_snapshot(rows)
+    for serial in ("2", "3"):
+        cache.put_detail(serial, detail(serial, status="N"))
+    history = iter([rows + [source_row(s, 현행연혁구분="연혁")] for s in ("2", "3")] + [rows])
+
+    def inventory(**kwargs):
+        assert not (cache.CACHE_DIR / "retired").exists()
+        return next(history) if kwargs.get("history", True) else rows
+
+    monkeypatch.setattr(fetch_cache, "fetch_all_current", inventory)
+    missing = "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(
+        content=detail("1") if params["ID"] == "1" else missing))
+    fetch_cache.refresh(published_repo=tmp_path / "repo", workers=1, skip_quota_check=True)
+    assert len(waits) == 2 and 0 < waits[0] < waits[1]
+    assert checkpoint.get_processed_serials() == set()
+    assert snapshot.load_current_snapshot()["rules"] == {"123": "1"}
+    for serial in ("2", "3"):
+        assert (cache.CACHE_DIR / "retired" / f"{serial}.xml").read_bytes() == detail(serial, status="N")
+
+
+@pytest.mark.parametrize("issued, window", [("20210101", "20210101~20210101"), ("", "")])
+@pytest.mark.parametrize("still_listed", [True, False])
+def test_daily_window_cannot_hide_listed_history(tmp_path, monkeypatch, issued, window, still_listed):
+    """Read the history list of the issue date, or the complete list if the date is unknown."""
+    from types import SimpleNamespace
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
+    monkeypatch.setattr(fetch_cache, "sleep", lambda _: None)
+    rows = [source_row("1")]
+    older = source_row("2", 행정규칙ID="456", 발령일자=issued)
+    unrelated = source_row("9", 행정규칙ID="789", 발령일자=issued)
+    cache.put_detail("1", detail("1"))
+    cache.put_detail("2", detail("2", issue=issued).replace(b">123<", b">456<"))
+    previous = snapshot.write_current_snapshot(rows + [older])
+    windows = []
+
+    def search(page, *, date_range, history, **kwargs):
+        assert page == 1 and history is True
+        windows.append(date_range)
+        listed = [unrelated, older] if still_listed else [unrelated]
+        return {"totalCnt": len(listed), "admrules": listed}
+
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [] if "date_range" in kwargs else rows)
+    monkeypatch.setattr(fetch_cache, "search_admrules", search)
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(
+        content=detail("1") if params["ID"] == "1" else "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()))
+    if still_listed:
+        with pytest.raises(api_client.NoResultError, match="Missing live details"):
+            update.run(repo=tmp_path / "out", workers=1)
+        assert windows == [window, window]
+        assert snapshot.load_current_snapshot() == previous
+        assert not (tmp_path / "out").exists()
+    else:
+        update.run(repo=tmp_path / "out", workers=1)
+        assert windows == [window]
+        assert snapshot.load_current_snapshot()["excluded"] == [
+            {"id": "456", "serial": "2", "reason": "live_detail_no_result"}]
+
+
+def test_withdrawal_check_uses_the_original_issue_date_of_a_published_document(tmp_path, monkeypatch):
+    """A published document shows a date before 1970 as 1970-01-01."""
+    from datetime import date
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", detail("1", issue="19600101"))
+    cache.put_detail("2", detail("2", issue="19650301"))
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    import_from_cache(repo, commit=True)
+    (cache.CACHE_DIR / "2.xml").unlink()
+
+    def live(serial, *, refresh):
+        if serial == "2":
+            raise api_client.NoResultError("no result", {serial: {None}})
+        return cache.get_detail(serial)
+
+    monkeypatch.setattr(api_client, "get_admrule_detail", live)
+    reads = []
+    rows = [source_row("1", 발령일자="19600101")]
+    selection = snapshot.write_current_snapshot(rows, history_entries=[], repo=repo,
+                                                read_history=lambda serials, issued: reads.append((serials, issued)) or [])
+    assert reads == [({"2"}, {date(1965, 3, 1)})]
+    assert selection["rules"] == {"123": "1"}
+    assert selection["excluded"] == [{"id": "123", "serial": "2", "reason": "live_detail_no_result"}]
+
+
+@pytest.mark.parametrize("outcome", ["withdrawn", "listed", "recovered"])
+def test_new_collection_finds_a_missing_revision_that_left_the_current_list(tmp_path, monkeypatch, outcome):
+    """The next list can show the revision only as history outside the daily window."""
+    from types import SimpleNamespace
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
+    monkeypatch.setattr(fetch_cache, "sleep", lambda _: None)
+    cache.put_detail("1", detail("1"))
+    rows = [source_row("1")]
+    older = source_row("2", 행정규칙ID="456", 발령일자="20100101")
+    currents = iter([[*rows, older], rows])
+    monkeypatch.setattr(update, "fetch_all_current",
+                        lambda **kwargs: [] if "date_range" in kwargs else next(currents))
+    windows = []
+
+    def search(page, *, date_range, **kwargs):
+        windows.append(date_range)
+        history = [source_row("9", 행정규칙ID="789")] + ([] if outcome == "withdrawn" else [{**older, "현행연혁구분": "연혁"}])
+        return {"totalCnt": len(history), "admrules": history}
+
+    monkeypatch.setattr(fetch_cache, "search_admrules", search)
+    found = detail("2", issue="20100101", status="N").replace(b">123<", b">456<")
+    missing = "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
+    calls = []
+
+    def request(url, params):
+        if params["ID"] == "1":
+            return SimpleNamespace(content=detail("1"))
+        calls.append(params["ID"])
+        return SimpleNamespace(content=found if outcome == "recovered" and len(calls) > 2 else missing)
+
+    monkeypatch.setattr(api_client, "_request", request)
+    if outcome == "listed":
+        with pytest.raises(api_client.NoResultError, match="listed revisions"):
+            update.run(repo=tmp_path / "out", workers=1)
+        assert snapshot.load_current_snapshot() is None
+    else:
+        update.run(repo=tmp_path / "out", workers=1)
+        assert snapshot.load_current_snapshot()["rules"] == {"123": "1"}
+    assert windows == ["20100101~20100101"]
+    assert calls == ["2"] * {"withdrawn": 2, "listed": 4, "recovered": 3}[outcome]
+    assert cache.get_detail("2") == (found if outcome == "recovered" else None)

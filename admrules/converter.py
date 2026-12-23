@@ -6,14 +6,13 @@ import unicodedata
 from pathlib import Path
 from xml.etree import ElementTree
 
-from core.xml import parse_xml
-
 import yaml
 
 from core.attachments import annotate_attachments, append_section
 from core.markdown import escape_accidental_markdown_links
 
 from .config import VALID_ADMRULE_TYPES
+from .detail_xml import parse_detail
 from .cache import detail_serial
 
 _MAX_STEM_BYTES = 180
@@ -507,7 +506,7 @@ def _source_attachment_nodes(root: ElementTree.Element, *, include_unlinked: boo
 
 
 def has_current_content(raw: bytes) -> bool:
-    root, _raw = parse_xml(raw, context="admrule current content")
+    root, _raw = parse_detail(raw, context="admrule current content")
     return bool(_plain_text(root) or _source_attachment_nodes(root))
 
 
@@ -636,7 +635,7 @@ def _render_structured_body(title: str, body: str) -> str:
 
 
 def xml_to_markdown(raw_xml: bytes | str, attachment_metadata: list[dict] | None = None) -> str:
-    root, _raw = parse_xml(raw_xml, context="admrule conversion")
+    root, _raw = parse_detail(raw_xml, context="admrule conversion")
     metadata = _metadata_from_xml(root)
     attachments = attachment_metadata if attachment_metadata is not None else _attachment_nodes(root)
     body = _plain_text(root)

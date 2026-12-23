@@ -16,14 +16,16 @@ from core import quota_budget as budget
 from core.atomic_io import atomic_write_bytes
 from core.attachments import effective_rendering
 from core.publication import document_fields, revision_evidence
-from core.xml import parse_xml
 
 from . import cache
 from .config import VALID_ADMRULE_TYPES
 from .converter import get_admrule_path, has_current_content, is_repeal_revision, xml_to_markdown
+from .detail_xml import parse_detail
 from .snapshot import RebuildRequired
 
 active: ContextVar['SourceRun | None'] = ContextVar('admrule_update', default=None)
+# False only while a full fetch skips the daily limit at the request of the caller.
+check_daily_limit: ContextVar[bool] = ContextVar('admrule_check_daily_limit', default=True)
 _budget_lock = Lock()
 
 
@@ -78,6 +80,12 @@ def charge_attempt() -> None:
     check_budget(1, charge=True)
 
 
+def record_attempt() -> None:
+    """Count one attempt of a full fetch that skips the daily limit."""
+    with _budget_lock:
+        budget.record_requests(1, corpus='admrules')
+
+
 def digest(data: bytes) -> str:
     return sha256(data).hexdigest()
 
@@ -102,7 +110,7 @@ def verify_attachments(raw: bytes, content: bytes) -> list:
     items = document_fields(content, cached=False).get('첨부파일') or []
     if not effective_rendering():
         return []
-    root, _ = parse_xml(raw, context='source attachments')
+    root, _ = parse_detail(raw, context='source attachments')
     original = _attachment_nodes(root, include_unlinked=True)
     if not _plain_text(root):
         original += _source_attachment_nodes(root, include_unlinked=True)
@@ -125,16 +133,12 @@ class SourceRun:
         from .identity_reissue import find_reissued
         from .same_edition import read_edition
 
-        self.directory = cache.CACHE_DIR / 'source-evidence' / uuid4().hex
         self.originals = {key: frozenset(values) for key, values in state.originals.items() if len(values) > 1}
-        self.snapshot = None
-        self.observed = {}
-        self.decisions = {}
         evidence = revision_evidence(state)
         # Serials with a reissued rule ID (#116). Keep only this summary, not the publication state.
         self.reissued = {} if repo is None else find_reissued(repo, state, evidence)
-        # The rule ID by serial. A reissued serial has None until capture() sets the source ID.
-        self.targets = dict.fromkeys(self.reissued)
+        self.targets = {}
+        self.restart()
         for (identity, serial), entries in list(self.originals.items()):
             if serial in self.reissued:
                 continue
@@ -146,11 +150,20 @@ class SourceRun:
             else:  # Later checks compare the cached detail with the publications of this edition (#117).
                 del self.originals[identity, serial]
 
+    def restart(self) -> None:
+        """Start one collection without the responses and the decisions of an earlier one."""
+        self.directory = cache.CACHE_DIR / 'source-evidence' / uuid4().hex
+        self.snapshot = None
+        self.observed = {}
+        self.decisions = {}
+        # The rule ID by serial. A reissued serial has None until capture() sets the source ID.
+        self.targets.update(dict.fromkeys(self.reissued))
+
     def capture(self, serial: str, raw: bytes) -> None:
         from .import_admrules import metadata_from_raw
 
         identity = self.targets[serial]
-        root, _ = parse_xml(raw, context='admrule source observation')
+        root, _ = parse_detail(raw, context='admrule source observation')
         metadata = metadata_from_raw(raw)
         if serial in self.reissued:
             identity = metadata['행정규칙ID']

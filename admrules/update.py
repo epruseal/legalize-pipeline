@@ -6,6 +6,7 @@ import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
 
 from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
@@ -15,8 +16,7 @@ from core.recovery import pending
 
 from . import absent_published_details, source_run
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
-from .fetch_cache import fetch_all_current, fetch_details, recover_details
-from .git_engine import committed_serials as _committed_serials
+from .fetch_cache import fetch_all_current, fetch_details, listed_history, recover_details, retry_source_change
 from .import_admrules import import_from_cache
 from .snapshot import RebuildRequired, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
 
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 
 def _date_range(days: int) -> str:
-    today = datetime.now()
+    today = datetime.now(ZoneInfo("Asia/Seoul"))
     since = today - timedelta(days=days)
     return f"{since:%Y%m%d}~{today:%Y%m%d}"
 
@@ -162,16 +162,32 @@ def run(
         source_run.active.reset(token)
 
 
-def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial):
+@retry_source_change
+def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial, *,
+             _recheck=None):
+    active_run = source_run.active.get()
+    if active_run is not None:
+        active_run.restart()  # A retry must not mix the responses of two source versions.
     date_range = _date_range(days)
     logger.info("searching administrative rules in date range %s", date_range)
     entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit, date_range=date_range)
     full_run = limit is None and knd is None and not org
     current = fetch_all_current(history=False) if full_run else []
     current_serials = _current_serials(entries + current, limit)
-    committed_serials = _committed_serials(repo) if commit else set()
+    unpublished = None
+    if full_run and commit:
+        # Use the publication evidence. A commit message alone does not prove a publication.
+        from core.publication import publication_state, revision_evidence
+        unpublished = set(current_serials) - revision_evidence(publication_state(repo)).keys()
+    _recheck = _recheck or {}
+    if gone := _recheck.keys() - set(current_serials):
+        # A revision without a detail left the lists of this run. The history list can still have it.
+        entries = entries + listed_history(gone, set().union(*(_recheck[serial] for serial in gone)))
+        current_serials = _current_serials(entries + current, limit)
     import_serials = current_serials
-    fetch_counter = fetch_details(entries + current, workers=workers, limit=limit, **({"refresh_current": True} if full_run else {}))
+    fetch_counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run,
+                                  unpublished=unpublished,
+                                  recheck=_recheck)
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     if full_run and fetch_errors:
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")
@@ -186,7 +202,8 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         _require_published_details(cache, revision_evidence(publication_state(repo)))
     if full_run:
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
-                                           observed_serials=observed_serials)
+                                           observed_serials=observed_serials,
+                                           read_history=listed_history)
         if commit:
             from core.publication import publication_state, revision_evidence
             published_serials = set(revision_evidence(publication_state(repo)))
