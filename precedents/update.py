@@ -229,7 +229,7 @@ def _collect_recent_ids(days: int) -> tuple[list[dict], bool]:
     all_precs: list[dict] = []
     seen: set[str] = set()
     page = 1
-    total = received = 0
+    total = received = missing = 0
 
     while True:
         result = search_precedents(
@@ -238,6 +238,7 @@ def _collect_recent_ids(days: int) -> tuple[list[dict], bool]:
         )
         total = max(total, result["totalCnt"])  # If the source removes a row, the next page skips one.
         received += len(result["precedents"])
+        missing += sum(not prec.get("판례일련번호") for prec in result["precedents"])
 
         for prec in result["precedents"]:
             prec_id = prec.get("판례일련번호", "")
@@ -253,10 +254,11 @@ def _collect_recent_ids(days: int) -> tuple[list[dict], bool]:
             break
         page += 1
 
-    if received < total:
-        logger.error(f"The precedent list is incomplete: totalCnt={total} received={received}")
+    complete = received >= total and not missing
+    if not complete:
+        logger.error(f"The precedent list is incomplete: totalCnt={total} received={received} without_serial={missing}")
     all_precs.sort(key=_precedent_sort_key)
-    return all_precs, received >= total
+    return all_precs, complete
 
 
 def run(

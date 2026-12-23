@@ -84,7 +84,7 @@ python -m precedents.fetch_cache --skip-list  # precedent_ids.json 재사용
 2. 각 판례의 상세 XML을 병렬로 다운로드
 3. 이미 캐시된 항목은 자동으로 건너뜀
 4. 수집된 ID 목록을 `precedent_ids.json`에 저장 (수집일시 포함, 이후 `--skip-list` 재사용)
-5. 목록 응답에 `totalCnt`가 없으면 오류로 멈춤. 받은 행이 가장 큰 `totalCnt`보다 적거나 전체가 0건이면 목록을 저장하지 않음. 이때 받은 판례의 상세는 저장하고, 오류 1건으로 세어 종료 코드 1로 끝남(#209)
+5. 목록 응답에 `totalCnt`가 없으면 오류로 멈춤. 받은 행이 가장 큰 `totalCnt`보다 적거나, 일련번호가 없는 행이 있거나, 전체가 0건이면 목록을 저장하지 않음. 이때 받은 판례의 상세는 저장하고, 오류 1건으로 세어 종료 코드 1로 끝남(#209)
 
 ### 캐시 → Markdown 변환 (`import_precedents`)
 
@@ -109,11 +109,11 @@ python -m precedents.update --days 180 --id-overlap 2000 --id-probe-horizon 500 
 `.github/workflows/daily-precedent-update.yml`이 매일 이 명령을 실행합니다.
 
 - `--output-dir`는 자기 Git 저장소의 최상위 폴더여야 합니다. 아니면(bare 저장소 포함) 원천에 요청하거나 파일을 쓰기 전에 오류로 끝납니다(#168). `--dry-run`은 확인하지 않습니다.
-- 후보마다 상세 조회, Markdown 쓰기, 커밋을 하고 실패한 후보는 `errors`로 센 뒤 다음 후보로 진행합니다. 상세 API 조회 실패(일시적 실패 포함), 상세 캐시 읽기와 쓰기 실패, XML 파싱과 경로 계산과 Markdown 변환의 예외, Markdown 쓰기 실패, `git add`/`status`/`commit`/`rev-parse` 실패가 `errors`에 듭니다. 상세 조회의 무결과(`no_result`)와 변경 없음은 오류가 아닙니다. 무결과는 루트가 `Law`이고 "일치하는 판례가 없습니다" 문구가 있는 응답입니다. `PrecService`도 무결과도 아닌 응답은 `errors`로 세며, 캐시와 무결과 목록에 남기지 않습니다(#208). `판례정보일련번호`가 비었거나 요청한 번호와 다른 `PrecService`도 같습니다(#211). 캐시에 이미 있는 `PrecService`가 아닌 XML은 오류로도 무결과로도 세지 않고 건너뜁니다. `git rev-parse`는 커밋 뒤에 실행하므로 이 실패에서는 `committed`가 실제 커밋 수보다 작을 수 있습니다.
+- 후보마다 상세 조회, Markdown 쓰기, 커밋을 하고 실패한 후보는 `errors`로 센 뒤 다음 후보로 진행합니다. 상세 API 조회 실패(일시적 실패 포함), 상세 캐시 읽기와 쓰기 실패, XML 파싱과 경로 계산과 Markdown 변환의 예외, Markdown 쓰기 실패, `git add`/`status`/`commit`/`rev-parse` 실패가 `errors`에 듭니다. 상세 조회의 무결과(`no_result`)와 변경 없음은 오류가 아닙니다. 무결과는 루트가 `Law`이고 `result`에 "실패"가 없으며 "일치하는 판례가 없습니다" 문구가 있는 응답입니다. 날짜 검색에 나온 후보의 무결과만 무결과 목록에 적고, 일련번호 창에서만 나온 후보의 무결과는 적지 않습니다. `PrecService`도 무결과도 아닌 응답은 `errors`로 세며, 캐시와 무결과 목록에 남기지 않습니다(#208). `판례정보일련번호`가 비었거나 요청한 번호와 다른 `PrecService`도 같습니다(#211). 캐시에 이미 있는 `PrecService`가 아닌 XML은 오류로도 무결과로도 세지 않고 건너뜁니다. `git rev-parse`는 커밋 뒤에 실행하므로 이 실패에서는 `committed`가 실제 커밋 수보다 작을 수 있습니다.
 - 일련번호 창의 기준인 최대 `판례일련번호`는 HEAD에 커밋된 문서에서 구합니다. Git index를 쓰지 않으므로 index 파일이 없거나 항목이 빠져도 창이 같습니다(#159). 커밋하지 않은 추가, 수정, 삭제는 반영하지 않습니다. HEAD나 HEAD의 문서를 읽지 못하면 `Cannot read the precedent IDs from HEAD` 경고를 남기고 index에 있는 문서에서 구합니다. index도 읽지 못하면(Git 저장소가 아니거나 Git을 실행할 수 없을 때 포함) 폴더의 문서에서 구합니다. 커밋이 없는 저장소에서도 이 경고가 나오며 오류가 아닙니다. 일련번호를 하나도 찾지 못하면 `Skipping ID window probe` 로그를 남기고 창 탐색을 건너뜁니다. 이것만으로는 실행이 실패하지 않습니다.
 - 쓸 경로에 일련번호가 다른 문서가 있으면 파일 이름에 `_{판례일련번호}`를 붙입니다. 작업 트리에 그 파일이 없으면 HEAD에서 확인하므로, checkout이 끝나지 않은 저장소에서도 커밋된 다른 판례를 덮어쓰지 않습니다(#159). 같은 판례가 접미사가 있거나 없는 이름으로 이미 있으면, 처리 순서나 다른 판례의 실패와 관계없이 그 경로를 다시 씁니다(#118, #176). HEAD에 그 문서가 있는데 읽지 못하거나 HEAD가 손상되었으면 파일을 쓰지 않고 그 후보를 `errors`로 셉니다.
 - sparse checkout으로 판례 폴더를 뺀 저장소에는 이 명령을 쓰지 않습니다. 창 탐색은 HEAD를 읽어 동작하지만, 찾은 판례의 `git add`가 실패하므로 `errors`로 세고 종료 코드 1로 끝납니다. 커밋된 문서는 바뀌지 않습니다.
-- 실행이 끝나면 `found= date_found= id_window_found= committed= no_result= errors=` 줄을 출력합니다. `errors`가 0이 아니면 그 뒤 `Precedent update incomplete: errors=<n>` 메시지(stderr)와 종료 코드 1로 끝납니다(#103). `--dry-run`도 같습니다. 목록 검색 실패(`totalCnt`가 없는 응답 포함), 무결과 목록(`_no_result_ids.txt`)의 읽기나 기록 실패는 통계 줄 없이 실행을 멈추고 0이 아닌 종료 코드로 끝납니다. 받은 행이 가장 큰 `totalCnt`보다 적으면 받은 후보는 처리하고 `errors`에 1을 더합니다(#209).
+- 실행이 끝나면 `found= date_found= id_window_found= committed= no_result= errors=` 줄을 출력합니다. `errors`가 0이 아니면 그 뒤 `Precedent update incomplete: errors=<n>` 메시지(stderr)와 종료 코드 1로 끝납니다(#103). `--dry-run`도 같습니다. 목록 검색 실패(`totalCnt`가 없는 응답 포함), 무결과 목록(`_no_result_ids.txt`)의 읽기나 기록 실패는 통계 줄 없이 실행을 멈추고 0이 아닌 종료 코드로 끝납니다. 받은 행이 가장 큰 `totalCnt`보다 적거나 일련번호가 없는 행이 있으면 받은 후보는 처리하고 `errors`에 1을 더합니다(#209).
 - `--dry-run`은 파일을 쓰지 않습니다. Markdown과 커밋을 만들지 않고, 상세 캐시(`{판례일련번호}.xml`)와 무결과 목록(`_no_result_ids.txt`)도 바꾸지 않습니다(#121). 무결과 목록에 적힌 판례는 이후 실행이 다시 조회하지 않으므로 미리보기 실행은 그 결과를 남기지 않습니다. 쓸 경로와 적을 무결과 일련번호는 `[dry-run]` 로그로 보고합니다. 목록 검색과 상세 조회 요청은 실제 실행과 같이 보내며, 받은 상세를 저장하지 않으므로 다음 실행이 다시 요청합니다. 이 명령은 dry-run과 실제 실행 모두 일일 요청 원장(`law_api_quota_budget.json`)을 기록하지 않습니다.
 - 실패한 실행에서 이미 만든 커밋은 로컬 저장소에 남습니다. 워크플로는 이 명령이 실패해도 파일 이름 길이 점검과 stale 파일 제거를 실행하고, 둘 다 통과하면 그 실행의 성공 커밋을 push합니다. 마지막 단계가 `The precedent update failed` 오류를 남기고 job을 실패로 끝냅니다(#118).
 - 파일 이름 길이 점검이나 stale 파일 제거가 실패하면 push하지 않습니다. 준비 단계의 실패, 취소와 시간 초과도 같습니다. 원격의 게시 이력은 바뀌지 않습니다. 다음 실행은 원격 main을 새로 checkout하므로 그 실행의 커밋은 버려지고, 아래 조건에서만 다시 게시됩니다.

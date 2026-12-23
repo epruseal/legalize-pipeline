@@ -39,12 +39,14 @@ def fetch_all_ids() -> tuple[list[str], bool]:
     seen: set[str] = set()
     page = 1
     total = 0
+    missing = 0  # Rows without a serial
     received = 0  # Repeated rows count. A row moves to the next page when the source adds a precedent.
 
     while True:
         result = search_precedents(query="", page=page, display=100, sort="dasc")
         total = max(total, result["totalCnt"])  # If the source removes a row, the next page skips one.
         received += len(result["precedents"])
+        missing += sum(not prec.get("판례일련번호") for prec in result["precedents"])
 
         for prec in result["precedents"]:
             prec_id = prec.get("판례일련번호", "")
@@ -58,9 +60,9 @@ def fetch_all_ids() -> tuple[list[str], bool]:
             break
         page += 1
 
-    if not 0 < total <= received:
+    if missing or not 0 < total <= received:
         # The full list is never empty. Do not save it. --skip-list must not use an incomplete list (#209).
-        logger.error(f"The precedent list is incomplete: totalCnt={total} received={received}")
+        logger.error(f"The precedent list is incomplete: totalCnt={total} received={received} without_serial={missing}")
         return all_ids, False
 
     # Save for future --skip-list runs
