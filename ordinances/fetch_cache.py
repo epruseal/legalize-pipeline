@@ -22,7 +22,6 @@ from . import (
 from .api_client import (
     NoResultError,
     UpstreamXMLFailure,
-    error_pages,
     get_ordinance_detail,
     search_ordinances,
 )
@@ -213,9 +212,11 @@ def _fetch_detail_task(
     counter: Counter,
     quota: _QuotaBatch,
     refresh_cached: bool = False,
-    retry_entry: dict | None = None,
+    entry: dict | None = None,
+    unsettled: set[str] | None = None,
     defer_source_errors: bool = False,
 ) -> None:
+    unsettled = set() if unsettled is None else unsettled
     cache_key = str(ordinance_mst or ordinance_id)
     refresh = ordinance_mst in deferred_revisions.load_entries()
     if not refresh and cache.get_detail(cache_key, historical=bool(ordinance_mst)) is not None:
@@ -228,7 +229,8 @@ def _fetch_detail_task(
             ordinance_id,
             mst=ordinance_mst,
             **({"refresh": True} if refresh else {}),
-            **({"retry_entry": retry_entry} if retry_entry else {}),
+            entry=entry,
+            unsettled=unsettled,
             on_request_attempt=quota.record_attempt,
         )
         # mark_detail_processed 를 부르지 않는다: 재개 판정은 cache.get_detail
@@ -237,12 +239,12 @@ def _fetch_detail_task(
         # 소비자도 없다.
         counter.inc("fetched")
     except NoResultError:
-        if ordinance_mst and not refresh and not retry_entry and ordinance_mst not in error_pages:
+        if ordinance_mst and not refresh and ordinance_mst not in unsettled:
             cache.add_no_result_serial(ordinance_mst)
             counter.inc("no_result")
             return
         logger.exception("No ordinance detail ID=%s", ordinance_id)
-        append_failure({"자치법규ID": ordinance_id, "자치법규일련번호": "", "reason": "detail_fetch_failed"})
+        append_failure({"자치법규ID": ordinance_id, "자치법규일련번호": ordinance_mst, "reason": "detail_fetch_failed"})
         counter.inc("errors")
     except Exception as exc:
         if defer_source_errors and isinstance(exc, UpstreamXMLFailure) and not refresh:
@@ -251,21 +253,22 @@ def _fetch_detail_task(
             isinstance(exc, requests.HTTPError)
             and ordinance_mst
             and not refresh
-            and not retry_entry
-            and ordinance_mst not in error_pages
+            and ordinance_mst not in unsettled
             and exc.response is not None
             and exc.response.status_code == 404
         ):
             cache.add_no_result_serial(ordinance_mst)
             counter.inc("no_result")
             return
-        entry = None if refresh or retry_entry else detail_failure_allowlist.accepted_entry(ordinance_mst, exc)
-        if entry is not None:
+        known = None
+        if not refresh and ordinance_mst not in unsettled:
+            known = detail_failure_allowlist.accepted_entry(ordinance_mst, exc)
+        if known is not None:
             logger.warning(
                 "Known upstream ordinance detail failure MST=%s: %s [%s]",
                 ordinance_mst,
                 exc,
-                entry["reason"],
+                known["reason"],
             )
             counter.inc("known_failures")
             return
@@ -281,18 +284,24 @@ def fetch_details(
     *,
     refresh_cached: bool = False,
     source_failures: dict[str, str] | None = None,
+    unsettled: set[str] | None = None,
 ) -> Counter:
+    """Fetch details. Pass the same ``unsettled`` set to each pass of one run.
+
+    It holds the unresolved serials and the serials that returned a CDATA error page in the run.
+    An absence response for them contradicts that page, so the run does not record it.
+    """
+    if unsettled is None:
+        unsettled = set(cache.load_unresolved())
     ids = []
     seen = set()
-    unresolved = cache.load_unresolved()
     for entry in entries:
         ordinance_id = str(entry.get("자치법규ID", ""))
         ordinance_mst = str(entry.get("자치법규일련번호", ""))
         cache_key = ordinance_mst or ordinance_id
         if ordinance_id and cache_key and cache_key not in seen:
             seen.add(cache_key)
-            retry = ordinance_mst in unresolved or ordinance_mst in error_pages
-            ids.append((ordinance_id, ordinance_mst, entry if retry else None))
+            ids.append((ordinance_id, ordinance_mst, entry))
     if limit is not None:
         ids = ids[:limit]
 
@@ -305,11 +314,11 @@ def fetch_details(
 
     def submit_next() -> bool:
         try:
-            ordinance_id, ordinance_mst, retry_entry = next(source)
+            ordinance_id, ordinance_mst, entry = next(source)
         except StopIteration:
             return False
         pending.add(pool.submit(_fetch_detail_task, ordinance_id, ordinance_mst, counter, quota, refresh_cached,
-                                retry_entry, source_failures is not None))
+                                entry, unsettled, source_failures is not None))
         return True
 
     for _ in range(min(workers, len(ids))):
@@ -423,8 +432,11 @@ def main() -> None:
         len(fetch_entries),
     )
     source_failures = {}
-    counter = fetch_details(fetch_entries, workers=args.workers, limit=args.limit,
-                            **({"source_failures": source_failures} if full_history else {}))
+    # Both passes share this state, so a transient error in the first pass does not hide a CDATA error.
+    source_state = {"unsettled": set(cache.load_unresolved())}
+    if full_history:
+        source_state["source_failures"] = source_failures
+    counter = fetch_details(fetch_entries, workers=args.workers, limit=args.limit, **source_state)
     cached, fetched, errors = counter.snapshot()
     known = counter.snapshot_all().get("known_failures", 0)
     no_result = counter.snapshot_all().get("no_result", 0)
@@ -438,7 +450,7 @@ def main() -> None:
             )
             if not args.skip_quota_check:
                 ensure_headroom(expected_requests=len(recovery_entries), corpus="ordinances")
-            recovery = fetch_details(recovery_entries, workers=args.workers, limit=args.limit)
+            recovery = fetch_details(recovery_entries, workers=args.workers, limit=args.limit, **source_state)
             recovery_stats = recovery.snapshot_all()
             logger.info("ordinance detail recovery done: %s", recovery_stats)
             cached += recovery_stats["cached"]

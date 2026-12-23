@@ -7,11 +7,15 @@ from collections.abc import Callable, Collection
 from datetime import UTC, date, datetime
 from heapq import nsmallest
 from pathlib import Path
+from xml.etree import ElementTree
+
+import requests
+
+from core.quota_run import QuotaError
 
 from . import cache, deferred_revisions, detail_failure_allowlist
 from .api_client import (
     NoResultError,
-    UpstreamXMLFailure,
     live_detail,
     search_ordinances,
     validate_recovery,
@@ -118,31 +122,30 @@ def verify(errors: dict[str, str], history: list[dict], current: list[dict],
     healthy = set()
     broken = set()
 
+    def key(item: dict) -> tuple:
+        # The lists can disagree on the ID of a serial, so a serial alone does not name an original.
+        return item[SERIAL], item[IDENTITY], item[DAY], item.get("제개정구분명") == "폐지"
+
     def probe(item: dict) -> None:
-        if item[SERIAL] not in healthy:
+        if key(item) not in healthy:
             raw = live_detail(item[IDENTITY], mst=item[SERIAL], on_request_attempt=attempt)
             validate_recovery(item, raw)
-            healthy.add(item[SERIAL])
+            healthy.add(key(item))
 
     def working_control(row: dict) -> dict:
-        # The first choice can be another CDATA error without a record yet, or an original without
-        # a body. Try the next one. Other request errors stop the verification.
+        # One valid original is enough, so a bad candidate must not block the others. It can be a
+        # CDATA error without a record yet, an original without a body, or a revision that is gone.
         for item in _controls(row, controls[row[ORG]]):
-            if item[SERIAL] in healthy:
-                return item
-            if item[SERIAL] in broken:
+            if key(item) in broken:
                 continue
             try:
-                raw = live_detail(item[IDENTITY], mst=item[SERIAL], on_request_attempt=attempt)
-            except UpstreamXMLFailure:
-                broken.add(item[SERIAL])
+                probe(item)
+            except QuotaError:
+                raise
+            except (requests.RequestException, ElementTree.ParseError, RuntimeError, ValueError) as exc:
+                logger.warning("Cannot use ordinance MST=%s as a control: %s", item[SERIAL], exc)
+                broken.add(key(item))
                 continue
-            try:
-                validate_recovery(item, raw)
-            except (RuntimeError, ValueError):
-                broken.add(item[SERIAL])
-                continue
-            healthy.add(item[SERIAL])
             return item
         raise RuntimeError(f"No independent control for ordinance {row[SERIAL]}")
 

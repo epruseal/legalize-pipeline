@@ -6,6 +6,7 @@ import sys
 import pytest
 import requests
 
+from core.quota_run import QuotaError
 from ordinances import api_client, cache, fetch_cache, source_errors
 
 
@@ -51,8 +52,6 @@ def batch(tmp_path, monkeypatch):
     monkeypatch.setattr(api_client, "MAX_RETRIES", 1)
     monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
     monkeypatch.setattr(api_client._throttle, "wait", lambda: None)
-    monkeypatch.setattr(api_client, "error_pages", pages := set())
-    monkeypatch.setattr(fetch_cache, "error_pages", pages)
     monkeypatch.setattr(source_errors, "published_serials", lambda repo: {"123457"})
     history = [OLD, CURRENT, CONTROL]
     current = [CURRENT, CONTROL]
@@ -432,19 +431,128 @@ NO_RESULT_XML = "<Law>일치하는 자치법규가 없습니다.</Law>".encode()
     [page(), response(page(), 500), response(b"", 404)],
     [response(b"", 500), page(), response(b"", 404)],
     [response(b"", 500), page(), NO_RESULT_XML],
+    [response(page(), 500), response(b"", 404), response(b"", 404)],
+    [response(page(), 500), NO_RESULT_XML, NO_RESULT_XML],
+    [response(page(), 404), response(b"", 404)],
 ])
 def test_absence_after_an_error_page_is_never_recorded(batch, monkeypatch, replies_in_run):
     run, _, _, replies, calls = batch
-    replies["123456"] = replies_in_run
+    replies["123456"] = list(replies_in_run)
     with pytest.raises(SystemExit, match="errors=1"):
         run()
-    assert calls.count("123456") == 3
+    assert calls.count("123456") == len(replies_in_run)
     assert not cache.load_no_result_serials() and not cache.load_unresolved()
     assert cache.get_detail("123456", historical=True) is None
     # The next run accepts a valid original.
     replies["123456"] = detail(OLD)
     run()
     assert cache.get_detail("123456", historical=True) == detail(OLD)
+
+
+@pytest.mark.parametrize("first", [page(), response(page(), 500)], ids=["page_200", "page_500"])
+@pytest.mark.parametrize("wrong", [dict(OLD, 공포일자="20260101"), dict(OLD, 제개정구분명="폐지")], ids=["day", "repeal"])
+def test_original_right_after_an_error_page_must_match_the_listing(batch, first, wrong):
+    """The first fetch has no record of the revision, so only this request saw the error page."""
+    run, _, _, replies, _ = batch
+    replies["123456"] = [first, detail(wrong), detail(wrong)]
+    with pytest.raises(SystemExit, match="errors=1"):
+        run()
+    assert cache.get_detail("123456", historical=True) is None
+    replies["123456"] = [first, detail(OLD)]
+    run()
+    assert cache.get_detail("123456", historical=True) == detail(OLD)
+
+
+def test_absence_without_an_error_page_is_recorded_after_one_request(batch):
+    run, _, _, replies, calls = batch
+    replies["123456"] = response(b"", 404)
+    run()
+    assert calls.count("123456") == 1 and cache.load_no_result_serials() == {"123456"}
+
+
+def test_absence_in_a_later_run_of_the_same_process_is_recorded(batch):
+    run, _, _, replies, _ = batch
+    replies["123456"] = [page(), response(b"", 404), response(b"", 404)]
+    with pytest.raises(SystemExit):
+        run()
+    replies["123456"] = response(b"", 404)
+    run()
+    assert cache.load_no_result_serials() == {"123456"}
+
+
+def test_transient_error_before_the_error_pages_does_not_block_the_record(batch):
+    run, _, _, replies, _ = batch
+    replies["123456"] = [response(b"", 500), page(), page(), page()]
+    run()
+    assert set(cache.load_unresolved()) == {"123456"}
+
+
+def test_successor_with_a_conflicting_id_is_not_a_control(batch):
+    """The history lists the serial of the successor under another ID, as the only control."""
+    run, history, _, _, _ = batch
+    history[:] = [OLD, dict(CONTROL, 자치법규일련번호=CURRENT["자치법규일련번호"])]
+    with pytest.raises(RuntimeError, match="No independent control"):
+        run()
+    assert not cache.load_unresolved()
+
+
+@pytest.mark.parametrize("gone", [response(b"", 404), NO_RESULT_XML, response(b"", 500), b"<broken",
+                                  [page("345678"), detail(entry("345678", "30"), "")]],
+                         ids=["404", "no_result", "500", "malformed", "page_then_empty"])
+def test_bad_first_control_does_not_block_the_next_one(batch, gone):
+    run, history, _, replies, calls = batch
+    history.insert(0, entry("345678", "30"))
+    replies["345678"] = gone
+    cache.put_detail("345678", detail(entry("345678", "30")), historical=True)
+    run()
+    assert "345678" in calls and "234567" in calls
+    assert set(cache.load_unresolved()) == {"123456"} and not cache.load_no_result_serials()
+
+
+def test_quota_stop_during_a_control_is_not_a_bad_control(batch, monkeypatch):
+    run, _, _, _, _ = batch
+    real = source_errors.live_detail
+
+    def live(identity, *, mst="", **kwargs):
+        if mst == "234567":
+            raise QuotaError("quota")
+        return real(identity, mst=mst, **kwargs)
+
+    monkeypatch.setattr(source_errors, "live_detail", live)
+    with pytest.raises(QuotaError):
+        run()
+    assert not cache.load_unresolved()
+
+
+@pytest.mark.parametrize("case", ["row_missing_on_day", "versions_without_repeal", "current_on_same_day",
+                                  "current_without_id"])
+def test_incomplete_evidence_blocks_the_record(batch, monkeypatch, case):
+    run, history, current, replies, _ = batch
+    if case == "current_on_same_day":
+        history[1] = current[0] = dict(CURRENT, 공포일자=OLD["공포일자"])
+        replies["123457"] = detail(current[0])
+    elif case == "current_without_id":
+        current[1] = dict(CONTROL, 자치법규ID="")
+    else:
+        history.remove(CURRENT)
+        current.remove(CURRENT)
+        replies["ID:10"] = NO_RESULT_XML
+        if case == "versions_without_repeal":
+            history.append(dict(OLD, 자치법규일련번호="123400", 공포일자="20010101"))
+        else:
+            monkeypatch.setattr(source_errors, "search_ordinances", lambda **kw: {
+                "totalCnt": 1, "page": 1, "ordinances": [dict(OLD, 지자체기관명="다른군")]})
+    with pytest.raises(RuntimeError):
+        run()
+    assert not cache.load_unresolved()
+
+
+def test_verification_reads_the_given_repository(batch, monkeypatch, tmp_path):
+    run, _, _, _, _ = batch
+    seen = []
+    monkeypatch.setattr(source_errors, "published_serials", lambda repo: seen.append(repo) or {"123457"})
+    run("--published-repo", str(tmp_path / "published"))
+    assert seen == [tmp_path / "published"]
 
 
 def test_partial_fetch_records_the_source_error_as_a_failure(batch, monkeypatch):

@@ -29,11 +29,6 @@ logger = logging.getLogger(__name__)
 _throttle = Throttle(REQUEST_DELAY_SECONDS)
 
 
-# Serials that returned a CDATA error page in this process. A later absence response for them
-# contradicts that page, so it is not proof that the source has no revision.
-error_pages: set[str] = set()
-
-
 class NoResultError(RuntimeError):
     """Raised when the detail endpoint returns a deterministic no-result XML."""
 
@@ -80,6 +75,7 @@ def _request(
     on_attempt: Callable[[], None] | None = None,
     timeout: float = 30,
     non_retry_statuses: Collection[int] = (),
+    on_error_page: Callable[[str], None] | None = None,
 ) -> requests.Response:
     attempts = 0
     first_page = None
@@ -94,21 +90,18 @@ def _request(
     def check_error(error: requests.RequestException) -> bool:
         nonlocal first_page
         response = error.response
-        error_page = (response is not None and response.status_code == 200
-                      and _invalid_cdata_page(response.content, serial))
-        if error_page:
-            error_pages.add(serial)
-        if response is not None and response.status_code in non_retry_statuses:
-            if serial in error_pages:
-                raise RuntimeError(f"Changed upstream error for ordinance {serial}") from error
-            return True
-        if error_page and attempts == 1:
-            first_page = response.content
-        elif error_page and attempts == 2 and response.content == first_page:
-            raise UpstreamXMLFailure(serial, first_page) from error
-        return False
+        if response is None:
+            return False
+        if _invalid_cdata_page(response.content, serial):
+            if on_error_page:
+                on_error_page(serial)
+            if response.status_code == 200 and attempts == 1:
+                first_page = response.content
+            elif response.status_code == 200 and attempts == 2 and response.content == first_page:
+                raise UpstreamXMLFailure(serial, first_page) from error
+        return response.status_code in non_retry_statuses
 
-    response = make_request(
+    return make_request(
         url,
         params,
         throttle=_throttle,
@@ -120,12 +113,6 @@ def _request(
         on_attempt=attempt if serial else on_attempt,
         timeout=timeout,
     )
-    if serial in error_pages:
-        detail = parse_ordinance_xml(response.content)
-        if detail["metadata"]["자치법규일련번호"] != serial:
-            raise RuntimeError(f"Unconfirmed recovery for ordinance {serial}")
-        _require_body(detail)
-    return response
 
 
 def _require_no_api_error(root: ElementTree.Element, context: str) -> None:
@@ -200,9 +187,15 @@ def get_ordinance_detail(
     mst: str = "",
     refresh: bool = False,
     on_request_attempt: Callable[[], None] | None = None,
-    retry_entry: dict | None = None,
+    entry: dict | None = None,
+    unsettled: set[str] | None = None,
 ) -> bytes:
-    """Fetch and cache raw ordinance detail XML."""
+    """Fetch and cache raw ordinance detail XML.
+
+    ``unsettled`` holds the serials whose source returned a CDATA error page. This function adds
+    ``mst`` when it gets such a page. An original for one of them must match ``entry``, its listing.
+    """
+    unsettled = set() if unsettled is None else unsettled
     cache_key = str(mst or ordinance_id)
     historical = bool(mst)
     if not refresh:
@@ -210,15 +203,19 @@ def get_ordinance_detail(
         if cached:
             logger.debug("Cache hit: ordinance detail cache_key=%s", cache_key)
             return cached
-    raw = live_detail(ordinance_id, mst=mst, on_request_attempt=on_request_attempt)
-    if retry_entry:
-        validate_recovery(retry_entry, raw)
+    raw = live_detail(ordinance_id, mst=mst, on_request_attempt=on_request_attempt, on_error_page=unsettled.add)
+    if str(mst) in unsettled:
+        validate_recovery(entry or {}, raw)
     cache.put_detail(cache_key, raw, historical=historical)
     return raw
 
 
 def live_detail(
-    ordinance_id: str, *, mst: str = "", on_request_attempt: Callable[[], None] | None = None,
+    ordinance_id: str,
+    *,
+    mst: str = "",
+    on_request_attempt: Callable[[], None] | None = None,
+    on_error_page: Callable[[str], None] | None = None,
 ) -> bytes:
     """Probe the live source without reading or writing detail caches."""
     params = {"target": "ordin", "type": "XML"}
@@ -230,6 +227,7 @@ def live_detail(
         f"{LAW_API_BASE}/lawService.do",
         params,
         on_attempt=on_request_attempt,
+        on_error_page=on_error_page,
         timeout=DETAIL_REQUEST_TIMEOUT_SECONDS,
         non_retry_statuses={404},
     )
@@ -258,9 +256,5 @@ def validate_recovery(entry: dict, raw: bytes) -> None:
         raise RuntimeError("Ordinance detail does not match the history listing")
     if (entry.get("제개정구분명") == "폐지") != (metadata["제개정구분"] == "폐지"):
         raise RuntimeError("Ordinance repeal status does not match the listing")
-    _require_body(detail)
-
-
-def _require_body(detail: dict) -> None:
-    if detail["metadata"]["제개정구분"] != "폐지" and not any(a["조문내용"].strip() for a in detail["articles"]):
+    if metadata["제개정구분"] != "폐지" and not any(a["조문내용"].strip() for a in detail["articles"]):
         raise RuntimeError("Expected an ordinance body for the listed revision")

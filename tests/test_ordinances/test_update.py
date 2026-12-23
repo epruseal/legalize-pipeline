@@ -414,7 +414,7 @@ def test_update_recovers_revision_from_negative_cache(tmp_path, monkeypatch):
     cache.add_no_result_serial("12345")
     requests = []
 
-    def recovered_detail(ordinance_id, *, mst, on_request_attempt):
+    def recovered_detail(ordinance_id, *, mst, on_request_attempt, **kwargs):
         requests.append(mst)
         on_request_attempt()
         raw = SAMPLE_XML.encode()
