@@ -53,7 +53,9 @@ It deletes such a file from `HEAD` only with a revision of the same identity.
 It does not delete a newer revision, and it does not commit or restore other missing files.
 An import with `--limit` or a partial update does not publish a body that is older than such a file,
 or older than a published repeal. The body waits for recovery, and the command fails.
-If the repeal is not in the input, the import uses the date of its commit. That date is not before 1970, so an earlier body also waits.
+If the repeal is not in the input, the import reads its date from the detail cache.
+Without a date in the detail, it uses the date of the commit. That date is not before 1970, so a body from before 1970 also waits.
+A repeal that had no source date has 2000-01-01 there.
 An import with `--limit`, a partial update or an import without `--commit` reserves the path of each current document.
 With `--commit`, it also reserves the paths of the files that `HEAD` has and the work tree does not.
 A new rule with the same name gets a suffix, also when the owner of the path leaves it in the same import.

@@ -33,7 +33,9 @@ class Collector:
         self.module = {"ordinances": import_ordinances, "admrules": import_admrules}[corpus]
         self.corpus = corpus
         self.details: dict[str, bytes] = {}
-        monkeypatch.setattr(self.module.cache, "get_detail", lambda serial, **kwargs: self.details[serial])
+        self.cached: dict[str, bytes] = {}  # Details that are not in the input.
+        monkeypatch.setattr(self.module.cache, "get_detail",
+                            lambda serial, **kwargs: self.details.get(serial) or self.cached.get(serial))
 
     def run(self, repo: Path, *revisions: tuple, commit: bool = True) -> dict:
         template = ORDINANCE if self.corpus == "ordinances" else ADMRULE
@@ -276,16 +278,44 @@ def test_failed_rule_body_waits_for_recovery_after_the_next_repeal(tmp_path, mon
 
 
 def test_rule_body_after_a_repeal_before_1970(tmp_path, monkeypatch):
-    """The commit of the repeal has 1970-01-01. The input or a later date gives the order."""
+    """The commit of the repeal has 1970-01-01. The detail in the input or in the cache gives the order."""
     collector = Collector("admrules", monkeypatch)
     first, repeal = ("1", "101", "대상", "19600101", "제정"), ("1", "103", "대상", "19650101", "폐지")
     repo = seeded(collector, tmp_path / "input", first, repeal)
     assert collector.run(repo, repeal, ("1", "105", "대상", "19680101", "제정"))["committed"] == 1
     repo = seeded(collector, tmp_path / "later", first, repeal)
     assert collector.run(repo, ("1", "106", "대상", "19700102", "제정"))["committed"] == 1
-    # Without the source date of the repeal, the body waits. It does not bring back a deleted rule.
+    # Without the detail of the repeal, the body waits. It does not bring back a deleted rule.
     repo = seeded(collector, tmp_path / "unknown", first, repeal)
+    repeal_detail = collector.details["103"]
     assert collector.run(repo, ("1", "105", "대상", "19680101", "제정"))["recovery_pending"] == 1
+    repo = seeded(collector, tmp_path / "cached", first, repeal)
+    collector.cached = {"103": repeal_detail}
+    assert collector.run(repo, ("1", "105", "대상", "19680101", "제정"))["committed"] == 1
+
+
+@pytest.mark.parametrize(("corrected", "waits"), [("20230101", True), ("20210101", False), ("", False)], ids=["later", "same", "none"])
+def test_source_can_correct_the_date_of_a_published_repeal(tmp_path, monkeypatch, corrected, waits):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, REPEAL)
+    collector.cached = {"103": ADMRULE.format(id="1", serial="103", name="대상", date=corrected, kind="폐지").encode()}
+    counters = collector.run(repo, ("1", "105", "대상", "20220101", "제정"))
+    assert (counters["committed"], counters.get("recovery_pending", 0)) == (int(not waits), int(waits))
+
+
+@pytest.mark.parametrize(("serial", "waits"), [("102", True), ("104", False)])
+def test_serial_gives_the_order_on_the_day_of_a_repeal(tmp_path, monkeypatch, serial, waits):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, REPEAL)
+    counters = collector.run(repo, ("1", serial, "대상", REPEAL[3], "제정"))
+    assert (counters["committed"], counters.get("recovery_pending", 0)) == (int(not waits), int(waits))
+
+
+def test_import_without_a_commit_does_not_use_the_order_check_of_a_repeal(tmp_path, monkeypatch):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, REPEAL)
+    counters = collector.run(repo, BODY, commit=False)
+    assert (counters["written"], counters.get("recovery_pending", 0)) == (1, 0)
 
 
 def test_rule_body_older_than_a_lost_document_waits_for_recovery(tmp_path, monkeypatch):

@@ -104,6 +104,19 @@ def _document_key(fields: dict) -> tuple[str, tuple]:
     return admrule_identity(fields), _sort_key({"metadata": source, "rel_path": ""})[:2]
 
 
+def _newest_repeal(repeals: dict[str, str]) -> tuple:
+    """Return the newest version of the published repeals, from ``{serial: commit date}``.
+
+    The detail can have a later correction of the date, or a date before 1970, which a commit cannot have.
+    """
+    versions = [()]
+    for serial, date in repeals.items():
+        raw = cache.get_validated_detail(serial)
+        issued = format_date(metadata_from_raw(raw).get("발령일자", "")) if raw else ""
+        versions.append(_document_key({"발령일자": issued or date, "행정규칙일련번호": serial})[1])
+    return max(versions)
+
+
 def _frontmatter_from_markdown(path: Path) -> dict:
     try:
         text = path.read_text(encoding="utf-8")
@@ -326,13 +339,6 @@ def import_from_cache(
         # must not publish an older body after it (#161).
         direct = commit and original_publications is None
         from core.publication import publication_state, published
-        # The commit has 1970-01-01 for an earlier date. Use the source date of a repeal that is in the input.
-        given = {(entry["identity"], entry["serial"]): _sort_key(entry)[:2] for entry in entries if entry["repeal"]}
-
-        def newest(identity: str, repeals: dict[str, str]) -> tuple:
-            return max((given.get((identity, serial)) or _document_key({"발령일자": date, "행정규칙일련번호": serial})[1]
-                        for serial, date in repeals.items()), default=())
-
         for entry in entries:
             entry["markdown"] = (spool / f"{entry.pop('spool')}.md").read_bytes().decode("utf-8")
             try:
@@ -369,7 +375,7 @@ def import_from_cache(
                         defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
                     continue
                 if direct and not entry["repeal"] and _sort_key(entry)[:2] < max(
-                        newest(entry["identity"], repeals), guard.newest_lost(entry["identity"])):
+                        _newest_repeal(repeals), guard.newest_lost(entry["identity"])):
                     logger.warning("Deferred admrule serial=%s: ID=%s has a newer repeal or document in HEAD",
                                    entry["serial"], entry["identity"])
                     defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
