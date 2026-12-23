@@ -91,13 +91,9 @@ def test_failed_search_keeps_the_key_out_of_the_ledger(source, monkeypatch, tmp_
     assert KEY not in laws.failures.FAILED_FILE.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("body,message", [
-    (f"<Law>일치하는 판례가 없습니다. ?OC=other-value {KEY}</Law>", "일치하는 판례가 없습니다. ?OC=*** ***"),
-    (f'<Law xmlns="{KEY}/?OC=other-value"/>', "unexpected root <{***/?OC=***"),
-], ids=["text", "namespace"])
-def test_absent_precedent_hides_the_key_when_the_cache_write_fails(source, monkeypatch, body, message):
+def test_absent_precedent_hides_the_key_when_the_cache_write_fails(source, monkeypatch):
     """The traceback of the write error also shows the error that was handled at that time."""
-    source.body["text"] = body
+    source.body["text"] = f"<Law>일치하는 판례가 없습니다. ?OC=other-value {KEY}</Law>"
 
     def full(prec_id):
         raise OSError(28, "No space left on device")
@@ -107,9 +103,28 @@ def test_absent_precedent_hides_the_key_when_the_cache_write_fails(source, monke
         precedents.fetch_cache._fetch_detail_task("123", Counter())
     absent = error.value.__context__
     assert isinstance(absent, precedents.api_client.NoResultError) and absent.prec_id == "123"
-    assert absent.message.startswith(message)
+    assert absent.message == "일치하는 판례가 없습니다. ?OC=*** ***"
     text = "".join(traceback.format_exception(error.value))
     assert absent.message in text and KEY not in text and "other-value" not in text
+
+
+@pytest.mark.parametrize("body,message", [
+    (f'<Law xmlns="{KEY}/?OC=other-value"/>', "<{***/?OC=***"),
+    (f"<Law>점검 중 ?OC=other-value {KEY}</Law>", "<Law> 점검 중 ?OC=*** ***"),
+    (f"<Law><code>ERR</code><url>OC=other-value</url><msg>{KEY}</msg></Law>", "<Law> ERR OC=*** ***"),
+    # The limit of the message is in the middle of the key.
+    (f"<Law>{'가' * 240} {KEY * 5}</Law>", "가 ***"),
+], ids=["namespace", "text", "elements", "long"])
+@pytest.mark.parametrize("call", ["precedents_search", "precedents_detail"])
+def test_unexpected_precedent_response_hides_the_key(source, caplog, call, body, message):
+    source.body["text"] = body
+    with pytest.raises(RuntimeError, match="Unexpected response") as error:
+        CALLS[call]()
+    assert message in str(error.value) and "synthetic" not in str(error.value) and "other-value" not in str(error.value)
+    counter = Counter()
+    precedents.fetch_cache._fetch_detail_task("123", counter)
+    assert counter.snapshot()[2] == 1 and not precedents.cache.load_no_result_ids()
+    assert "Failed prec_id 123" in caplog.text and "synthetic" not in caplog.text and "other-value" not in caplog.text
 
 
 def test_wrong_admrule_serial_hides_the_key(source, monkeypatch):

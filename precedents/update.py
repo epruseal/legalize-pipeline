@@ -221,21 +221,24 @@ def _resolve_output_path(path: str, parsed: dict, output_dir: Path) -> str:
     return free
 
 
-def _collect_recent_ids(days: int) -> list[dict]:
-    """Search API for precedents with 선고일자 in the last N days."""
+def _collect_recent_ids(days: int) -> tuple[list[dict], bool]:
+    """Search API for precedents with 선고일자 in the last N days. Tell if the list is complete."""
     date_range = _date_range(days)
     logger.info(f"Searching precedents in date range: {date_range}")
 
     all_precs: list[dict] = []
     seen: set[str] = set()
     page = 1
+    total = received = missing = 0
 
     while True:
         result = search_precedents(
             query="", page=page, display=100, sort="ddes",
             date_range=date_range,
         )
-        total = result["totalCnt"]
+        total = max(total, result["totalCnt"])  # If the source removes a row, the next page skips one.
+        received += len(result["precedents"])
+        missing += sum(not prec.get("판례일련번호") for prec in result["precedents"])
 
         for prec in result["precedents"]:
             prec_id = prec.get("판례일련번호", "")
@@ -251,8 +254,11 @@ def _collect_recent_ids(days: int) -> list[dict]:
             break
         page += 1
 
+    complete = received >= total and not missing
+    if not complete:
+        logger.error(f"The precedent list is incomplete: totalCnt={total} received={received} without_serial={missing}")
     all_precs.sort(key=_precedent_sort_key)
-    return all_precs
+    return all_precs, complete
 
 
 def run(
@@ -269,7 +275,8 @@ def run(
     reset_path_registry()
 
     # Step 1: find recent and high-ID-window precedents.
-    recent = _collect_recent_ids(days)
+    recent, complete = _collect_recent_ids(days)
+    errors = 0 if complete else 1  # Process the received candidates, then fail the run (#209).
     logger.info(f"Found {len(recent)} precedents in last {days} days")
     id_window = _collect_id_window_ids(
         output_dir,
@@ -285,7 +292,7 @@ def run(
             "date_found": 0,
             "id_window_found": 0,
             "committed": 0,
-            "errors": 0,
+            "errors": errors,
             "no_result": 0,
         }
 
@@ -294,7 +301,6 @@ def run(
 
     # Step 2: fetch detail for each and write/commit (git detects zero-diff)
     committed = 0
-    errors = 0
     no_result = 0
 
     for i, prec_meta in enumerate(candidates, 1):

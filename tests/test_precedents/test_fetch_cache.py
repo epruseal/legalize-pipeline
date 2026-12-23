@@ -38,9 +38,9 @@ def test_fetch_all_ids_pagination(tmp_path: Path):
     page1 = _make_search_result(["1", "2", "3"], total=3)
 
     with patch("precedents.fetch_cache.search_precedents", return_value=page1):
-        ids = fetch_cache_mod.fetch_all_ids()
+        ids, complete = fetch_cache_mod.fetch_all_ids()
 
-    assert set(ids) == {"1", "2", "3"}
+    assert complete and set(ids) == {"1", "2", "3"}
 
 
 def test_fetch_all_ids_saves_file(tmp_path: Path):

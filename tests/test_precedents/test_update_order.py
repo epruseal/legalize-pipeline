@@ -42,8 +42,9 @@ def test_collect_recent_ids_sorts_by_date_and_serial(monkeypatch):
 
     monkeypatch.setattr(update_mod, "search_precedents", search_stub)
 
-    recent = update_mod._collect_recent_ids(days=1)
+    recent, complete = update_mod._collect_recent_ids(days=1)
 
+    assert complete
     assert [item["판례일련번호"] for item in recent] == ["20", "9", "30"]
 
 
@@ -309,7 +310,7 @@ def test_run_uses_id_window_without_persisting_probe_no_result(monkeypatch, tmp_
     added_no_result: list[str] = []
     committed: list[tuple[str, bool]] = []
 
-    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: ([], True))
     monkeypatch.setattr(
         update_mod,
         "_collect_id_window_ids",
@@ -361,7 +362,7 @@ def test_run_records_date_search_no_result(monkeypatch, tmp_path):
     monkeypatch.setattr(
         update_mod,
         "_collect_recent_ids",
-        lambda days: [{"판례일련번호": "101", "선고일자": "20240101", "_source": "date"}],
+        lambda days: ([{"판례일련번호": "101", "선고일자": "20240101", "_source": "date"}], True),
     )
     monkeypatch.setattr(update_mod, "_collect_id_window_ids", lambda *args, **kwargs: [])
     monkeypatch.setattr(update_mod.cache, "load_no_result_ids", lambda: set())
@@ -390,7 +391,7 @@ def test_run_refreshes_recent_candidates_and_allows_update_commits(monkeypatch, 
     monkeypatch.setattr(
         update_mod,
         "_collect_recent_ids",
-        lambda days: [{"판례일련번호": "101", "선고일자": "20240101", "_source": "date"}],
+        lambda days: ([{"판례일련번호": "101", "선고일자": "20240101", "_source": "date"}], True),
     )
     monkeypatch.setattr(update_mod, "_collect_id_window_ids", lambda *args, **kwargs: [])
     monkeypatch.setattr(update_mod.cache, "load_no_result_ids", lambda: set())
