@@ -1,0 +1,294 @@
+"""prepare-new fetches and converts the attachments of new and changed documents (#197)."""
+
+import os
+import shutil
+from types import SimpleNamespace
+
+import pytest
+
+from core import attachment_ledger, attachments, enforcement_update
+from tests.test_core.test_enforcement_attachments import law, rule
+
+
+@pytest.fixture(params=["laws", "admrules"])
+def env(request, tmp_path, monkeypatch, attachment_store):
+    """Two complete documents in the ledger. The network and the converter are fake."""
+    corpus = request.param
+    cache = tmp_path / "cache"
+    if corpus == "laws":
+        from laws import attachments as command, cache as storage
+        folder, prefix = cache / "detail", "detail/"
+    else:
+        from admrules import attachments as command, cache as storage
+        folder, prefix = cache, ""
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(storage, "CACHE_DIR", cache)
+    monkeypatch.setattr(attachments, "DEFAULT_DELAY", 0)
+    e = SimpleNamespace(corpus=corpus, cache=cache, folder=folder, store=attachment_store, requests=[], reasons={},
+                        converted=[], reads=[], now="2026-12-01T00:00:00Z",
+                        ledger=attachment_store.root / f"prepared-{corpus}.tsv")
+
+    def put(serial, keys, body="본문", path=None):
+        make = (lambda: law("000001", "가법", serial, "20200101", "20200201", body, keys)) if corpus == "laws" else (
+            lambda: rule("R1", serial, "가 지침", "20200101", "20200201", body, keys))
+        path = path or folder / f"{serial}.xml"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(make())
+        return path
+
+    def download(self, url):
+        key = attachments.link_key(url)
+        e.requests.append(key)
+        reason = e.reasons.get(key)
+        if isinstance(reason, BaseException):
+            raise reason
+        if reason:
+            return attachments.FetchResult("failed", 3, reason=reason)
+        return attachments.FetchResult("ok", 1, b"%PDF " + key.encode(), "pdf")
+
+    def convert(kordoc, path, *args):
+        e.converted.append(path.parent.name)
+        return ("ok", "변환 본문\n")
+
+    original = attachment_ledger._read
+    monkeypatch.setattr(attachment_ledger, "_read", lambda c, path: e.reads.append(path.name) or original(c, path))
+    monkeypatch.setattr(attachments.Fetcher, "download", download)
+    monkeypatch.setattr(attachments, "kordoc_version", lambda executable: "test")
+    monkeypatch.setattr(attachments, "_run_kordoc", convert)
+    monkeypatch.setattr(attachments, "_now", lambda: e.now)
+    e.put = put
+    e.module = command
+    e.run = lambda *options: command.main(["prepare-new", *options])
+    e.done = lambda: {source.removeprefix(prefix).removesuffix(".xml")
+                      for source, digest in attachment_ledger.Ledger(command.CORPUS).digests.items() if digest != "-"}
+    put("501", ["11", None])
+    put("601", [])
+    attachment_store.converted("11", "변환 본문\n")
+    assert e.run("--all") == 0 and e.done() == {"501", "601"}
+    e.reads.clear()
+    return e
+
+
+def listed(env, capsys):
+    capsys.readouterr()
+    assert env.run("--list") == 0
+    return capsys.readouterr().out.split()
+
+
+def test_only_new_and_corrected_documents_are_prepared(env, capsys):
+    """Criterion 1. The second run reads no document and sends no request."""
+    env.put("502", ["21", "11"])
+    env.put("601", ["22"])
+    assert env.run() == 0
+    assert env.requests == ["21", "22"] and env.converted == ["21", "22"]
+    assert env.reads == ["502.xml", "601.xml"]
+    assert "new=2 done=2 pending=0 errors=0 not_tried=0 fetched=2" in capsys.readouterr().out
+    env.reads.clear(), env.requests.clear()
+    assert env.run() == 0
+    assert env.reads == env.requests == [] and env.done() == {"501", "502", "601"}
+
+
+def test_interrupted_run_continues(env):
+    """Criterion 2. The next run does not send a request again for a complete attachment."""
+    for serial, keys in (("701", ["31"]), ("702", ["32", "33"]), ("703", ["34"])):
+        env.put(serial, keys)
+    env.reasons["33"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        env.run()
+    assert env.done() == {"501", "601", "701"}
+    env.reasons.clear(), env.requests.clear()
+    assert env.run() == 0
+    assert env.requests == ["33", "34"] and env.done() == {"501", "601", "701", "702", "703"}
+
+
+@pytest.mark.parametrize("case", ["old_time", "same_size_and_time"])
+def test_file_time_does_not_hide_a_document(env, case):
+    """Criterion 3."""
+    assert env.run() == 0  # Save the digests.
+    if case == "old_time":
+        path = env.put("502", ["21"])
+        os.utime(path, (1, 1))
+    else:
+        path = env.folder / "501.xml"
+        before = path.stat()
+        env.put("501", ["21", None])
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert (path.stat().st_size, path.stat().st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert env.run() == 0
+    assert env.requests == ["21"]
+
+
+def test_transient_failure_waits_for_the_next_run(env, capsys):
+    """Criteria 4 and 8. Two documents share the key, and each run tries it once."""
+    for serial, keys in (("701", ["31"]), ("702", ["32"]), ("703", ["31", "33"])):
+        env.put(serial, keys)
+    env.reasons["31"] = "http_503"
+    assert env.run() == 0  # A pending attachment is not an error.
+    assert env.requests == ["31", "32", "33"] and env.done() == {"501", "601", "702"}
+    assert "done=1 pending=2" in capsys.readouterr().out
+    assert listed(env, capsys) == ["701", "703"]
+    env.requests.clear()
+    env.now = "2026-12-05T00:00:00Z"  # More than three days later the failure is final.
+    assert env.run() == 0
+    assert env.requests == ["31"] and env.done() == {"501", "601", "701", "702", "703"}
+    assert "failures=(수집실패:http_503=1)" in capsys.readouterr().out
+
+
+def test_no_response_ends_the_requests(env, monkeypatch, capsys):
+    monkeypatch.setattr(attachments, "MAX_NO_RESPONSE", 2)
+    for number in range(4):
+        env.put(f"70{number}", [f"3{number}"])
+        env.reasons[f"3{number}"] = "network_error"
+    assert env.run() == 0
+    assert env.requests == ["30", "31"]
+    assert "new=4 done=0 pending=2 errors=0 not_tried=2" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("damage", ["document", "attachment"])
+def test_damage_is_an_error_and_the_others_continue(env, capsys, damage):
+    env.put("701", ["31"])
+    env.put("702", ["32"])
+    if damage == "document":
+        (env.folder / "701.xml").write_bytes(b"<broken")
+    else:
+        env.store.converted("31", "변환 본문\n")
+        env.store.write("31", "converted.md", b"changed")
+    assert env.run() == 1
+    assert "701.xml" in capsys.readouterr().err
+    assert env.requests == ["32"] and env.done() == {"501", "601", "702"}
+
+
+def test_unfinished_last_line_is_dropped(env):
+    """Criterion 5."""
+    env.put("701", ["31"])
+    complete = env.ledger.read_bytes()
+    env.ledger.write_bytes(complete + "detail/701.xml\tab".encode())
+    assert env.run() == 0
+    assert env.requests == ["31"] and env.done() == {"501", "601", "701"}
+    text = env.ledger.read_bytes()
+    assert text.startswith(complete) and text.count(b"\n") == 3 and text.endswith(b"\n")
+
+
+@pytest.mark.parametrize("state", ["missing", "damaged"])
+@pytest.mark.parametrize("options", [[], ["--list"]])
+def test_unusable_ledger_stops_before_the_requests(env, state, options, capsys):
+    """Criterion 5."""
+    env.put("701", ["31"])
+    if state == "missing":
+        env.ledger.unlink()
+    else:
+        env.ledger.write_bytes(b"damaged\n" + env.ledger.read_bytes())
+    assert env.run(*options) == 1
+    assert env.requests == [] and str(env.ledger) in capsys.readouterr().err
+
+
+def test_list_changes_nothing(env, tmp_path, capsys):
+    """Criterion 5."""
+    env.put("701", ["31"])
+    env.ledger.write_bytes(env.ledger.read_bytes() + b"unfinished")
+
+    def files():
+        return {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in tmp_path.rglob("*") if path.is_file()}
+
+    before = files()
+    assert listed(env, capsys) == ["701"]
+    assert files() == before
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_rendering_mode_does_not_change(env, tmp_path, on):
+    """Criterion 6."""
+    env.put("701", ["31"])
+    other = tmp_path / "other"
+    other.mkdir()
+    with attachments.configured(other) if on else attachments.rendering_disabled():
+        assert env.run() == env.run("--all") == 0
+        assert attachments.rendering_root() == (other if on else None)
+    assert env.requests == ["31"]
+
+
+def test_new_ledger_has_only_complete_documents(env, tmp_path, monkeypatch, capsys):
+    """Criterion 7. The ledger of a copy is valid for the original cache."""
+    env.put("701", ["31"])                                # not fetched
+    env.put("702", ["32", "11"])                          # not converted
+    env.put("703", ["33", "34", "11"])                    # final failures
+    env.store.fetched("32")
+    env.store.fetch_failed("33")
+    env.store.convert_failed("34")
+    original = env.cache
+    copy = shutil.copytree(env.cache, tmp_path / "copy")  # The copy has new times and inodes.
+    from admrules import cache as admrules_cache
+    from laws import cache as laws_cache
+    storage = laws_cache if env.corpus == "laws" else admrules_cache
+    monkeypatch.setattr(storage, "CACHE_DIR", copy)
+    assert env.run("--all") == 0
+    assert env.requests == env.converted == []
+    assert env.done() == {"501", "601", "703"}
+    monkeypatch.setattr(storage, "CACHE_DIR", original)
+    assert listed(env, capsys) == ["701", "702"]
+
+
+def test_interrupted_digests_are_kept(env, monkeypatch):
+    """Criterion 7. The first run reads each document for its digest, and a later run continues."""
+    monkeypatch.setattr(attachment_ledger, "SAVE_SECONDS", -1)
+    hashed = []
+    original = enforcement_update._fingerprint
+
+    def fingerprint(path):
+        if path.name == "601.xml" and not hashed.count("stopped"):
+            hashed.append("stopped")
+            raise KeyboardInterrupt
+        hashed.append(path.name)
+        return original(path)
+
+    monkeypatch.setattr(enforcement_update, "_fingerprint", fingerprint)
+    with pytest.raises(KeyboardInterrupt):
+        env.run()
+    assert env.run() == 0
+    assert hashed == ["501.xml", "stopped", "601.xml"]
+
+
+def test_partial_digest_save_keeps_the_other_sources(tmp_path):
+    first, second = tmp_path / "1.xml", tmp_path / "2.xml"
+    first.write_text("1"), second.write_text("2")
+    digests = enforcement_update.SourceDigests(tmp_path / "memo.json")
+    digests.digest("1", first), digests.digest("2", second)
+    digests.save()
+    digests = enforcement_update.SourceDigests(tmp_path / "memo.json")
+    digests.digest("1", first)
+    digests.save(partial=True)
+    assert set(enforcement_update.SourceDigests(tmp_path / "memo.json").memo) == {"1", "2"}
+    digests.save()
+    assert set(enforcement_update.SourceDigests(tmp_path / "memo.json").memo) == {"1"}
+
+
+@pytest.mark.parametrize("env", ["admrules"], indirect=True)
+def test_archived_and_new_source_with_one_serial(env, capsys):
+    """Criterion 9."""
+    env.put("701", ["31"])
+    env.put("701", ["32"], path=env.cache / "retired/701.xml")
+    assert listed(env, capsys) == ["701", "retired/701"]
+    assert env.run() == 0
+    assert env.requests == ["31", "32"] and env.done() == {"501", "601", "701", "retired/701"}
+
+
+@pytest.mark.parametrize("command", ["fetch", "convert", "update"])
+def test_retry_makes_the_document_a_target_again(env, command, capsys):
+    """Criterion 10. An interruption after the fetch leaves the document to the next preparation."""
+    env.store.fetch_failed("11")
+    if command == "update":
+        env.reasons["11"] = KeyboardInterrupt()
+        with pytest.raises(KeyboardInterrupt):
+            attachments.prepare_attachments(env.module.CORPUS, ["501"], attachments.PreparationOptions(retry_failed=True))
+        env.reasons.clear()
+    else:
+        assert env.module.main([command, "--id", "501", "--retry-failed"]) == 0
+    assert listed(env, capsys) == ["501"]
+    assert env.run() == 0
+    assert env.done() == {"501", "601"}
+
+
+def test_command_is_only_for_the_daily_corpora():
+    from ordinances import attachments as ordinances
+    with pytest.raises(SystemExit):
+        ordinances.main(["prepare-new"])
