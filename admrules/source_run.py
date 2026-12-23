@@ -12,6 +12,8 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
+import yaml
+
 from core import attachments as files
 from core import quota_budget as budget
 from core.atomic_io import atomic_write_bytes
@@ -149,7 +151,7 @@ def blob_id(content: bytes) -> bytes:
 
 
 class Detail:
-    """What an update needs from one detail. It keeps neither the XML nor the rendered body."""
+    """What an update needs from one detail. After the first rendering, it keeps neither the XML nor the body."""
 
     def __init__(self, serial: str, raw: bytes):
         from .import_admrules import metadata_from_raw
@@ -158,14 +160,19 @@ class Detail:
         self.metadata = metadata_from_raw(raw)
         self.has_content = has_current_content(raw)
         self._xml = digest(raw)
+        self._raw = raw
         self._blob = None
 
-    def render(self, raw: bytes | None = None) -> bytes:
-        """Render the body again. The cache must still have the XML that this object describes."""
-        raw = cache.get_validated_detail(self.serial) if raw is None else raw
-        if raw is None or digest(raw) != self._xml:
-            raise RebuildRequired(f'Changed source XML: {self.serial}')
+    def render(self) -> bytes:
+        """Render the body. A second rendering reads the XML again, and must give the same body."""
+        raw, self._raw = self._raw, None
+        if raw is None:
+            raw = cache.get_validated_detail(self.serial)
+            if raw is None or digest(raw) != self._xml:
+                raise RebuildRequired(f'Changed source XML: {self.serial}')
         content = xml_to_markdown(raw).encode()
+        if self._blob not in (None, blob_id(content)):
+            raise RebuildRequired(f'Changed source rendering: {self.serial}')
         self._blob = blob_id(content)
         return content
 
@@ -223,7 +230,7 @@ class SourceRun:
         """Read one detail for all the later steps, so that none of them reads the file again (#201)."""
         detail = Detail(serial, raw)
         try:
-            rendered = detail.render(raw)
+            rendered = detail.render()
             self._keep_fields(detail.blob, rendered)
         except Exception:
             # Not each step needs the rendered body. A step that needs it renders again and reports the error.
@@ -241,10 +248,11 @@ class SourceRun:
             detail.forget_rendering()
 
     def _keep_fields(self, blob: bytes, content: bytes) -> None:
-        from .import_admrules import _DOCUMENT_FIELDS, document_front_matter
+        from .import_admrules import document_front_matter
 
-        fields = document_front_matter(content)
-        self.fields[blob] = {key: fields[key] for key in _DOCUMENT_FIELDS if key in fields}
+        # Do not fill the shared parse cache. The attachment list is the only large field, and no step reads it here.
+        self.fields[blob] = document_front_matter(content, yaml.safe_load)
+        self.fields[blob].pop('첨부파일', None)
 
     def documents(self, repo: Path):
         """Give the path and the front matter of each document in HEAD. A known blob needs no read."""
@@ -440,16 +448,38 @@ def read_detail(serial: str) -> Detail | None:
     return None if raw is None else Detail(serial, raw)
 
 
-def document_blobs(repo: Path):
-    """Return a function that gives the blob ID of a current document, or None without a document.
+def read_metadata(serial: str) -> dict:
+    """Return the metadata of a cached detail. Do not render or keep a detail that this run has not read."""
+    from .import_admrules import metadata_from_raw
 
-    A run compares HEAD, because the run publishes commits.
-    """
-    if active.get() is not None:
+    run = active.get()
+    if run is not None and serial in run.details:
+        return run.details[serial].metadata
+    return metadata_from_raw(cache.get_validated_detail(serial))
+
+
+class CurrentDocuments:
+    """The current documents: those of HEAD in a run, because it publishes commits. Else the files of the work tree."""
+
+    def __init__(self, repo: Path):
         from core.publication import publication_state
-        paths = publication_state(repo).paths
-        return lambda path: paths.get(path.encode())
-    return lambda path: blob_id((repo / path).read_bytes()) if (repo / path).exists() else None
+
+        self.repo = repo
+        self.paths = publication_state(repo).paths if active.get() is not None else None
+
+    def text(self, path: str) -> str:
+        from core.publication import read_blob
+
+        if self.paths is None:
+            return (self.repo / path).read_text(encoding='utf-8')
+        return read_blob(self.repo, self.paths[path.encode()]).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+
+    def has(self, path: str | None, detail: Detail) -> bool:
+        """Tell whether the document at ``path`` is the rendered body of ``detail``. Always render a new detail."""
+        if self.paths is not None:
+            return detail.blob == (None if path is None else self.paths.get(path.encode()))
+        content = detail.render().decode('utf-8')
+        return path is not None and (self.repo / path).exists() and self.text(path) == content
 
 
 def canonical_identity(serial: str) -> str | None:

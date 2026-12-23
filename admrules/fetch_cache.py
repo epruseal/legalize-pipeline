@@ -164,15 +164,14 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
                        force_refresh: bool = False, listing: dict | None = None) -> str | None:
     """Fetch one detail. Return the serial if the source has no result for it."""
     cached = cache.get_validated_detail(serial_no)
-    run = active.get()
-    if run is not None and cached is not None:
-        run.remember(serial_no, cached)  # Each later step of this run uses this one read.
     refresh = force_refresh and cached is not None
     if cached is not None and not refresh:
         if refresh_current:
             root, _raw = parse_detail(cached, context=f"cached admrul detail ID={serial_no}")
             refresh = root.findtext(".//현행여부", "").strip().upper() == "N"
         if not refresh:
+            if run := active.get():
+                run.remember(serial_no, cached)  # Each later step of this run uses this one read.
             counter.inc("cached")
             return None
     try:

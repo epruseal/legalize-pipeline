@@ -54,21 +54,16 @@ def test_source_bundle_publication(case, tmp_path, monkeypatch, attachment_store
     repo = tmp_path / "repo"
     subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "initial"], check=True, capture_output=True)
-    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
     root, _ = parse_xml(raw)
     default = converter._source_attachment_nodes(root)
     assert all(item.get("파일링크") for item in default)
-    if case not in {"two", "none"}:
-        with pytest.raises(attachments.AttachmentCacheError):
-            update.run(repo=repo, limit=1, commit=True, attachment_preparation=attachments.PreparationOptions())
-        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]) == head
-        assert not list(repo.rglob("본문.md"))
-    else:
-        stats = update.run(repo=repo, limit=1, commit=True, attachment_preparation=attachments.PreparationOptions())
-        assert stats["errors"] == 0 and stats["committed"] == 1
-        if case == "two":
-            body = next(repo.rglob("본문.md")).read_text()
-            assert "첨부 본문 7" in body and "첨부 본문 8" in body
+    stats = update.run(repo=repo, limit=1, commit=True, attachment_preparation=attachments.PreparationOptions())
+    # A file without a link does not stop the document or the file with a link next to it.
+    assert stats["errors"] == 0 and stats["committed"] == 1
+    body = next(repo.rglob("본문.md")).read_text()
+    assert "미수집" not in body
+    for key in {"two": ["7", "8"], "none": [], "only": [], "empty": []}.get(case, ["7"]):
+        assert f"첨부 본문 {key}" in body
 
 
 def test_default_off_output_ignores_cache(attachment_store):
@@ -183,6 +178,16 @@ def test_fetch_cache_published_repo_uses_run_mode(published, monkeypatch, flag, 
     fetch_cache.main()
     assert len(published.calls) == refetched
     assert snapshot.load_current_snapshot()["refreshed_details"] == refetched
+
+
+def test_source_link_without_a_name_is_prepared(tmp_path, monkeypatch, attachment_store):
+    # The document shows this link, so the preparation must fetch it.
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("9", ATTACHMENT_ONLY.replace("<첨부파일명>원문.pdf</첨부파일명>", "").encode("utf-8"))
+    monkeypatch.setattr(attachments.Fetcher, "download", lambda *args: attachments.FetchResult("failed", 1, reason="http_404"))
+    failures = attachments.prepare_attachments(admrule_attachments.CORPUS, ["9"], attachments.PreparationOptions())
+    assert failures == {"수집실패:http_404": 1}
+    assert "미수집" not in xml_to_markdown(cache.get_detail("9"))
 
 
 def test_command_includes_retired_serials_and_source_attachments(tmp_path, monkeypatch, attachment_store, capsys):

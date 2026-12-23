@@ -282,19 +282,24 @@ def test_blank_kind_does_not_publish(conflict):
     assert git(conflict.repo, 'rev-parse', 'HEAD') == head
 
 
-def test_attachment_failure_preserves_snapshot(conflict, monkeypatch):
+@pytest.mark.parametrize('error', ['AttachmentCacheError', 'AttachmentPending'])
+def test_attachment_failure_preserves_snapshot(conflict, monkeypatch, error):
+    """A damaged cache and a transient failure (#188) change neither the repository nor the active cache."""
     from admrules import snapshot
-    from core.attachments import AttachmentCacheError, PreparationOptions
+    from core import attachments
+    from core.attachments import PreparationOptions
 
     (cache.CACHE_DIR / '1.xml').unlink()
     monkeypatch.setattr(update, 'configure_preparation_rendering', lambda: None)
 
     def fail(*args):
-        raise AttachmentCacheError('failed preparation')
+        raise getattr(attachments, error)('failed preparation')
 
     monkeypatch.setattr(update, 'prepare_attachments', fail)
-    with pytest.raises(AttachmentCacheError):
+    head = git(conflict.repo, 'rev-parse', 'HEAD')
+    with pytest.raises(getattr(attachments, error)):
         update.run(repo=conflict.repo, commit=True, attachment_preparation=PreparationOptions())
+    assert git(conflict.repo, 'rev-parse', 'HEAD') == head and not git(conflict.repo, 'status', '--porcelain')
     assert not (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).exists()
     assert cache.get_detail('1') is None
 
