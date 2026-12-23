@@ -6,6 +6,7 @@ publications can be checked by themselves. A case that must stop has a repositor
 
 import hashlib
 import re
+from collections import Counter
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -117,6 +118,14 @@ CASES = {
     "같은 경로의 두 규칙이 돌아옴": (
         {1: {}, 2: dict(c=rev("C", day=2)), 3: {}, 4: dict(a=A, c=rev("C", day=2))},
         [(1, "", True, {}), (2, "c", False, dict(c=PATH)), (3, "", True, {}), (4, "", True, dict(a=PATH, c=PATH + "_제1호"))]),
+    "옆 경로에 게시한 규칙만 돌아옴": (
+        {1: dict(a=A, c=rev("C", day=1)), 2: {}, 3: dict(c=rev("C", day=1))},
+        [(1, "c", False, dict(a=PATH, c=PATH + "_제1호")), (2, "", True, {}), (3, "", True, dict(c=PATH + "_제1호"))]),
+    "이름 정정과 그 이름의 새 규칙": ({1: dict(a=rev(name="{} 정정"), c=rev("C", day=1, name="{} 정정"))},
+                         [(1, "c", True, dict(a=PATH + " 정정", c=PATH + " 정정_제1호"))]),
+    "이름을 되돌린 날 그 이름의 새 규칙": (
+        {1: dict(a=rev(name="{} 정정")), 3: dict(a=A, c=rev("C", day=3))},
+        [(1, "", True, dict(a=PATH + " 정정")), (3, "c", True, dict(a=PATH + "_제1호", c=PATH))]),
     "기관을 옮긴 새 판": ({1: dict(a=PAST, b=rev(day=1, org="금융위원회")),
                    2: dict(a=PAST, b=rev(day=1, org="금융위원회"), c=rev("C", day=2))},
                   [(1, "b", False, dict(b=MOVED)), (2, "c", False, dict(b=MOVED, c=PATH))]),
@@ -166,6 +175,9 @@ REQUESTS = {
     "정정한 문서의 경로와 돌아온 규칙": "1:a 1':a 2:ac 2':a 3:ab",
     "돌아온 규칙과 폐지할 문서의 경로": "1:a 1':a 2:ac 2':a 3:ar",
     "본문 없는 시행 전 제정": "1:b 3:b",
+    "옆 경로에 게시한 규칙만 돌아옴": "1:c 2:ac 2':ac 3:ac 3':a 4:a 4':a 5:a 5':a",
+    "이름 정정과 그 이름의 새 규칙": "1:ac",
+    "이름을 되돌린 날 그 이름의 새 규칙": "1:a 3:ac",
     "기관을 옮긴 새 판": "1:b 2:c",
     "첨부를 바꾼 새 판": "1:b",
     "앞 판으로 되돌아감": "1:b 3:ab 3':ab 4:ab 4':ab 5:ab 5':ab",
@@ -391,6 +403,7 @@ STOPS = {
     "보충할 판의 상세에 아이디가 둘": (dict(a=rev(state="hidden", wrong="id")), "Invalid source detail", dict(a=A), dict(a=PATH)),
     "빠진 판의 상세에 상태가 둘": (dict(a=rev(state="past", wrong="two")), "Invalid source detail", dict(a=A), dict(a=PATH)),
     "정정할 상세의 상태를 모름": (dict(a=rev(name="{} 정정", wrong="status")), "Invalid source detail", dict(a=A), dict(a=PATH)),
+    "게시한 판의 상세가 폐지로 바뀜": (dict(a=rev(state="past", repeal=True)), "current identity set differs", dict(a=A), dict(a=PATH)),
     "무결과인데 연혁 목록에 있음": ({}, "Missing live details", dict(a=A), dict(a=PATH)),
 }
 
@@ -475,6 +488,19 @@ def test_limit_counts_a_rule_with_another_revision_without_a_detail(tmp_path, mo
     for world.day in (0, 1, 2):
         world.run()
     world.day = 3
+    monkeypatch.setattr(snapshot, "ABSENT_RULE_LIMIT", 1)
+    with pytest.raises(RuntimeError, match="left the current list: count=1 limit=1"):
+        world.run()
+    assert world.calls == []
+
+
+def test_limit_counts_a_rule_with_an_older_repeal(tmp_path, monkeypatch):
+    """The rule came back after a published repeal. That repeal does not explain the absence of the newer revision."""
+    old = repealed(-2)
+    world = World(tmp_path, monkeypatch, {"규정": {0: dict(a=rev(day=-1), r=old), 1: dict(a=rev(day=-1, state="past"), r=old)}, "기준": {}})
+    world.publish_first_day()
+    assert world.run() == [] and len(world.documents()) == 2
+    world.day = 1
     monkeypatch.setattr(snapshot, "ABSENT_RULE_LIMIT", 1)
     with pytest.raises(RuntimeError, match="left the current list: count=1 limit=1"):
         world.run()
@@ -579,8 +605,13 @@ def test_attachment_preparation_skips_published_past_revisions(tmp_path, monkeyp
                                                  2: dict(a=PAST, b=rev(day=1, state="past"), c=rev(day=2))}})
     world.publish_first_day()
     prepared = []
+
+    def prepare(corpus, serials, options):
+        prepared.append(serials)
+        return Counter()
+
     monkeypatch.setattr(update, "configure_preparation_rendering", lambda: None)
-    monkeypatch.setattr(update, "prepare_attachments", lambda corpus, serials, options: prepared.append(serials))
+    monkeypatch.setattr(update, "prepare_attachments", prepare)
     for world.day in (1, 2):
         update.run(repo=world.repo, workers=1, commit=True, attachment_preparation=PreparationOptions())
     # The list of day 2 still has revision b, but history already has its body.

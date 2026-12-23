@@ -313,6 +313,22 @@ def test_receipt_uses_the_path_of_the_canonical_id(reissued):
     assert (receipt['identity'], receipt['path']) == (NEW, first)
 
 
+def test_new_rule_gets_the_vacant_path_of_the_previous_id(reissued):
+    """The previous ID has one original, at a path that no document has now."""
+    repo = reissued.tmp / 'vacant'
+    init_repo(repo)
+    base = base_path(reissued.first)
+    vacant = get_admrule_path(metadata_from_raw(reissued.first), registry={base: '555'})
+    commit_body(repo, repo / vacant, reissued.first)
+    (repo / vacant).unlink()
+    commit_body(repo, repo / base, reissue(reissued.first))
+    reissued.responses['2'] = xml(detail('2', issue='20240601'), 행정규칙ID='789')
+    reissued.rows = [source_row('2', 행정규칙ID='789')]
+    assert update.run(repo=repo, commit=True)['errors'] == 0
+    assert (repo / base).read_bytes() == xml_to_markdown(reissued.response).encode()
+    assert (repo / vacant).read_bytes() == xml_to_markdown(reissued.responses['2']).encode()
+
+
 def test_source_run_does_not_keep_the_publication_state(reissued):
     class Tracked(dict):
         """A plain dict cannot have a weak reference."""
