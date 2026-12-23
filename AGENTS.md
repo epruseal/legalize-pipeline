@@ -204,7 +204,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 
 `daily-cache-refresh.yml`은 다음 명령을 차례로 실행합니다. 하나가 실패해도 나머지를 실행하고, 마지막 단계에서 워크플로를 실패로 끝냅니다. 워크플로 파일의 `env`가 법령 명령의 요청 간격(`LAW_API_REQUEST_DELAY_SECONDS`)과, 행정규칙과 자치법규 명령이 검사하는 일일 요청 예산(`LAW_API_DAILY_BUDGET`)을 정합니다. 이 값 없이 직접 실행하면 코드의 기본값이 적용됩니다. `daily-admrule-update.yml`도 같은 장부를 쓰므로 예산 값을 같게 둡니다.
 
-행정규칙 명령은 게시된 옛 문서를 읽으므로 `admrule-kr`을 필터 없이 checkout합니다. 러너에 `filter: blob:none`으로 만든 checkout이 남아 있으면 필터 설정이 이어지므로 그 폴더를 한 번 지웁니다.
+행정규칙 명령은 게시된 옛 문서를 읽으므로 `admrule-kr`을 필터 없이 checkout합니다. 러너에 `filter: blob:none`으로 만든 `admrule-kr` 폴더가 남아 있으면 필터 설정이 이어지고, 같은 폴더를 쓰는 `daily-admrule-update.yml`은 부분 복제 저장소라며 멈춥니다. 두 워크플로를 켜기 전에 그 폴더를 한 번 지웁니다.
 
 ```bash
 python -m laws.fetch_cache --refresh-history --history-name-file laws/data/history_seed_names.txt --law-repo "$LEGALIZE_KR_REPO" --workers 5

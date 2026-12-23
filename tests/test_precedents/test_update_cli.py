@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -147,21 +148,40 @@ def test_failed_detail_api_call_fails_and_the_rest_is_committed(tmp_path, cache_
     assert _serial_commits(repo) == ["판례일련번호: 2"]
 
 
-def test_a_failed_document_does_not_move_the_document_that_took_a_suffix(tmp_path, cache_root, monkeypatch):
-    # #118: the workflow pushes the commits of a failed run. Serial 1 reserves the name and fails, so
-    # serial 2 takes the suffix. In the next run serial 1 is gone, and serial 2 must keep its path.
+def _documents(repo: Path) -> dict[str, str]:
+    """Return the serial of each committed document by its name without the common part."""
+    names = git(repo, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+    return {Path(name).stem.removeprefix("대법원_2024-01-01_"):
+            re.search(r"^판례일련번호: '?(\d+)", git(repo, "show", f"HEAD:{name}"), re.M)[1] for name in names}
+
+
+# Each run is (serials, options). All the documents have the same name. ``commit_fails`` is a serial.
+@pytest.mark.parametrize("runs, expected", [
+    # Serial 1 reserves the name and fails, so serial 2 gets the suffix. Then serial 1 is gone.
+    ([(["1", "2"], {"commit_fails": "1"}), (["1", "2"], {"no_result": ["1"]})], {"2024다1_2": "2"}),
+    # Serial 1 fails before it reserves the name, so serial 2 gets the name.
+    ([(["1", "2"], {"fail": ["1"]}), (["1", "2"], {})], {"2024다1": "2", "2024다1_1": "1"}),
+    # Serial 2 has the name. Serial 1 comes first, reserves the name and fails.
+    ([(["2"], {}), (["1", "2"], {"commit_fails": "1"}), (["2"], {})], {"2024다1": "2"}),
+    # #176: no failure. The order is the string order, so serial 10 comes before serial 9.
+    ([(["9"], {}), (["9", "10"], {})], {"2024다1": "9", "2024다1_10": "10"}),
+], ids=["commit-fails", "detail-fails", "published-then-fails", "order"])
+def test_a_document_keeps_its_published_path(tmp_path, cache_root, monkeypatch, runs, expected):
+    # #118: the workflow pushes the commits of a failed run, so the next run must accept its paths.
     repo = new_repo(tmp_path / "repo", commit="initial")
-    with monkeypatch.context() as patch:
-        wrap_git(tmp_path, patch, '*"판례일련번호: 1"*', "exit 1")
-        result = _cli(repo, same_name=True)
-    _assert_failed(result, _stats(committed=1, errors=1), 1)
-    documents = git(repo, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "HEAD")
-    assert documents.endswith("_2.md") and len(documents.splitlines()) == 1
-    # The next workflow run starts from a clean checkout.
-    git(repo, "reset", "-q", "--hard")
-    result = _cli(repo, no_result=["1"], same_name=True)
-    assert result.returncode == 0, result.stderr
-    assert git(repo, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "HEAD") == documents
+    for index, (serials, options) in enumerate(runs):
+        options = dict(options)
+        commit_fails = options.pop("commit_fails", None)
+        with monkeypatch.context() as patch:
+            if commit_fails:
+                (tmp_path / str(index)).mkdir()
+                wrap_git(tmp_path / str(index), patch, f'*"판례일련번호: {commit_fails} "*', "exit 1")
+            result = _cli(repo, serials=serials, same_name=True, **options)
+        assert result.returncode == int("commit_fails" in runs[index][1] or "fail" in options), result.stderr
+        # The next workflow run starts from a clean checkout.
+        git(repo, "reset", "-q", "--hard")
+        git(repo, "clean", "-qfd")
+    assert _documents(repo) == expected
 
 
 def test_failed_markdown_write_fails(tmp_path, cache_root):

@@ -191,16 +191,29 @@ def _document_serial(output_dir: Path, path: str) -> str | None:
 
 
 def _resolve_output_path(path: str, parsed: dict, output_dir: Path) -> str:
-    """Avoid overwriting an existing different serial when an incremental path collides."""
+    """Return the path that the document already has, or the first free path from ``path``.
+
+    ``path`` depends on the other documents of the run: the first document with a name reserves it,
+    and the next one gets its serial as a suffix. The order and the failures differ between runs, so
+    a published document keeps its path. Without this, it gets a second file (#118, #176).
+    """
     serial = parsed.get("판례정보일련번호", "")
-    base = Path(path)
-    suffixed = str(base.with_name(f"{base.stem}_{serial}{base.suffix}"))
-    existing_serial = _document_serial(output_dir, path)
-    if existing_serial is None:
-        # A failed document can reserve ``path`` in one run and be absent in the next (#118).
-        # A document that got the suffix in that run stays there. Without this, it gets a second file.
-        return suffixed if _document_serial(output_dir, suffixed) == serial else path
-    return path if existing_serial == serial else suffixed
+    base, suffix = Path(path), f"_{serial}"
+    # A merged case number can end like a suffix, so a document can have the suffix twice.
+    stems = [base.stem + suffix * count for count in range(3)]
+    if base.stem.endswith(suffix):
+        stems.insert(0, base.stem.removesuffix(suffix))
+    free = None
+    for stem in stems:
+        name = str(base.with_name(stem + base.suffix))
+        owner = _document_serial(output_dir, name)
+        if owner == serial:
+            return name
+        if owner is None and free is None and len(stem) >= len(base.stem):
+            free = name
+    if free is None:
+        raise RuntimeError(f"Other documents have every path of {serial}: {path}")
+    return free
 
 
 def _collect_recent_ids(days: int) -> list[dict]:
