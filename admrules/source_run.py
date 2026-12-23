@@ -129,13 +129,13 @@ def verify_attachments(raw: bytes, content: bytes) -> list:
 
 
 def checked_metadata(raw: bytes) -> dict:
-    """Reject a detail that cannot change the current tree: it has two rule IDs, or an unknown status."""
+    """Reject a detail that cannot change the current tree: it does not have one rule ID and one known status."""
     from .import_admrules import metadata_from_raw
 
     root, _ = parse_detail(raw, context='admrule source observation')
     metadata = metadata_from_raw(raw)
-    ids = {(node.text or '').strip() for node in root.iter('행정규칙ID')}
-    if ids != {metadata['행정규칙ID']} or metadata['현행여부'] not in ('Y', 'N'):
+    ids, statuses = ({(node.text or '').strip() for node in root.iter(tag)} for tag in ('행정규칙ID', '현행여부'))
+    if ids != {metadata['행정규칙ID']} or statuses not in ({'Y'}, {'N'}):
         raise RebuildRequired(f"Invalid source detail: {metadata['행정규칙ID']}/{metadata['행정규칙일련번호']}")
     return metadata
 

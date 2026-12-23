@@ -192,17 +192,19 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     from .source_run import active, checked_metadata
     run = active.get()
     if run:
-        # The previous selection has an entry for each absence that it confirmed.
-        for entry in chain(*((previous or {}).get(key, []) for key in ("excluded", "supplemental"))):
-            unlisted.pop(entry["id"], None)
+        # The previous selection confirmed the absence of a supplemental rule, and of an excluded rule that it does not have.
+        known = {entry["id"] for entry in (previous or {}).get("supplemental", [])}
+        known |= {entry["id"] for entry in (previous or {}).get("excluded", [])} - (previous or {}).get("rules", {}).keys()
+        unlisted = {identity: fields for identity, fields in unlisted.items() if identity not in known}
         from core.publication import publication_state
         published = publication_state(repo).repeals
         listed_repeals = {}
         for entry in chain(entries, history_entries or ()):
             if entry.get("행정규칙ID") in unlisted and _listed_repeal(entry):
                 listed_repeals.setdefault(entry["행정규칙ID"], []).append(entry)
+        # For one repeal, max() takes the first item. The list can have a newer date than the cached detail.
         check_absent_rules(sum(
-            ending_repeal(fields, repeal_details(published.get(identity, {})) + listed_repeals.get(identity, []), observed_on) is None
+            ending_repeal(fields, listed_repeals.get(identity, []) + repeal_details(published.get(identity, {})), observed_on) is None
             for identity, fields in unlisted.items()))
 
     for identity, serials in sorted(later.items()):

@@ -204,7 +204,9 @@ def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | 
             reserve_path(path, identity)
     if selection is not None:
         # The current documents keep their paths first. A rule that comes back gets a new path if another rule has its own.
-        chosen = sorted(selection.items(), key=lambda key: held.get(key[0], ("",))[0] != paths.get(key))
+        # The import can already have replaced a kept document.
+        kept = run.kept if run is not None else {}
+        chosen = sorted(selection.items(), key=lambda key: (key not in kept, held.get(key[0], ("",))[0] != paths.get(key)))
         taken = {path: identity for path, identity in owners.items() if identity not in selection}
         for key in chosen:
             path = paths.get(key)

@@ -34,8 +34,9 @@ def rev(id="A", *, day=None, effective=None, state="current", repeal=False, name
         body=True, wrong=""):
     """Describe one revision in the source. ``day`` is its issue day, or None for an old revision.
 
-    ``wrong`` is a defect in the detail: a second rule ID, or an unknown status.
-    The states are: current (listed, Y), past (not listed, N), hidden (not listed, Y), stale (listed, N).
+    ``wrong`` is a defect in the detail: a second rule ID, an unknown status, or two statuses.
+    The states are: current (listed, Y), past (not listed, N), hidden (not listed, Y), stale (listed, N),
+    lost (not current, and in the history list without a detail).
     """
     return SimpleNamespace(id=id, issue=day_text(day), effective=day_text(day if effective is None else effective),
                            state=state, repeal=repeal, name=name, org=org, file=file, body=body, wrong=wrong)
@@ -47,6 +48,12 @@ A, PAST = rev(), rev(state="past")
 def repealed(day, id="A", **kwargs):
     return rev(id, day=day, state="past", repeal=True, **kwargs)
 
+
+# Rule A leaves the list. The corrected document of rule C takes the path of A. Then A comes back on the day that a revision
+# of C, which is not in force yet, replaces the document of C.
+TAKEN = {0: dict(a=A, c=rev("C", name="{} 둘")), 1: dict(c=rev("C", name="{} 둘")), 2: dict(c=rev("C"))}
+NEXT = rev("C", day=3, effective=9, state="past", name="{} 셋")
+TAKEN_CHANGES = [(1, "", True, dict(c=PATH + " 둘")), (2, "", True, dict(c=PATH)), (3, "b", True, dict(a=PATH + "_제1호", c=PATH))]
 
 # Case: the revisions by day, then each expected change: the day, the published revisions, whether the current
 # tree is corrected, and the documents after it. A day without an expected change must make no commit.
@@ -98,6 +105,13 @@ CASES = {
     "폐지 행이 목록에서 없어짐": (
         {1: dict(a=A, r=repealed(1, effective=3)), 2: dict(a=A, r=rev(day=1, effective=3, state="hidden", repeal=True)),
          4: dict(a=PAST, r=rev(day=1, effective=3, state="hidden", repeal=True))}, [(1, "r", True, dict(a=PATH)), (4, "", True, {})]),
+    "폐지 상세만 없어짐": (
+        {1: dict(a=A, r=repealed(1, effective=3)), 3: dict(a=PAST, r=rev(day=1, effective=3, state="lost", repeal=True))},
+        [(1, "r", True, dict(a=PATH)), (3, "", True, {})]),
+    "돌아온 규칙과 정정한 문서의 경로": (TAKEN | {3: dict(a=A, c=rev("C"), b=NEXT)}, TAKEN_CHANGES),
+    "정정한 문서의 경로와 돌아온 규칙": (TAKEN | {3: dict(c=rev("C"), a=A, b=NEXT)}, TAKEN_CHANGES),
+    "돌아온 규칙과 폐지할 문서의 경로": (
+        TAKEN | {3: dict(a=A, c=rev("C"), r=repealed(3, "C", effective=9))}, [*TAKEN_CHANGES[:2], (3, "r", *TAKEN_CHANGES[2][2:])]),
     "본문 없는 시행 전 제정": ({0: {}, 1: dict(b=rev(day=1, effective=3, state="past", body=False)), 3: dict(b=rev(day=1, effective=3, body=False))},
                      [(1, "b", True, {}), (3, "", True, dict(b=PATH))]),
     "같은 경로의 두 규칙이 돌아옴": (
@@ -147,6 +161,10 @@ REQUESTS = {
     "시행 전 개정 뒤 목록에서 빠짐": "1:b 2:a 2':a 3:a 3':a 4:b",
     "시행 전 폐지가 취소되고 빠짐": "1:r 3:ar",
     "폐지 행이 목록에서 없어짐": "1:r 4:ar",
+    "폐지 상세만 없어짐": "1:r 3:ar",
+    "돌아온 규칙과 정정한 문서의 경로": "1:a 1':a 2:ac 2':a 3:ab",
+    "정정한 문서의 경로와 돌아온 규칙": "1:a 1':a 2:ac 2':a 3:ab",
+    "돌아온 규칙과 폐지할 문서의 경로": "1:a 1':a 2:ac 2':a 3:ar",
     "본문 없는 시행 전 제정": "1:b 3:b",
     "기관을 옮긴 새 판": "1:b 2:c",
     "첨부를 바꾼 새 판": "1:b",
@@ -224,6 +242,8 @@ class World:
             raw = raw.replace("</조문내용>", "</조문내용><행정규칙ID>9999</행정규칙ID>")
         if item.wrong == "status":
             raw = re.sub("(<현행여부>).", r"\1?", raw)
+        if item.wrong == "two":
+            raw = raw.replace("</현행여부>", "</현행여부><현행여부>Y</현행여부>")
         return (raw.replace(">123<", f">{self.identity(title, item)}<").replace("<소관부처명>금융감독원", f"<소관부처명>{item.org}")
                 .replace("<발령일자>", "<발령번호>제1호</발령번호><소관부처코드>1160100</소관부처코드><발령일자>")
                 .replace("</AdmRulService>", "<별표><별표번호>1</별표번호><별표구분>서식</별표구분>"
@@ -232,7 +252,7 @@ class World:
 
     def request(self, url, params):
         self.calls.append(params["ID"])
-        found = any(entry[2] == params["ID"] for entry in self.revisions())
+        found = any(serial == params["ID"] and item.state != "lost" for _, _, serial, item in self.revisions())
         return SimpleNamespace(content=self.source(params["ID"]) if found else NO_RESULT)
 
     def rows(self, date_range=None, **kwargs):
@@ -311,8 +331,7 @@ def test_each_source_change_is_published_once(tmp_path, monkeypatch, caplog):
     cache.put_detail(serial, world.source(serial))
     assert import_from_cache(world.repo, serials=[serial], commit=True, skip_dedup=True)["committed"] == 1
 
-    expected = {title: dict(a=PATH) for title in CASES}
-    expected.update((title, {}) for title in CASES if world.plans[title][0] == {})
+    expected = {title: {key: PATH.replace("{}", item.name) for key, item in world.plans[title][0].items()} for title in CASES}
     expected["옛 형식 과거 판"] = dict(b=PATH)
     originals = {key: set(value) for key, value in publication.publication_state(world.repo).originals.items()}
     scans, read, asked = [], publication._publications, {}
@@ -346,7 +365,7 @@ def test_each_source_change_is_published_once(tmp_path, monkeypatch, caplog):
                         assert (where, documents[own[key]][1]) == (where, xml_to_markdown(world.source(own[key])).encode())
             assert {serial: path for serial, (path, _) in documents.items()} == seen
             requests = {serial: world.calls.count(serial) for serial in world.calls}
-            present = {serial for _, _, serial, _ in world.revisions()}
+            present = {serial for _, _, serial, item in world.revisions() if item.state != "lost"}
             assert all(count == (1 if serial in present else 2) for serial, count in requests.items())
             for serial in requests:
                 title, key = next(name for name, value in world.serials.items() if value == serial)
@@ -370,6 +389,7 @@ STOPS = {
     "새 폐지와 상세 Y": (dict(a=A, r=repealed(1)), "the current list has a rule with a published repeal", dict(a=PAST, r=repealed(1)), {}),
     "빠진 판의 상세에 아이디가 둘": (dict(a=rev(state="past", wrong="id")), "Invalid source detail", dict(a=A), dict(a=PATH)),
     "보충할 판의 상세에 아이디가 둘": (dict(a=rev(state="hidden", wrong="id")), "Invalid source detail", dict(a=A), dict(a=PATH)),
+    "빠진 판의 상세에 상태가 둘": (dict(a=rev(state="past", wrong="two")), "Invalid source detail", dict(a=A), dict(a=PATH)),
     "정정할 상세의 상태를 모름": (dict(a=rev(name="{} 정정", wrong="status")), "Invalid source detail", dict(a=A), dict(a=PATH)),
     "무결과인데 연혁 목록에 있음": ({}, "Missing live details", dict(a=A), dict(a=PATH)),
 }
@@ -448,11 +468,24 @@ def test_limit_does_not_count_a_known_absence_again(tmp_path, monkeypatch):
     assert world.documents().keys() == {world.serials["기준", "a"]}
 
 
-def test_postponed_repeal_does_not_remove_the_document(tmp_path, monkeypatch):
+def test_limit_counts_a_rule_with_another_revision_without_a_detail(tmp_path, monkeypatch):
+    """Day 2 has no detail for revision b, and the list has revision a again. Day 3 omits the rule for the first time."""
+    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=PAST, b=rev(day=1)), 2: dict(a=A), 3: dict(a=PAST)}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1, 2):
+        world.run()
+    world.day = 3
+    monkeypatch.setattr(snapshot, "ABSENT_RULE_LIMIT", 1)
+    with pytest.raises(RuntimeError, match="left the current list: count=1 limit=1"):
+        world.run()
+    assert world.calls == []
+
+
+@pytest.mark.parametrize("later", [repealed(1, effective=5), rev(day=1, effective=3, state="lost", repeal=True)], ids=["postponed", "lost"])
+def test_unconfirmed_repeal_does_not_remove_a_current_document(tmp_path, monkeypatch, later):
     """The cached detail of the published repeal still has the first effective date."""
-    first, later = repealed(1, effective=2), repealed(1, effective=5)
-    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=A, r=first), 2: dict(a=A, r=later), 3: dict(a=rev(state="hidden"), r=later),
-                                                 5: dict(a=PAST, r=later)}, "기준": {}})
+    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=A, r=repealed(1, effective=3)), 2: dict(a=A, r=later),
+                                                 3: dict(a=rev(state="hidden"), r=later), 5: dict(a=PAST, r=later)}, "기준": {}})
     world.publish_first_day()
     for world.day in (0, 1):
         world.run()
@@ -465,6 +498,27 @@ def test_postponed_repeal_does_not_remove_the_document(tmp_path, monkeypatch):
     world.day = 5
     assert [subject for subject, _, _ in world.run()] == [TREE]
     assert world.documents().keys() == {world.serials["기준", "a"]}
+
+
+@pytest.mark.parametrize("state", ["past", "hidden"])
+@pytest.mark.parametrize("first, later", [(2, 5), (5, 2)], ids=["postponed", "advanced"])
+def test_limit_and_removal_use_the_new_date_of_a_repeal(tmp_path, monkeypatch, state, first, later):
+    """The list and the detail have the new date on the day that the rule leaves the list."""
+    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=A, r=repealed(1, effective=first)),
+                                                 2: dict(a=rev(state=state), r=repealed(1, effective=later))}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    world.day = 2
+    monkeypatch.setattr(snapshot, "ABSENT_RULE_LIMIT", 1)
+    if later == 2:
+        assert [subject for subject, _, _ in world.run()] == [TREE]
+        assert world.documents().keys() == {world.serials["기준", "a"]}
+        assert world.calls == [world.serials["규정", "r"]]
+    else:
+        with pytest.raises(RuntimeError, match="left the current list: count=1 limit=1"):
+            world.run()
+        assert world.calls == []
 
 
 def test_rule_does_not_come_back_without_its_published_body(tmp_path, monkeypatch):

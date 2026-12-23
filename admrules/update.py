@@ -92,7 +92,8 @@ def _confirm_leaving(repo: Path, rules: dict, serials: list[str], observed_on: s
     removals, leaving = [], set()
     for identity, revisions in sorted(bodies.items()):
         newest = max(revisions, key=lambda fields: _document_key(fields)[1])
-        last = ending_repeal(newest, repeal_details(state.repeals.get(identity, {})) + repeals.get(identity, []), today)
+        # Ask about each newer repeal, because the source can also move its effective date forward.
+        last = ending_repeal(newest, repeal_details(state.repeals.get(identity, {})) + repeals.get(identity, []), date.max)
         ended = last is not None and ending_repeal(newest, _live_repeal(identity, last), today) is not None
         revision = revisions[0] if identity in documents else newest  # The document must not be current.
         reason = "repeal in force" if ended else _not_current(identity, revision, rules)
