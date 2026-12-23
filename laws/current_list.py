@@ -33,10 +33,6 @@ class CurrentListError(RuntimeError):
 class _Held(Exception):
     """A version up to the current one is unavailable, so the law must wait."""
 
-    def __init__(self, reason: str, other_id: str = ""):
-        super().__init__(reason)
-        self.other_id = other_id
-
 
 @dataclass
 class Comparison:
@@ -171,7 +167,7 @@ def _select(result: Comparison, row: dict, head: tuple[tuple, str] | None) -> No
         return
     metadata = _read_metadata(current)
     if metadata and metadata["법령ID"] != law_id:
-        raise _Held(f"the detail of MST {current} has 법령ID {metadata['법령ID']}", metadata["법령ID"])
+        raise _Held(f"the detail of MST {current} has 법령ID {metadata['법령ID']}")
     # The list row gives the order of a version without a detail.
     current_order = _detail_order(metadata or {**row, "법령MST": current})
     if current_order < last:
@@ -201,7 +197,7 @@ def compare(rows: list[dict]) -> Comparison:
             _select(result, row, heads.get(row["법령ID"]))
         except _Held as exc:
             logger.warning("Hold law_id=%s (%s): %s", row["법령ID"], row["법령명한글"], exc)
-            result.held.update({law_id: str(exc) for law_id in (row["법령ID"], exc.other_id) if law_id})
+            result.held[row["법령ID"]] = str(exc)
     logger.info("Current law comparison: listed=%s unpublished=%s candidates=%s older=%s held=%s",
                 len(rows), len(result.rows), len(result.candidates), len(result.older), len(result.held))
     return result

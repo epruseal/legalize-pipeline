@@ -316,16 +316,16 @@ def test_cached_list_of_the_law(repo, upstream, state):
         assert commits(repo) == ["100", "700"]
 
 
-def test_different_identity_in_the_detail_holds_both(repo, upstream, monkeypatch):
+def test_different_identity_in_the_detail_holds_the_law(repo, upstream, monkeypatch, caplog):
     upstream.add("100", "20240101")
-    upstream.add("300", RECENT, current=True)
+    upstream.add("300", "20250101", current=True)
     publish(repo, upstream, "100")
     original = current_list.search_laws
     monkeypatch.setattr(current_list, "search_laws", lambda **kwargs: {
         **(result := original(**kwargs)), "laws": [{**row, "법령ID": "777777"} for row in result["laws"]]})
-    # The search window gives the current version with its true 법령ID.
     assert run() == 0
     assert commits(repo) == ["100"]
+    assert "Hold law_id=777777" in caplog.text
 
 
 def test_rename_on_the_same_day_keeps_the_number_order(repo, upstream):
