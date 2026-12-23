@@ -13,8 +13,22 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.atomic_io import atomic_write_text
-from core.http import KEY_PARAMETER
 
+
+def _escaped(digits: str) -> str:
+    """Return a pattern for one character as a percent escape (also nested) or a JS escape."""
+    return rf"(?:%(?:25)*{digits}|(?:\\|%(?:25)*5C)(?:u00|x){digits})"
+
+
+# An ``OC`` parameter of a URL. ``core.http.OC_VALUE`` is wider: a log can hide too much, but this search must accept
+# common text. After an escaped equals sign, an escaped delimiter of the same layer ends the value.
+_KEY_PARAMETER = re.compile(
+    rf"(?:\?|{_escaped('3F')}|&(?:amp;|#38;|#x26;)?|{_escaped('26')})(?:O|%(?:25)*[46]F)(?:C|%(?:25)*[46]3)"
+    r"(?:%(?P<layers>(?:25)*)3D(?P<escaped>(?:(?!%(?P=layers)(?:2[02367]|3[CE]|5C|0[9AD]))[^\s&#\"'<>\\])*)"
+    r"|(?:=|\\(?:u00|x)3D)(?P<value>[^\s&#\"'<>\\]*))",
+    re.IGNORECASE,
+)
+_MASK = re.compile(r"\*|%(?:25)*2A", re.IGNORECASE)
 _ESCAPED_LETTER = re.compile(rb"(?i)%(?:25)*[46][3F]")  # O or C.
 _BEFORE, _AFTER = 24, 64  # The bytes around a name that the search reads.
 
@@ -27,8 +41,8 @@ def _is_key(data: bytes, at: int) -> bool:
     """Tell whether the name at ``at`` is an ``OC`` parameter of a URL and has a value."""
     start = max(0, at - _BEFORE)
     text = data[start:at + _AFTER]
-    for match in KEY_PARAMETER.finditer(text.decode("latin-1")):
-        if match.start() <= at - start < match.end() and (match["value"] or match["escaped"] or "").strip("*"):
+    for match in _KEY_PARAMETER.finditer(text.decode("latin-1")):
+        if match.start() <= at - start < match.end() and _MASK.sub("", match["value"] or match["escaped"] or ""):
             try:
                 text[:match.start()].lstrip(bytes(range(0x80, 0xC0))).decode()  # The first character can be cut.
                 return True

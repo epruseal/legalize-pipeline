@@ -15,7 +15,6 @@ from xml.etree import ElementTree
 from core.xml import parse_xml
 
 from core.atomic_io import atomic_write_bytes, atomic_write_text
-from core.http import drop_key_parameter
 
 from .config import ORDINANCE_CACHE_DIR
 
@@ -23,6 +22,7 @@ CACHE_DIR = Path(os.environ["LEGALIZE_ORDINANCE_CACHE_DIR"]) if os.environ.get("
 HISTORY_DIR = CACHE_DIR / "history"
 HISTORY_LIST_PATH = CACHE_DIR / "ordinance_history_entries.json"
 _NO_RESULT_SERIALS_FILENAME = "_no_result_serials.txt"
+_LINK = "자치법규상세링크"
 _no_result_lock = threading.Lock()
 
 
@@ -104,10 +104,23 @@ def get_history_entries() -> list[dict]:
     return data if isinstance(data, list) else []
 
 
+def _drop_key(link: str) -> str:
+    """Remove the ``OC`` parameters from a link of the source, as the source writes them (#178).
+
+    ``cache/pack.py`` also finds a key in escaped forms and refuses the file.
+    """
+    address, hash_mark, fragment = link.partition("#")
+    path, _, query = address.partition("?")
+    parameters = query.split("&")
+    kept = [parameter for parameter in parameters if parameter[:3].upper() != "OC="]
+    if len(kept) == len(parameters):
+        return link
+    return path + ("?" + "&".join(kept) if kept else "") + hash_mark + fragment
+
+
 def put_history_entries(entries: list[dict]) -> None:
-    """Store the list without the API key that the source puts in the links (#178)."""
-    entries = [{field: drop_key_parameter(value) if isinstance(value, str) else value for field, value in entry.items()}
-               for entry in entries]
+    """Store the list without the API key that the source puts in the detail links (#178)."""
+    entries = [{**entry, _LINK: _drop_key(entry[_LINK])} if entry.get(_LINK) else entry for entry in entries]
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     atomic_write_text(
         HISTORY_LIST_PATH,

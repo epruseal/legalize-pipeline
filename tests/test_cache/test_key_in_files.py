@@ -11,37 +11,11 @@ import sys
 import pytest
 
 from cache.pack import collect_files
-from core.http import drop_key_parameter
 from ordinances import cache as ordinance_cache
 
 KEY = "synthetic.key-1"
 LINK = f"/DRF/lawService.do?OC={KEY}&target={{}}&MST=1&type=HTML&mobileYn="
 CHUNK = 1024 * 1024
-
-
-@pytest.mark.parametrize(("link", "stored"), [
-    (f"/a.do?OC={KEY}&target=ordin&MST=1", "/a.do?target=ordin&MST=1"),
-    (f"/a.do?target=ordin&OC={KEY}&MST=1", "/a.do?target=ordin&MST=1"),
-    (f"/a.do?target=ordin&oc={KEY}", "/a.do?target=ordin"),
-    (f"/a.do?OC={KEY}", "/a.do"),
-    ("/a.do?OC=&target=ordin", "/a.do?target=ordin"),
-    (f"/a.do?OC={KEY}&OC={KEY}&MST=1", "/a.do?MST=1"),
-    (f"/a.do?target=ordin&OC={KEY}&OC={KEY}", "/a.do?target=ordin"),
-    (f"/a.do?OC={KEY}#section", "/a.do#section"),
-    (f"/a.do?OC={KEY}%26a%40b&target=ordin", "/a.do?target=ordin"),
-    (f"/a.do?%4F%43={KEY}&target=ordin", "/a.do?target=ordin"),
-    (f"/a.do?a=1&amp;OC={KEY}&amp;target=ordin", "/a.do?a=1&amp;target=ordin"),
-    (f"/a.do?u=b%3FOC%3D{KEY}%26target%3Dordin&c=1", "/a.do?u=b%3Ftarget%3Dordin&c=1"),
-    (f"/a.do?u=b%3FOC%3D{KEY}%2526a%26target%3Dordin", "/a.do?u=b%3Ftarget%3Dordin"),
-    (f"/a.do?u=b%253FOC%253D{KEY}%2526target%253Dordin", "/a.do?u=b%253Ftarget%253Dordin"),
-    (f"a\\u003fOC\\u003d{KEY}\\u0026target=ordin", "a\\u003ftarget=ordin"),
-    (f'<a href="/a.do?OC={KEY}">OC=1</a>', '<a href="/a.do">OC=1</a>'),
-    ("/a.do?DOC=1&target=ordin", "/a.do?DOC=1&target=ordin"),
-    ("서울특별시 조례", "서울특별시 조례"),
-    ("", ""),
-])
-def test_link_loses_only_the_key_parameter(link, stored):
-    assert drop_key_parameter(link) == stored
 
 
 @pytest.fixture
@@ -60,6 +34,36 @@ def test_stored_list_has_no_key_and_keeps_the_other_fields(ordinance_list):
     assert KEY not in ordinance_list.read_text(encoding="utf-8")
     assert ordinance_cache.get_history_entries() == [
         {**entry, "자치법규상세링크": "/DRF/lawService.do?target=ordin&MST=1&type=HTML&mobileYn="}]
+
+
+@pytest.mark.parametrize(("link", "stored"), [
+    (f"/a.do?OC={KEY}&target=ordin&MST=1", "/a.do?target=ordin&MST=1"),
+    (f"/a.do?target=ordin&OC={KEY}&MST=1", "/a.do?target=ordin&MST=1"),
+    (f"/a.do?target=ordin&oc={KEY}", "/a.do?target=ordin"),
+    (f"/a.do?OC={KEY}", "/a.do"),
+    ("/a.do?OC=&target=ordin", "/a.do?target=ordin"),
+    (f"/a.do?OC={KEY}&OC={KEY}&MST=1", "/a.do?MST=1"),
+    (f"/a.do?target=ordin&OC={KEY}&OC={KEY}", "/a.do?target=ordin"),
+    (f"/a.do?OC={KEY}#section", "/a.do#section"),
+    (f"/a.do?OC={KEY}&target=ordin#section?OC=1&a", "/a.do?target=ordin#section?OC=1&a"),
+    (f"/a.do?OC={KEY}%26a%40b&target=ordin", "/a.do?target=ordin"),
+    ("/a.do?DOC=1&OCR=2&target=ordin&&OC", "/a.do?DOC=1&OCR=2&target=ordin&&OC"),
+    ("/a.do?", "/a.do?"),
+    ("", ""),
+    (None, None),
+])
+def test_stored_link_loses_only_the_key_parameter(ordinance_list, link, stored):
+    ordinance_cache.put_history_entries([{"자치법규상세링크": link}])
+    assert ordinance_cache.get_history_entries() == [{"자치법규상세링크": stored}]
+
+
+@pytest.mark.parametrize("entry", [
+    {"자치법규상세링크": "/a.do?u=b%3FOC%3Dfake.1&target=ordin"},  # The outer parameter must stay.
+    {"자치법규명": "표기 예시 ?OC=값 보존"},
+])
+def test_stored_list_keeps_a_text_that_the_source_does_not_write_as_a_key(ordinance_list, entry):
+    ordinance_cache.put_history_entries([entry])
+    assert ordinance_cache.get_history_entries() == [entry]
 
 
 @pytest.mark.parametrize("count", [0, 1, 3])
@@ -207,6 +211,8 @@ WITHOUT_KEY = {
     "empty in HTML": b'<a href="u?OC="/>',
     "empty with an escape": b"u%3FOC%3D%26target%3Dordin",
     "masked with an escape": b"u%3FOC%3D***%26target%3Dordin",
+    "escaped mask": b"u%3FOC%3D%2A%2A%2A%26target%3Dordin",
+    "escaped mask in two layers": b"u%253FOC%253D%252a%252A%252A%2526target",
     "not a URL": b"abc;OC=ordinary",
     "empty before an escape that the search window cuts": b" ".join(
         b"u%253FDOC%253D" + b"x" * size + b"%2526OC%253D%2526b" for size in range(64)),
