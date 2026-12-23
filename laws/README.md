@@ -112,7 +112,7 @@ python -m laws.audit_cache_vs_repo --json
 
 ### 증분 업데이트 (수동 실행)
 
-정기 실행의 명령과 시각은 상위 `AGENTS.md`의 "정기 워크플로" 절에 있습니다.
+정기 실행의 명령과 시각은 상위 `AGENTS.md`의 "정기 워크플로" 절에 있습니다. `LAW_OC`가 비어 있으면 수집하지 않고 종료 코드 1로 끝나며, 데이터 저장소, metadata와 checkpoint를 바꾸지 않습니다. `--dry-run`도 같습니다(#143).
 
 ```bash
 # 최근 14일
