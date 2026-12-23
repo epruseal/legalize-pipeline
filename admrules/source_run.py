@@ -11,11 +11,12 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
+import yaml
+
 from core import attachments as files
 from core import quota_budget as budget
 from core.atomic_io import atomic_write_bytes
 from core.attachments import effective_rendering
-from core.frontmatter import load_yaml
 from core.publication import document_fields, revision_evidence
 
 from . import cache
@@ -234,7 +235,7 @@ class SourceRun:
         from .import_admrules import document_front_matter
 
         # Do not fill the shared parse cache. The attachment list is the only large field, and no step reads it here.
-        self.fields[blob] = document_front_matter(content, load_yaml)
+        self.fields[blob] = document_front_matter(content, yaml.safe_load)
         self.fields[blob].pop('첨부파일', None)
 
     def documents(self, repo: Path):
