@@ -925,6 +925,46 @@ def _image_digest(folder: Path) -> str:
     return hashlib.sha256(json.dumps(files, separators=(",", ":")).encode()).hexdigest()
 
 
+_OLD_IMAGE_FOLDER = ".converted.md.tmp-"  # Conversions before #35 left this temporary name.
+_STORED_IMAGE_LINK = re.compile(r'(?:!\[image\]\(|<img\s+src=")images/((?:[0-9a-f]{64}|\.converted\.md\.tmp-\w+)/image_[\w.-]+)(?=[)"])')
+
+
+def check_images(directory: Path, markdown: str | None) -> tuple[int, int, list[str]]:
+    """Check the stored image folders of one key. Change nothing.
+
+    The name of a folder is the digest of its files. A folder from an old conversion has a temporary name, so
+    this check only counts it and reads its linked images. markdown is None when the key has no valid conversion.
+    Return the number of folders, the number of old folders and the problems.
+    """
+    images = directory / "images"
+    try:
+        names = sorted(path.name for path in images.iterdir())
+    except FileNotFoundError:
+        names = []
+    except OSError as exc:  # The path is a file, or it cannot be read.
+        return 0, 0, [f"cannot list the image folders: {exc}"]
+    folders = [name for name in names if os.path.isdir(images / name)]
+    old = [name for name in folders if name.startswith(_OLD_IMAGE_FOLDER)]
+    problems = []
+    for link in dict.fromkeys(_STORED_IMAGE_LINK.findall(markdown or "")):
+        try:
+            if not (images / link).is_file():
+                problems.append(f"{images / link}: converted.md links to this image, but it does not exist")
+            elif link.startswith(_OLD_IMAGE_FOLDER):
+                (images / link).read_bytes()  # The digest check below reads the images of the other folders.
+        except OSError as exc:
+            problems.append(f"{images / link}: cannot read the image: {exc}")
+    for name in names:
+        if name in old:
+            continue
+        try:
+            if _image_digest(images / name) != name:
+                problems.append(f"{images / name}: images differ from their digest")
+        except OSError as exc:
+            problems.append(f"{images / name}: cannot read the images: {exc}")
+    return len(folders), len(old), problems
+
+
 # The JSON Markdown has no output stem. Only image blocks identify generated links.
 _IMAGE_LINK = re.compile(r'(?:!\[image\]\(|<img\s+src=")(image_[\w.-]+)(?=[)"])')
 
@@ -1196,6 +1236,7 @@ def append_section(markdown: str, rendered: list[tuple[str, str]]) -> str:
 # ---------------------------------------------------------------------------
 
 STATUS_LABELS = ("링크오류", "미수집", "수집실패", "수집됨", "미변환", "변환실패", "변환됨", "손상")
+IMAGE_LABELS = ("그림폴더", "그림폴더(대조하지 않음)", "그림손상")  # Only with status --images.
 
 
 @dataclass
@@ -1363,6 +1404,7 @@ def _build_parser(corpus: Corpus) -> argparse.ArgumentParser:
     fetch = commands.add_parser("fetch", help="Download originals into the attachment cache")
     convert = commands.add_parser("convert", help="Convert fetched originals to Markdown with kordoc")
     status = commands.add_parser("status", help="Count attachment states of the selected documents")
+    status.add_argument("--images", action="store_true", help="Also read and check the stored image folders")
     for sub in (fetch, convert, status):
         selection = sub.add_mutually_exclusive_group(required=True)
         selection.add_argument("--id", dest="ids", action="append", help="Cache ID. Repeatable.")
@@ -1423,27 +1465,30 @@ def _collect(corpus: Corpus, ids: list[str], errors: list[str]) -> tuple[dict[st
     return keys, links
 
 
-def _status_of(root: Path, key: str, counts: Counter, reasons: Counter, errors: list[str]) -> None:
+def _status_of(root: Path, key: str, counts: Counter, reasons: Counter, errors: list[str]) -> str | None:
+    """Count one key. Return its converted Markdown when the conversion is valid."""
     directory = key_dir(root, key)
     try:
-        _count_status(directory, key, counts, reasons)
+        return _count_status(directory, key, counts, reasons)
     except (AttachmentCacheError, OSError) as exc:
         counts["손상"] += 1
         errors.append(f"{key}: {exc}")
+        return None
 
 
-def _count_status(directory: Path, key: str, counts: Counter, reasons: Counter) -> None:
+def _count_status(directory: Path, key: str, counts: Counter, reasons: Counter) -> str | None:
+    markdown = None
     meta = read_meta(directory, key)
     if meta is None:
         counts["미수집"] += 1
-        return
+        return None
     if meta["status"] == "failed":
         counts["수집실패"] += 1
         reasons[f"수집실패:{meta['reason']}"] += 1
-        return
+        return None
     record = read_convert(directory)
     if record is not None and record["status"] == "ok" and record["source_sha256"] == meta["sha256"]:
-        _read_converted(directory, record)  # Count what the build would reject as damaged.
+        markdown = _read_converted(directory, record)  # Count what the build would reject as damaged.
     counts["수집됨"] += 1
     if record is None or record["source_sha256"] != meta["sha256"]:
         counts["미변환"] += 1
@@ -1452,6 +1497,7 @@ def _count_status(directory: Path, key: str, counts: Counter, reasons: Counter) 
         reasons[f"변환실패:{record['reason']}"] += 1
     else:
         counts["변환됨"] += 1
+    return markdown
 
 
 def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:
@@ -1476,9 +1522,13 @@ def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:
     if args.command == "status":
         reasons: Counter = Counter()
         outcomes["링크오류"] = link_errors
-        for key in keys:
-            _status_of(root, key, outcomes, reasons, errors)
-        for label in STATUS_LABELS:
+        for key, document_id in keys.items():
+            markdown = _status_of(root, key, outcomes, reasons, errors)
+            if args.images:
+                folders, old, problems = check_images(key_dir(root, key), markdown)
+                outcomes.update({"그림폴더": folders, "그림폴더(대조하지 않음)": old, "그림손상": bool(problems)})
+                errors += [f"{key} (document {document_id}): {problem}" for problem in problems]
+        for label in STATUS_LABELS + (IMAGE_LABELS if args.images else ()):
             print(f"{label}: {outcomes[label]}")
         for reason, count in sorted(reasons.items()):
             print(f"{reason}: {count}")
