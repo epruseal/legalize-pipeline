@@ -240,6 +240,7 @@ feat|fix|chore|docs|ci: 설명
 
 - 시험은 작업 공간(`WORKSPACE_ROOT`)에 파일이나 폴더를 남기지 않습니다. 쓰는 경로는 모두 `tmp_path` 아래로 돌립니다.
 - 시험은 작업 공간의 `legalize-kr`를 읽지 않습니다. `tests/conftest.py`의 `_isolate_shared_state`가 `laws` 모듈의 모듈 수준 경로 중 `LEGALIZE_KR_REPO` 아래인 것을 모두 `tmp_path/unset-legalize-kr` 아래로 돌립니다. 이 폴더는 만들지 않습니다. 저장소가 필요한 시험은 스스로 만들거나 경로를 바꿉니다. 함수 기본 인자에 묶인 경로와 새 Python 프로세스에는 이 격리가 닿지 않습니다.
+- 시험은 외부 네트워크를 쓰지 않습니다. `tests/network_guard.py`가 loopback과 `AF_UNIX` 밖의 연결, 전송과 이름 풀이를 막고, 시도한 주소와 호출 위치를 적어 그 시험을 실패시킵니다. 제품 코드나 작업 스레드가 예외를 잡아도 시험이 끝날 때 실패합니다. 시험이 끝난 뒤의 스레드가 시도하면 그때 도는 시험이나 세션 끝에서 실패합니다. 시험이 띄운 새 Python 프로세스와 다른 프로그램에는 이 차단이 닿지 않으므로, 그런 시험은 요청 함수를 스스로 대체합니다(#193).
 - `tests/conftest.py`의 세션 가드가 수집 전과 마지막 시험 뒤의 상태를 대조합니다. 다르면 세션이 오류로 끝나고 메시지에 경로가 나옵니다. 가드가 보는 대상은 다음과 같습니다.
   - 내용과 이름: `_workspace_state`의 목록에 있는 캐시 폴더, checkpoint, 쿼터 원장, 법령 실패 원장, 복구 원장과 잠금 파일
   - 이름만: `CACHE_ROOT` 바로 아래, 이 checkout 전체, `core/config.py`가 정한 저장소 경로. checkout에서 `.git`, `.venv`, `venv`, `.pytest_cache`, `.coverage`, `.coverage.*`는 뺍니다. `__pycache__`는 `PYTHONDONTWRITEBYTECODE`를 지정한 실행에서만 봅니다.

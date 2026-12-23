@@ -1,7 +1,6 @@
 """The daily updates publish documents that have recorded attachment failures (#188)."""
 
 import json
-import socket
 import subprocess
 from types import SimpleNamespace
 
@@ -32,8 +31,6 @@ def ordinance(serial, name, keys):
 def daily(request, tmp_path, monkeypatch, attachment_store):
     """One update command over two documents: one with failing attachments, one without."""
     corpus = request.param
-    monkeypatch.setattr(socket, "create_connection", lambda *args, **kwargs: pytest.fail("network"))
-    monkeypatch.setattr(socket.socket, "connect", lambda *args: pytest.fail("network"))
     monkeypatch.setattr(attachments, "DEFAULT_DELAY", 0)
     repo, cache = tmp_path / "repo", tmp_path / "cache"
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
