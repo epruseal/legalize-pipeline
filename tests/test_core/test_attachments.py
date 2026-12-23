@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import stat
 import sys
 import textwrap
@@ -1715,6 +1716,154 @@ def test_status_counts_damaged_converted_markdown(attachment_store, capsys, dama
     assert att.run_cli(_corpus({"a": [_item("100")]}), ["status", "--all"]) == 1
     out = capsys.readouterr().out
     assert "수집됨: 0\n" in out and "변환됨: 0\n" in out and "손상: 1\n" in out
+
+
+OLD_FOLDER = ".converted.md.tmp-ab_1cd2e"
+
+
+def _with_images(store, key: str, old: bool) -> Path:
+    """Store a converted key with one image folder, as the current or the old conversion wrote it."""
+    manifest = [{"name": f"image_00{i}.png", "mimeType": "image/png", "bytes": 3, "source": "x"} for i in (1, 2)]
+    for name, content in (("image_001.png", b"one"), ("image_002.png", b"two"), ("manifest.json", json.dumps(manifest))):
+        store.write(key, f"images/{OLD_FOLDER}/{name}", content)
+    folder = store.dir(key) / "images" / OLD_FOLDER
+    if not old:
+        folder = folder.rename(folder.with_name(att._image_digest(folder)))
+    store.converted(key, f'본문\n![image](images/{folder.name}/image_001.png)\n<img src="images/{folder.name}/image_002.png" alt="">\n')
+    return folder
+
+
+def _files(root: Path) -> dict:
+    return {str(p): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None) for p in sorted(root.rglob("*"))}
+
+
+def test_status_images_accepts_both_kinds_of_folders(attachment_store, capsys):
+    _with_images(attachment_store, "100", old=False)
+    _with_images(attachment_store, "200", old=True)
+    attachment_store.converted("300", "그림 없음\n")
+    before = _files(attachment_store.root)
+    assert att.run_cli(_corpus({"a": [_item(k) for k in ("100", "200", "300", "400")]}), ["status", "--all", "--images"]) == 0
+    out = capsys.readouterr().out
+    assert "변환됨: 3\n" in out and out.endswith("손상: 0\n그림폴더: 2\n그림폴더(대조하지 않음): 1\n그림손상: 0\n")
+    assert _files(attachment_store.root) == before
+
+
+@pytest.mark.parametrize("old", [False, True], ids=["digest", "old"])
+@pytest.mark.parametrize("damage", ["changed", "missing file", "added file", "no manifest", "missing folder",
+                                    "stray file", "no images", "images is a file"])
+def test_status_images_reports_damage_only_with_the_option(attachment_store, capsys, old, damage):
+    folder = _with_images(attachment_store, "100", old)
+    _with_images(attachment_store, "200", old)
+    if damage == "changed":
+        (folder / "image_001.png").write_bytes(b"ONE")
+    elif damage == "missing file":
+        (folder / "image_002.png").unlink()
+    elif damage == "added file":
+        (folder / "other.png").write_bytes(b"x")
+    elif damage == "no manifest":
+        (folder / "manifest.json").unlink()
+    elif damage == "stray file":
+        (folder.parent / ".DS_Store").write_bytes(b"x")
+    elif damage == "missing folder":
+        shutil.rmtree(folder)
+    else:
+        shutil.rmtree(folder.parent)
+        if damage == "images is a file":
+            folder.parent.write_bytes(b"x")
+    before = _files(attachment_store.root)
+    corpus = _corpus({"a": [_item("100"), _item("200")]})
+    assert att.run_cli(corpus, ["status", "--all"]) == 0
+    plain = capsys.readouterr()
+    # The name of an old folder is not a digest, so the check finds only a missing image that the text links to.
+    found = not old or damage in ("missing file", "missing folder", "stray file", "no images", "images is a file")
+    assert att.run_cli(corpus, ["status", "--all", "--images"]) == int(found)
+    checked = capsys.readouterr()
+    assert "그림" not in plain.out + plain.err
+    lost = damage in ("missing folder", "no images", "images is a file")
+    assert f"그림폴더: {1 if lost else 2}\n" in checked.out  # A stray file is not a folder.
+    assert checked.out.startswith(plain.out) and f"그림손상: {int(found)}\n" in checked.out
+    assert ("100 (document a): " in checked.err) == found and "200 (document a): " not in checked.err
+    assert _files(attachment_store.root) == before
+
+
+@pytest.mark.parametrize("old, linked", [(False, True), (False, False), (True, True)])
+def test_status_images_continues_after_an_unreadable_folder(attachment_store, capsys, old, linked):
+    _skip_if_root("no_permission")
+    folder = _with_images(attachment_store, "100", old)
+    if not linked:
+        attachment_store.converted("100", "링크 없음\n")
+    (_with_images(attachment_store, "200", old=False) / "image_001.png").write_bytes(b"bad")
+    folder.chmod(0)
+    try:
+        assert att.run_cli(_corpus({"a": [_item("100"), _item("200")]}), ["status", "--all", "--images"]) == 1
+    finally:
+        folder.chmod(0o755)
+    captured = capsys.readouterr()
+    assert "변환됨: 2\n" in captured.out and "그림손상: 2\n" in captured.out
+    assert "100 (document a): " in captured.err and "200 (document a): " in captured.err
+
+
+@pytest.mark.parametrize("old", [False, True], ids=["digest", "old"])
+@pytest.mark.parametrize("others", [[], ["200"]], ids=["alone", "before a damaged key"])
+def test_status_images_reports_an_image_without_read_permission(attachment_store, capsys, old, others):
+    _skip_if_root("no_permission")
+    image = _with_images(attachment_store, "100", old) / "image_001.png"
+    for key in others:
+        (_with_images(attachment_store, key, old=False) / "image_001.png").write_bytes(b"bad")
+    image.chmod(0)
+    try:
+        assert att.run_cli(_corpus({"a": [_item(k) for k in ["100", *others]]}), ["status", "--all", "--images"]) == 1
+    finally:
+        image.chmod(0o644)
+    captured = capsys.readouterr()
+    assert f"그림손상: {1 + len(others)}\n" in captured.out
+    assert "100 (document a): " in captured.err and "cannot read the image" in captured.err
+    assert all(f"{key} (document a): " in captured.err for key in others)
+
+
+def test_status_images_checks_keys_without_a_valid_conversion(attachment_store, capsys):
+    folder = _with_images(attachment_store, "100", old=False)
+    shutil.rmtree(folder)
+    (attachment_store.dir("100") / "convert.json").unlink()
+    other = _with_images(attachment_store, "200", old=False)
+    (attachment_store.dir("200") / "converted.md").unlink()
+    (other / "image_001.png").unlink()
+    assert att.run_cli(_corpus({"a": [_item("100"), _item("200")]}), ["status", "--all", "--images"]) == 1
+    captured = capsys.readouterr()
+    # The next conversion of 100 makes its folder again. The damaged folder of 200 would stop the next conversion.
+    assert "미변환: 1\n" in captured.out and "\n손상: 1\n" in captured.out and "그림손상: 1\n" in captured.out
+    assert "200 (document a): " in captured.err
+
+
+def test_documented_repair_of_a_damaged_image_folder(attachment_store, capsys):
+    class Worker:
+        def convert(self, source, output, timeout):
+            path = Path(output)
+            folder = path.parent / "images" / path.stem
+            folder.mkdir(parents=True)
+            (folder / "image_001.png").write_bytes(b"one")
+            path.write_text(json.dumps({"success": True, "markdown": "![image](image_001.png)",
+                                        "blocks": [{"type": "image", "text": "image_001.png"}]}))
+            return True
+
+    def convert():
+        return att.convert_key(attachment_store.root, "100", kordoc="unused", converter="kordoc x", worker=Worker())
+
+    attachment_store.fetched("100")
+    assert convert() == "converted"
+    directory = attachment_store.dir("100")
+    folder, = (directory / "images").iterdir()
+    before = (directory / "converted.md").read_bytes()
+    (folder / "image_001.png").write_bytes(b"bad")
+    status = ["status", "--all", "--images"]
+    corpus = _corpus({"a": [_item("100")]})
+    assert att.run_cli(corpus, status) == 1
+    shutil.rmtree(folder)
+    assert convert() == "skipped"  # The record still matches converted.md, so convert.json must go too.
+    (directory / "convert.json").unlink()
+    assert convert() == "converted"
+    assert att.run_cli(corpus, status) == 0
+    assert (directory / "converted.md").read_bytes() == before
 
 
 # ---------------------------------------------------------------------------

@@ -925,6 +925,46 @@ def _image_digest(folder: Path) -> str:
     return hashlib.sha256(json.dumps(files, separators=(",", ":")).encode()).hexdigest()
 
 
+_OLD_IMAGE_FOLDER = ".converted.md.tmp-"  # Conversions before #35 left this temporary name.
+_STORED_IMAGE_LINK = re.compile(r'(?:!\[image\]\(|<img\s+src=")images/((?:[0-9a-f]{64}|\.converted\.md\.tmp-\w+)/image_[\w.-]+)(?=[)"])')
+
+
+def check_images(directory: Path, markdown: str | None) -> tuple[int, int, list[str]]:
+    """Check the stored image folders of one key. Change nothing.
+
+    The name of a folder is the digest of its files. A folder from an old conversion has a temporary name, so
+    this check only counts it and reads its linked images. markdown is None when the key has no valid conversion.
+    Return the number of folders, the number of old folders and the problems.
+    """
+    images = directory / "images"
+    try:
+        names = sorted(path.name for path in images.iterdir())
+    except FileNotFoundError:
+        names = []
+    except OSError as exc:  # The path is a file, or it cannot be read.
+        return 0, 0, [f"cannot list the image folders: {exc}"]
+    folders = [name for name in names if os.path.isdir(images / name)]
+    old = [name for name in folders if name.startswith(_OLD_IMAGE_FOLDER)]
+    problems = []
+    for link in dict.fromkeys(_STORED_IMAGE_LINK.findall(markdown or "")):
+        try:
+            if not (images / link).is_file():
+                problems.append(f"{images / link}: converted.md links to this image, but it does not exist")
+            elif link.startswith(_OLD_IMAGE_FOLDER):
+                (images / link).read_bytes()  # The digest check below reads the images of the other folders.
+        except OSError as exc:
+            problems.append(f"{images / link}: cannot read the image: {exc}")
+    for name in names:
+        if name in old:
+            continue
+        try:
+            if _image_digest(images / name) != name:
+                problems.append(f"{images / name}: images differ from their digest")
+        except OSError as exc:
+            problems.append(f"{images / name}: cannot read the images: {exc}")
+    return len(folders), len(old), problems
+
+
 # The JSON Markdown has no output stem. Only image blocks identify generated links.
 _IMAGE_LINK = re.compile(r'(?:!\[image\]\(|<img\s+src=")(image_[\w.-]+)(?=[)"])')
 
@@ -1196,6 +1236,7 @@ def append_section(markdown: str, rendered: list[tuple[str, str]]) -> str:
 # ---------------------------------------------------------------------------
 
 STATUS_LABELS = ("링크오류", "미수집", "수집실패", "수집됨", "미변환", "변환실패", "변환됨", "손상")
+IMAGE_LABELS = ("그림폴더", "그림폴더(대조하지 않음)", "그림손상")  # Only with status --images.
 
 
 @dataclass
@@ -1203,6 +1244,9 @@ class Corpus:
     name: str
     list_ids: Callable[[], Iterable[str]]
     attachments_for: Callable[[str], list[dict] | None]
+    # Only for prepare-new: the cache folder that the compiler reads, and the attachments of one source file.
+    source_root: Callable[[], Path] | None = None
+    attachments_in: Callable[[bytes, str], list[dict]] | None = None
 
 
 @dataclass(frozen=True)
@@ -1261,6 +1305,61 @@ def log_attachment_failures(corpus: Corpus, failures: Counter) -> None:
                 corpus.name, sum(shown.values()), details or "none", failures.get("링크없음", 0))
 
 
+class _Preparer:
+    """Fetch and convert keys with one fetcher and one conversion process. Do not change the rendering mode."""
+
+    def __init__(self, corpus: Corpus, root: Path, options: PreparationOptions, fetcher: Fetcher):
+        self.corpus, self.root, self.options, self.fetcher = corpus, root, options, fetcher
+        self.kordoc = resolve_kordoc(options.kordoc)
+        self.converter: str | None = None
+        self.worker = KordocWorker(self.kordoc)  # Starts on the first conversion.
+
+    def __enter__(self) -> _Preparer:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.worker.close()
+        self.fetcher.session.close()  # The next use of the session opens a new connection.
+
+    def check(self, key: str) -> None:
+        """Reject a damaged success record before fetch or convert can replace its evidence."""
+        directory = key_dir(self.root, key)
+        meta = read_meta(directory, key)
+        if meta is not None and meta["status"] == "ok":
+            if not _file_matches(directory / "file.bin", meta["sha256"], meta["size"]):
+                raise AttachmentCacheError(f"{key}: file.bin differs from meta.json")
+        _count_status(directory, key, Counter(), Counter())
+
+    def prepare(self, key: str, document_id: str, failures: Counter) -> str:
+        """Fetch and convert one key. Return the fetch_key result and count a recorded failure."""
+        directory = key_dir(self.root, key)
+        outcome = fetch_key(self.fetcher, self.root, key, retry_failed=self.options.retry_failed, defer_transient=True)
+        if outcome == "not_tried":
+            logger.error("%s fetch stops before attachment %s of document %s: %d attachments gave no response",
+                         self.corpus.name, key, document_id, self.fetcher.no_response)
+            return outcome
+        if outcome == "pending":
+            record = read_pending(directory)
+            logger.error("%s attachment %s of document %s is pending: %s since %s",
+                         self.corpus.name, key, document_id, record["reason"], record["first_failed_at"])
+            return outcome
+        counts: Counter = Counter()
+        _count_status(directory, key, counts, Counter())
+        if counts["미변환"] or (counts["변환실패"] and self.options.retry_failed):
+            if self.converter is None:
+                version = kordoc_version(self.kordoc)
+                if version is None:
+                    raise AttachmentCacheError("kordoc version check failed")
+                self.converter = f"kordoc {version}"
+            convert_key(self.root, key, kordoc=self.kordoc, converter=self.converter,
+                        retry_failed=self.options.retry_failed, timeout=self.options.timeout, worker=self.worker)
+        counts = Counter()
+        _count_status(directory, key, counts, failures)
+        if counts["미수집"] or counts["미변환"]:
+            raise AttachmentCacheError(f"{key}: attachment preparation incomplete")
+        return outcome
+
+
 def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOptions, fetcher: Fetcher) -> Counter:
     root = default_cache_root()
     errors: list[str] = []
@@ -1268,59 +1367,32 @@ def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOpt
     if errors:
         raise AttachmentCacheError(f"{corpus.name}: attachment selection failed: documents={len(errors)}")
     root.mkdir(parents=True, exist_ok=True)
-    # Reject damaged success records before fetch or convert can replace their evidence.
-    for key in keys:
-        directory = key_dir(root, key)
-        meta = read_meta(directory, key)
-        if meta is not None and meta["status"] == "ok":
-            if not _file_matches(directory / "file.bin", meta["sha256"], meta["size"]):
-                raise AttachmentCacheError(f"{key}: file.bin differs from meta.json")
-        _count_status(directory, key, Counter(), Counter())
     failures = +links
     pending = 0
     stopped = False
-    kordoc = resolve_kordoc(options.kordoc)
-    converter = None
-    worker = KordocWorker(kordoc)  # Starts on the first conversion.
-    try:
+    with _Preparer(corpus, root, options, fetcher) as preparer:
+        for key in keys:
+            preparer.check(key)
+        if options.retry_failed:
+            _forget_prepared(corpus, ids)
         for key, document_id in keys.items():
-            directory = key_dir(root, key)
-            outcome = fetch_key(fetcher, root, key, retry_failed=options.retry_failed, defer_transient=True)
+            outcome = preparer.prepare(key, document_id, failures)
             if outcome == "not_tried":
-                logger.error("%s fetch stops before attachment %s of document %s: %d attachments gave no response",
-                             corpus.name, key, document_id, fetcher.no_response)
                 stopped = True
                 break
-            if outcome == "pending":
-                # Try the other keys too, so that one waiting period covers all of them.
-                record = read_pending(directory)
-                logger.error("%s attachment %s of document %s is pending: %s since %s",
-                             corpus.name, key, document_id, record["reason"], record["first_failed_at"])
-                pending += 1
-                continue
-            counts: Counter = Counter()
-            _count_status(directory, key, counts, Counter())
-            if counts["미변환"] or (counts["변환실패"] and options.retry_failed):
-                if converter is None:
-                    version = kordoc_version(kordoc)
-                    if version is None:
-                        raise AttachmentCacheError("kordoc version check failed")
-                    converter = f"kordoc {version}"
-                convert_key(root, key, kordoc=kordoc, converter=converter,
-                            retry_failed=options.retry_failed, timeout=options.timeout, worker=worker)
-            counts = Counter()
-            _count_status(directory, key, counts, failures)
-            if counts["미수집"] or counts["미변환"]:
-                raise AttachmentCacheError(f"{key}: attachment preparation incomplete")
-    finally:
-        worker.close()
-        fetcher.session.close()  # The next use of the session opens a new connection.
+            # Try the other keys after a pending one too, so that one waiting period covers all of them.
+            pending += outcome == "pending"
     if pending or stopped:
         raise AttachmentPending(
             f"{corpus.name}: {pending} attachments are pending after transient fetch failures"
             f"{' and the others were not tried' if stopped else ''}. The next run tries again.")
     configure_rendering(root)
     return failures
+
+
+def _forget_prepared(corpus: Corpus, ids: list[str]) -> None:
+    from .attachment_ledger import forget  # That module uses this one.
+    forget(corpus, ids)
 
 
 def _build_parser(corpus: Corpus) -> argparse.ArgumentParser:
@@ -1332,6 +1404,7 @@ def _build_parser(corpus: Corpus) -> argparse.ArgumentParser:
     fetch = commands.add_parser("fetch", help="Download originals into the attachment cache")
     convert = commands.add_parser("convert", help="Convert fetched originals to Markdown with kordoc")
     status = commands.add_parser("status", help="Count attachment states of the selected documents")
+    status.add_argument("--images", action="store_true", help="Also read and check the stored image folders")
     for sub in (fetch, convert, status):
         selection = sub.add_mutually_exclusive_group(required=True)
         selection.add_argument("--id", dest="ids", action="append", help="Cache ID. Repeatable.")
@@ -1343,6 +1416,15 @@ def _build_parser(corpus: Corpus) -> argparse.ArgumentParser:
     convert.add_argument("--retry-failed", action="store_true")
     convert.add_argument("--kordoc", help="kordoc executable (default: KORDOC_BIN or kordoc)")
     convert.add_argument("--timeout", type=float, default=DEFAULT_CONVERT_TIMEOUT, help="Seconds per file")
+    if corpus.attachments_in is not None:
+        new = commands.add_parser("prepare-new", help="Fetch and convert the attachments of new and changed documents")
+        mode = new.add_mutually_exclusive_group()
+        mode.add_argument("--all", action="store_true",
+                          help="Check every document without a request and write a new ledger")
+        mode.add_argument("--list", action="store_true", help="Print the new and changed documents and change nothing")
+        new.add_argument("--delay", type=float, default=DEFAULT_DELAY, help="Seconds between requests")
+        new.add_argument("--kordoc", help="kordoc executable (default: KORDOC_BIN or kordoc)")
+        new.add_argument("--timeout", type=float, default=DEFAULT_CONVERT_TIMEOUT, help="Seconds per file")
     return parser
 
 
@@ -1383,27 +1465,30 @@ def _collect(corpus: Corpus, ids: list[str], errors: list[str]) -> tuple[dict[st
     return keys, links
 
 
-def _status_of(root: Path, key: str, counts: Counter, reasons: Counter, errors: list[str]) -> None:
+def _status_of(root: Path, key: str, counts: Counter, reasons: Counter, errors: list[str]) -> str | None:
+    """Count one key. Return its converted Markdown when the conversion is valid."""
     directory = key_dir(root, key)
     try:
-        _count_status(directory, key, counts, reasons)
+        return _count_status(directory, key, counts, reasons)
     except (AttachmentCacheError, OSError) as exc:
         counts["손상"] += 1
         errors.append(f"{key}: {exc}")
+        return None
 
 
-def _count_status(directory: Path, key: str, counts: Counter, reasons: Counter) -> None:
+def _count_status(directory: Path, key: str, counts: Counter, reasons: Counter) -> str | None:
+    markdown = None
     meta = read_meta(directory, key)
     if meta is None:
         counts["미수집"] += 1
-        return
+        return None
     if meta["status"] == "failed":
         counts["수집실패"] += 1
         reasons[f"수집실패:{meta['reason']}"] += 1
-        return
+        return None
     record = read_convert(directory)
     if record is not None and record["status"] == "ok" and record["source_sha256"] == meta["sha256"]:
-        _read_converted(directory, record)  # Count what the build would reject as damaged.
+        markdown = _read_converted(directory, record)  # Count what the build would reject as damaged.
     counts["수집됨"] += 1
     if record is None or record["source_sha256"] != meta["sha256"]:
         counts["미변환"] += 1
@@ -1412,10 +1497,14 @@ def _count_status(directory: Path, key: str, counts: Counter, reasons: Counter) 
         reasons[f"변환실패:{record['reason']}"] += 1
     else:
         counts["변환됨"] += 1
+    return markdown
 
 
 def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:
     args = _build_parser(corpus).parse_args(argv)
+    if args.command == "prepare-new":
+        from .attachment_ledger import run
+        return run(corpus, args)
     root = default_cache_root()
     errors: list[str] = []
     ids = _selected_ids(corpus, args)
@@ -1423,13 +1512,23 @@ def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:
     link_errors = sum(links.values())
     print(f"documents={len(ids)} keys={len(keys)} link_errors={link_errors}")
     outcomes: Counter = Counter()
+    if args.command != "status" and args.retry_failed:
+        try:
+            _forget_prepared(corpus, ids)
+        except AttachmentCacheError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
 
     if args.command == "status":
         reasons: Counter = Counter()
         outcomes["링크오류"] = link_errors
-        for key in keys:
-            _status_of(root, key, outcomes, reasons, errors)
-        for label in STATUS_LABELS:
+        for key, document_id in keys.items():
+            markdown = _status_of(root, key, outcomes, reasons, errors)
+            if args.images:
+                folders, old, problems = check_images(key_dir(root, key), markdown)
+                outcomes.update({"그림폴더": folders, "그림폴더(대조하지 않음)": old, "그림손상": bool(problems)})
+                errors += [f"{key} (document {document_id}): {problem}" for problem in problems]
+        for label in STATUS_LABELS + (IMAGE_LABELS if args.images else ()):
             print(f"{label}: {outcomes[label]}")
         for reason, count in sorted(reasons.items()):
             print(f"{reason}: {count}")

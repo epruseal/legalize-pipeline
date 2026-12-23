@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 from core.http import _redact_key
 from core.publication import document_fields, publication_state, published
 from . import cache, detail_failure_allowlist
-from .api_client import fetch_law_history, get_law_detail, normalize_history_law_name, record_law_history, search_laws
+from .api_client import (
+    NoResultError, fetch_law_history, get_law_detail, normalize_history_law_name, record_law_history, search_laws,
+)
 from .config import KR_DIR, LAW_API_KEY
 from .converter import revision_order
 from .git_engine import head_law_snapshot
@@ -154,6 +156,9 @@ def _read_detail(mst: str) -> dict | None:
     try:
         # The detail cache is an input of the cache backfill, so do not add a version that can be held.
         detail = get_law_detail(mst, write_cache=False)
+    except NoResultError as exc:
+        logger.warning("%s", exc)
+        return None
     except Exception as exc:
         if detail_failure_allowlist.accepted_entry(mst, exc) is not None:
             logger.warning("Known upstream detail failure for MST %s: %s", mst, exc)

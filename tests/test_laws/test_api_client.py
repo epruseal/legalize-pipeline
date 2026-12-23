@@ -94,6 +94,24 @@ def test_get_law_detail_api_error():
 
 
 @responses_lib.activate
+@pytest.mark.parametrize("body, error", [
+    ("<Law>temporary message</Law>", "MissingLawIdError"),
+    ("<법령><기본정보><법령ID> </법령ID><법령명_한글>민법</법령명_한글></기본정보></법령>", "MissingLawIdError"),
+    ("<Law>일치하는 법령이 없습니다.  법령명을 확인하여 주십시오.</Law>", "NoResultError"),
+])
+@pytest.mark.parametrize("write_cache", [True, False])
+def test_get_law_detail_without_law_id(body, error, write_cache):
+    """Do not keep the answer of the source. Read a file that is already in the cache as before (#205)."""
+    responses_lib.add(responses_lib.GET, f"{LAW_API_BASE}/lawService.do", body=body.encode(), status=200)
+    with pytest.raises(api_client.MissingLawIdError) as raised:
+        api_client.get_law_detail("253527", write_cache=write_cache)
+    assert type(raised.value).__name__ == error and "253527" in str(raised.value)
+    assert law_cache.get_detail("253527") is None
+    law_cache.put_detail("253527", body.encode())
+    assert api_client.get_law_detail("253527")["metadata"]["법령ID"].strip() == ""
+
+
+@responses_lib.activate
 def test_get_law_detail_can_disable_http_retries():
     responses_lib.add(
         responses_lib.GET,
@@ -112,6 +130,7 @@ def test_get_law_detail_preserves_article_kind():
     xml = """<?xml version="1.0" encoding="UTF-8"?>
 <법령>
   <기본정보>
+    <법령ID>000001</법령ID>
     <법령명_한글><![CDATA[테스트법]]></법령명_한글>
     <법종구분>법률</법종구분>
   </기본정보>
@@ -139,6 +158,7 @@ def test_get_law_detail_extracts_attachment_links():
     xml = """<?xml version="1.0" encoding="UTF-8"?>
 <법령>
   <기본정보>
+    <법령ID>000001</법령ID>
     <법령명_한글><![CDATA[테스트법]]></법령명_한글>
     <법종구분>법률</법종구분>
   </기본정보>
@@ -479,6 +499,7 @@ def _items_xml(nested: bool) -> bytes:
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <법령>
   <기본정보>
+    <법령ID>000001</법령ID>
     <법령명_한글><![CDATA[테스트법]]></법령명_한글>
     <법종구분>법률</법종구분>
   </기본정보>

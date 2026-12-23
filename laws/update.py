@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 
 from core.attachments import MAX_NO_RESPONSE, AttachmentCacheError, AttachmentPending, Fetcher, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
-from .api_client import get_law_detail, get_law_history, search_laws
+from .api_client import MissingLawIdError, NoResultError, get_law_detail, get_law_history, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
 from . import current_list
 from .checkpoint import get_last_update, get_processed_msts, mark_processed, set_last_update
@@ -149,7 +149,12 @@ def _published_candidate(mst: str, name: str, *, dry_run: bool = False) -> bool:
     from core.publication import published, source_tip
     if not source_tip(KR_DIR.parent):
         return False
-    detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
+    try:
+        detail = get_law_detail(mst, write_cache=False) if dry_run else get_law_detail(mst)
+    except MissingLawIdError as exc:
+        # One damaged response must not stop the run. The publication step requests the detail again.
+        logger.warning("Cannot check the publication of %s: %s", name, exc)
+        return False
     return published(KR_DIR.parent, "laws", str(detail["metadata"].get("법령ID") or ""), mst)
 
 
@@ -500,7 +505,8 @@ def update(
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
                         step="update", law_name=name)
             errors += 1
-            if comparison and law_id:
+            # A "no such law" answer is the same each day, so it must not hold the newer versions.
+            if comparison and law_id and not isinstance(e, NoResultError):
                 held.setdefault(law_id, f"MST {mst} failed: {e}")
         finally:
             # Skipped candidates leave through continue, so the progress line is here.
