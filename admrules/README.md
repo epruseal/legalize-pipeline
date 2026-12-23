@@ -14,6 +14,7 @@ Scope:
 - `byls_metadata.py`: attachment metadata helpers.
 - `snapshot.py`: source-current selection and final tree reconciliation.
 - `identity_reissue.py`: rules that accept a rule ID reissued by the source for one serial.
+- `source_run.py`: source responses of one daily update.
 - `same_edition.py`: check for one edition that history publishes in two render formats.
 - `validate.py`: frontmatter, binary files, and current source coverage.
 
@@ -33,8 +34,9 @@ The `recovered` counter is a subset of `fetched`.
 If the pages of a list do not agree, the collector discards the list. It starts again from the first page after 30, 90 and 180 seconds.
 If a list and a detail do not agree on an ID or on the current status, it repeats the complete collection once.
 Then it stops. It does not replace the snapshot, archive XML or publish.
-A repeated collection of the daily update uses a new source run. For the source targets of that run, it drops the response and the decision of the earlier collection.
-For other revisions, the detail cache keeps each valid response, also if the collection fails. Before publication, the pipeline compares the selected details with their original publications.
+The daily update keeps each detail response in the folder of its run and uses it again in that run.
+A repeated collection drops all responses and decisions of the earlier collection.
+The active detail cache and the snapshot change only when the run publishes. If the run stops, the next run requests these details again.
 
 The collector accepts a no-result response only if the message is one of the known sentences. It waits and requests the serial again.
 Two no-result responses never replace XML.

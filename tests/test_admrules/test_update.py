@@ -114,7 +114,7 @@ def _published_without_detail(tmp_path, monkeypatch, *removed, repeal=False):
     for serial in removed:
         (cache.CACHE_DIR / f"{serial}.xml").unlink()
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
-    selection = {"rules": {} if repeal else {"123": "2"}, "required_body_ids": []}
+    selection = {"rules": {} if repeal else {"123": "2"}, "required_body_ids": [], "observed_on": "2026-12-23"}
     return repo, head, selection, sources
 
 

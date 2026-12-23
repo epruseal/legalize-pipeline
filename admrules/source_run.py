@@ -156,32 +156,38 @@ class SourceRun:
         self.snapshot = None
         self.observed = {}
         self.decisions = {}
+        self.missing = set()
         # The rule ID by serial. A reissued serial has None until capture() sets the source ID.
         self.targets.update(dict.fromkeys(self.reissued))
 
     def capture(self, serial: str, raw: bytes) -> None:
+        """Keep one response of this run. The active cache gets it when the run publishes."""
+        if serial in self.observed:
+            if self.read(serial) != raw:
+                raise RebuildRequired(f'Conflicting source responses: {serial}')
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(self.directory / f'{serial}.xml', raw)
+        self.observed[serial] = (digest(raw), datetime.now(timezone.utc).isoformat())
+        if serial in self.targets:
+            self.verify_target(serial)
+
+    def verify_target(self, serial: str) -> None:
+        """Reject a response that cannot settle its publications."""
         from .import_admrules import metadata_from_raw
 
-        identity = self.targets[serial]
+        raw, identity = self.read(serial), self.targets[serial]
         root, _ = parse_detail(raw, context='admrule source observation')
         metadata = metadata_from_raw(raw)
         if serial in self.reissued:
-            identity = metadata['행정규칙ID']
+            identity = self.targets[serial] = metadata['행정규칙ID']
             if not self.reissued[serial].accepts(serial, identity, xml_to_markdown(raw).encode()):
                 raise RebuildRequired(f'Invalid source detail: {identity}/{serial}')
         ids = {(node.text or '').strip() for node in root.iter('행정규칙ID')}
         if (ids != {identity} or metadata['행정규칙ID'] != identity or not metadata['행정규칙명'].strip()
-                or metadata['행정규칙일련번호'] != serial or metadata['행정규칙종류'] not in VALID_ADMRULE_TYPES
+                or metadata['행정규칙종류'] not in VALID_ADMRULE_TYPES
                 or is_repeal_revision(metadata) or not has_current_content(raw)):
             raise RebuildRequired(f'Invalid source detail: {identity}/{serial}')
-        if serial in self.observed:
-            if self.read(serial) != raw:
-                raise RebuildRequired(f'Conflicting source responses: {identity}/{serial}')
-            return
-        self.directory.mkdir(parents=True, exist_ok=True)
-        atomic_write_bytes(self.directory / f'{serial}.xml', raw)
-        self.targets[serial] = identity
-        self.observed[serial] = (digest(raw), datetime.now(timezone.utc).isoformat())
 
     def read(self, serial: str) -> bytes:
         raw = (self.directory / f'{serial}.xml').read_bytes()
@@ -242,7 +248,7 @@ class SourceRun:
         """Restore active files on a write error or a rejected publication."""
         backups = {}
         try:
-            for serial in self.targets:
+            for serial in self.observed:
                 target = cache.CACHE_DIR / f'{serial}.xml'
                 backup = self.directory / f'{serial}.previous'
                 if target.exists():
@@ -268,6 +274,8 @@ class SourceRun:
         else:
             for backup in backups.values():
                 backup.unlink(missing_ok=True)
+            for serial in self.observed.keys() - self.targets.keys():
+                (self.directory / f'{serial}.xml').unlink()  # The active cache has it now.
 
 
 def canonical_identity(serial: str) -> str | None:

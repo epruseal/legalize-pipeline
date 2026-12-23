@@ -189,6 +189,8 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
     run = active.get()
     if run and serial_no in run.observed:
         return run.read(serial_no)
+    if run and serial_no in run.missing:
+        raise NoResultError(f"no admrule detail for ID={serial_no}", {serial_no: {None}})
     cached = None if refresh else cache.get_validated_detail(serial_no)
     if cached:
         logger.debug("Cache hit: admrule detail serial_no=%s", serial_no)
@@ -204,6 +206,10 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
             root, raw = live_detail(serial_no)
         except UpstreamXMLFailure as exc:
             raise SourceChanged(f"Inconsistent detail errors for ID={serial_no}") from exc
+        except NoResultError:
+            if run:
+                run.missing.add(serial_no)
+            raise
         logger.info("Recovered admrule detail on retry for ID=%s", serial_no)
     if b"\0" in raw:
         fields = ("행정규칙ID", "행정규칙명", "발령일자", "발령번호", "시행일자", "제개정구분코드")
@@ -211,7 +217,7 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
                 or listing is not None and any(listing.get(key) != root.findtext(".//" + key) for key in fields)):
             raise SourceChanged(f"Invalid detail with NUL annex titles for ID={serial_no}")
         logger.info("Verified admrule %s with NUL-only annex titles. The cache keeps the source bytes.", serial_no)
-    if run and serial_no in run.targets:
+    if run:
         run.capture(serial_no, raw)
     else:
         cache.put_detail(serial_no, raw)

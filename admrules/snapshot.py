@@ -259,7 +259,8 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     from .source_run import active
     run = active.get()
     destination = cache.CACHE_DIR / SNAPSHOT_NAME
-    if run and run.targets:
+    if run:
+        run.directory.mkdir(parents=True, exist_ok=True)
         destination = run.directory / SNAPSHOT_NAME
         run.snapshot = destination
     atomic_write_text(destination, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")

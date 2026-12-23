@@ -22,7 +22,7 @@ def batch(tmp_path, monkeypatch):
     monkeypatch.setattr(absent_published_details, 'SOURCE_ABSENT_PUBLISHED_SERIALS', {'3', '4'})
     reservation = SimpleNamespace(owner=os.getpid(), lock=Lock(), failed=False, amount=5, used=3)
     monkeypatch.setitem(sys.modules, 'core.quota_run', SimpleNamespace(current_run=lambda: reservation))
-    token = source_run.active.set(SimpleNamespace(targets={'4': 'id'}, observed={'5': b'cached'}))
+    token = source_run.active.set(SimpleNamespace(targets={'4': 'id'}, observed={'5': b'cached'}, missing=set()))
     calls = []
 
     def recover(serials):
@@ -110,7 +110,7 @@ def test_retry_still_checks_daily_limit(tmp_path, monkeypatch):
         raise requests.Timeout('mock timeout')
 
     monkeypatch.setattr(http.requests, 'get', fail)
-    token = source_run.active.set(SimpleNamespace(targets={}, observed={}))
+    token = source_run.active.set(SimpleNamespace(targets={}, observed={}, missing=set()))
     try:
         with pytest.raises(RuntimeError, match='quota guardrail'):
             update._require_published_details(cache, ['2'])

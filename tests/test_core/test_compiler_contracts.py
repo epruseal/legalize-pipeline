@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 
@@ -340,7 +341,8 @@ def _review_run(tmp_path, monkeypatch, history):
     from admrules import api_client, cache, update
     repo, store, manifest = compile_baseline(tmp_path, 'admrules', {'123': rule_xml()})
     monkeypatch.setattr(cache, 'CACHE_DIR', store)
-    monkeypatch.setattr(api_client, '_request', lambda *a, **kw: pytest.fail('unexpected network'))
+    # The update requests each listed revision that is not published yet. The source has the cached detail.
+    monkeypatch.setattr(api_client, '_request', lambda url, params: SimpleNamespace(content=cache.get_detail(params['ID'])))
     current = [{'행정규칙ID': 'ABC', '행정규칙일련번호': '123', '현행연혁구분': '현행'}]
     monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: current if kw.get('history') is False else history)
     return repo, store, lambda: update.run(repo=repo, commit=True, compiler_manifest=manifest, compiler_attachments='off')

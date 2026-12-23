@@ -238,7 +238,6 @@ def test_published_document_before_1970_is_not_a_newer_revision(tmp_path, monkey
     from admrules import api_client
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     details = {serial: detail(serial, issue=date, status=status) for serial, date, status in zip(("1", "2"), dates, statuses)}
     monkeypatch.setattr(api_client, "get_admrule_detail", lambda serial, **kwargs: details[serial])
     monkeypatch.setattr(fetch_cache, "get_admrule_detail", lambda serial, **kwargs: details[serial])
@@ -381,6 +380,8 @@ def test_absent_rule_no_result_excludes_current_but_preserves_history(tmp_path, 
         with pytest.raises(snapshot.RebuildRequired, match="rebuild required"):
             update.run(repo=repo, commit=True)
         assert len(list(repo.rglob("본문.md"))) == 2
+        assert snapshot.load_current_snapshot()["rules"] == {"123": "1", "456": "2"}  # A stopped run keeps the snapshot.
+        snapshot.write_current_snapshot(rows, history_entries=[])
         repo = tmp_path / "rebuilt"
         rebuild_repo(repo, monkeypatch)
     else:
@@ -906,6 +907,8 @@ def test_withdrawn_later_revision_does_not_override_current_list(tmp_path, monke
     if entrypoint == "update":
         with pytest.raises(snapshot.RebuildRequired):
             update.run(repo=repo, workers=1, commit=True)
+        assert snapshot.load_current_snapshot()["rules"] == {"123": withdrawn}  # A stopped run keeps the snapshot.
+        snapshot.write_current_snapshot(rows, history_entries=[], repo=repo)
     else:
         fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
         assert (cache.CACHE_DIR / "retired" / f"{withdrawn}.xml").read_bytes() == issued
