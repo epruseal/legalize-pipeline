@@ -287,11 +287,12 @@ def test_published_serials_come_from_the_full_git_history(tmp_path):
         source_errors.published_serials(tmp_path / "shallow")
 
 
-def test_incomplete_inventory_does_not_replace_existing_list(batch, monkeypatch):
+@pytest.mark.parametrize("rows", [[OLD], [OLD, {**CONTROL, "자치법규일련번호": ""}]])
+def test_incomplete_inventory_does_not_replace_existing_list(batch, monkeypatch, rows):
     run, _, _, _, _ = batch
     cache.put_history_entries([CONTROL])
     monkeypatch.setattr(fetch_cache, "search_ordinances", lambda **kw: {
-        "totalCnt": 2, "page": 1, "ordinances": [OLD],
+        "totalCnt": 2, "page": 1, "ordinances": rows,
     })
     with pytest.raises(RuntimeError, match="Incomplete"):
         run()

@@ -74,6 +74,10 @@ throttle.wait()  # 필요시 대기 후 반환
 
 각 파이프라인은 독립적인 Throttle 인스턴스를 사용하여 rate limit bucket을 분리합니다.
 
+### listing.py
+
+- **`ListCount(serial)`**: 목록의 쪽마다 받은 행과 `totalCnt`를 더해 목록이 온전한지(`complete`) 알려 줍니다. 받은 행이 가장 큰 `totalCnt`보다 적거나 `serial` 값이 없는 행이 있으면 모자란 목록입니다. 필터로 거르기 전의 행을 넣습니다. 법령과 자치법규가 씁니다(#212).
+
 ### counter.py
 Thread-safe 진행 카운터
 

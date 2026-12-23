@@ -32,6 +32,7 @@ core/                  # 파이프라인 공통 인프라
   atomic_io.py         # 원자적 파일 쓰기 (tempfile + rename)
   throttle.py          # 스레드 안전 rate limiter
   counter.py           # 스레드 안전 진행 카운터
+  listing.py           # 목록의 받은 행 수와 totalCnt 비교
   attachments.py       # 별표와 별지 원문 링크 키, 첨부 캐시, 수집, kordoc 변환, 본문 덧붙임
   attachment_ledger.py # 새 판과 바뀐 판의 첨부 준비 (prepare-new)와 준비를 마친 상세의 장부
   frontmatter.py       # 작업 트리 반복 스캔용 YAML front matter 파싱 캐시 (결과는 사본으로 반환)

@@ -180,7 +180,7 @@ def test_j2_malformed_yaml_preflight_raises_fast(tmp_path: Path, monkeypatch):
         search_called.append(True)
         return {"laws": [], "totalCnt": 0}
 
-    monkeypatch.setattr(fetch_cache, "fetch_all_msts", lambda: search_called.append(True) or [])
+    monkeypatch.setattr(fetch_cache, "fetch_all_msts", lambda: search_called.append(True) or ([], True))
 
     # Patch sys.argv so argparse sees no args
     monkeypatch.setattr(sys, "argv", ["fetch_cache"])

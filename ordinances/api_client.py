@@ -178,12 +178,16 @@ def search_ordinances(
                 MAX_RETRIES,
             )
     _require_no_api_error(root, f"ordin search page {page}")
-    total = int(root.findtext("totalCnt", "0") or 0)
+    total = root.findtext("totalCnt", "").strip()
+    if not total:
+        # An empty list has a total of 0. A response without a total is not a list (#212).
+        text = " ".join(" ".join(root.itertext()).split())
+        raise RuntimeError(_redact_key(f"Unexpected response (ordin search page {page}): <{root.tag}> {text}", LAW_API_KEY)[:300])
     page_num = int(root.findtext("page", str(page)) or page)
     items = []
     for item in _list_items(root):
         items.append({child.tag: child.text or "" for child in item})
-    return {"totalCnt": total, "page": page_num, "ordinances": items, "raw_xml": raw_xml}
+    return {"totalCnt": int(total), "page": page_num, "ordinances": items, "raw_xml": raw_xml}
 
 
 def get_ordinance_detail(

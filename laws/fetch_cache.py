@@ -33,6 +33,7 @@ from .api_client import (
 from .config import CONCURRENT_WORKERS
 from .history_allowlist import filter_and_check
 from core.counter import Counter
+from core.listing import ListCount
 
 logger = logging.getLogger(__name__)
 
@@ -42,22 +43,26 @@ def _exit_if_errors(phase: str, errors: int) -> None:
         raise SystemExit(f"{phase} failed: errors={errors}")
 
 
-def fetch_all_msts() -> list[dict]:
-    """Fetch all law entries from search API (all pages)."""
+def fetch_all_msts() -> tuple[list[dict], bool]:
+    """Fetch all law entries from search API (all pages). Tell if the list is complete."""
     all_laws = []
+    count = ListCount("법령일련번호")
     page = 1
 
     while True:
         result = search_laws(query="", page=page, display=100)
         all_laws.extend(result["laws"])
-        total = result["totalCnt"]
-        logger.info(f"Search page {page}: {len(all_laws)}/{total}")
+        count.add(result["laws"], result["totalCnt"])
+        logger.info(f"Search page {page}: {len(all_laws)}/{count.total}")
 
-        if page * 100 >= total:
+        if page * 100 >= count.total:
             break
         page += 1
 
-    return all_laws
+    complete = count.complete and count.total > 0  # The full list is never empty.
+    if not complete:
+        logger.error(f"The law list is incomplete: {count}")
+    return all_laws, complete
 
 
 def _fetch_detail_task(mst: str, name: str, counter: Counter) -> None:
@@ -351,7 +356,8 @@ def main():
         raise
 
     logger.info("Fetching law list...")
-    all_laws = fetch_all_msts()
+    all_laws, complete = fetch_all_msts()
+    list_errors = 0 if complete else 1  # Fetch the received laws, then fail the run (#212).
     logger.info(f"Total laws found: {len(all_laws)}")
 
     workers = args.workers
@@ -392,7 +398,7 @@ def main():
         known = counter.snapshot_all().get("known_failures", 0)
         if known:
             logger.warning(f"Known detail failures skipped: known_failures={known}")
-        _exit_if_errors("law detail fetch", e)
+        _exit_if_errors("law detail fetch", e + list_errors)
         return
 
     unique_names = _history_names_from_laws(
@@ -471,7 +477,7 @@ def main():
     known = detail_counter.snapshot_all().get("known_failures", 0)
     if known:
         logger.warning(f"Known detail failures skipped: known_failures={known}")
-    _exit_if_errors("law detail fetch", e)
+    _exit_if_errors("law detail fetch", e + list_errors)
 
 
 if __name__ == "__main__":

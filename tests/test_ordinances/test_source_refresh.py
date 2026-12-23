@@ -44,8 +44,8 @@ def prepare(tmp_path, monkeypatch):
     monkeypatch.setattr(deferred_revisions, "load_entries", lambda: {})
     cache.put_detail("2178831", stale, historical=True)
     rows = [parse_ordinance_xml(fresh)["metadata"]]
-    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: rows)
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: (rows, True))
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: (rows, set()))
     monkeypatch.setattr(update, "_date_range", lambda days: "20261003~20261017")
     requests_seen = []
     response = {"kind": "success"}

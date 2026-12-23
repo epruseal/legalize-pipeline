@@ -272,7 +272,11 @@ def search_laws(
     root, _raw = parse_xml(resp.content, context=f"law search query={query!r}")
     _raise_if_api_error(root, f"law search query={query!r}")
 
-    total = root.findtext("totalCnt", "0")
+    total = root.findtext("totalCnt", "").strip()
+    if not total:
+        # An empty list has a total of 0. A response without a total is not a list (#212).
+        text = " ".join(" ".join(root.itertext()).split())
+        raise RuntimeError(_redact_key(f"Unexpected response (law search page {page}): <{root.tag}> {text}", LAW_API_KEY)[:300])
     page_num = root.findtext("page", "1")
 
     laws = []
