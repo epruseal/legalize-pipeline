@@ -14,6 +14,7 @@ Every other difference is a conflict, and the source decides it (``source_run``)
 """
 
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -25,26 +26,25 @@ from core.markdown import escape_accidental_markdown_links
 from .converter import _render_structured_body
 from .identity_reissue import _UniqueKeyLoader
 
+logger = logging.getLogger(__name__)
+
 OLD_SECTIONS = frozenset({"개정문", "제개정이유"})
-_SECTION = re.compile(r"(?m)^## (.+)$")
+_SECTION = re.compile(r"(?<![^\r\n])## ([^\r\n]*)")
 
 
 def _parse(raw: bytes) -> tuple[str, str, dict[str, str] | None] | None:
     """Return the fields, the body in the current format, and the sections of an old body.
 
-    Return ``None`` for a document that this strict read cannot compare in full.
+    Return ``None`` or raise for a document that this strict read cannot compare in full.
     """
     head, separator, tail = raw[4:].partition(b"\n---\n")
-    try:
-        fields = yaml.load(head.decode("utf-8"), Loader=_UniqueKeyLoader)
-        body = tail.decode("utf-8")
-        if (not raw.startswith(b"---\n") or not separator or not isinstance(fields, dict)
-                or fields.pop("현행여부", "Y") not in ("Y", "N")):
-            return None
-        # Python reads False and 0 as equal. The text keeps the type, and rejects a circular reference.
-        values = json.dumps(fields, ensure_ascii=False, sort_keys=True, default=repr)
-    except (TypeError, ValueError, yaml.YAMLError):
+    fields = yaml.load(head.decode("utf-8"), Loader=_UniqueKeyLoader)
+    body = tail.decode("utf-8")
+    if (not raw.startswith(b"---\n") or not separator or not isinstance(fields, dict)
+            or fields.pop("현행여부", "Y") not in ("Y", "N")):
         return None
+    # Python reads False and 0 as equal. The text keeps the type.
+    values = json.dumps(fields, ensure_ascii=False, sort_keys=True, default=repr)
     title = str(fields.get("행정규칙명") or "")
     if body.startswith(f"\n# {title}\n"):
         return values, body, None
@@ -63,7 +63,11 @@ def read_edition(repo: Path, entries) -> list[bytes] | None:
     bodies = [publication.read_blob(repo, oid) for _, oid in sorted(entries)]
     if len(bodies) == 1:
         return bodies
-    documents = [_parse(raw) for raw in bodies]
+    try:
+        documents = [_parse(raw) for raw in bodies]
+    except Exception:  # Only this revision is a conflict. A failed Git read above still stops the run.
+        logger.warning("Cannot compare the publications at %r. The source decides.", entries, exc_info=True)
+        return None
     if None in documents or any(document[:2] != documents[0][:2] for document in documents):
         return None
     old = [sections for _, _, sections in documents if sections is not None]

@@ -2,6 +2,7 @@
 
 import re
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -104,6 +105,8 @@ OTHER = {
     'unnamed section after a named section': lambda: old(REASON + '\n## 부칙\n\n시행한다.\n'),
     'unnamed section at the end without a newline': lambda: old(REASON + '\n## 부칙 제1조 시행일'),
     'repeated section at the end without a newline': lambda: old(REASON + '\n## 제개정이유'),
+    'unnamed section after a carriage return': lambda: old(REASON + '\n본문\r## 부칙\r시행한다.\n').encode(),
+    'section without a name': lambda: old(REASON + '\n## \n시행한다.\n'),
     'unknown status': lambda: current(status='X'),
     **{f'value of {key}': (lambda key=key, value=value: edit(old(), rf'^{key}: .*$', f'{key}: {value}')) for key, value in {
         '기관코드': "'9999999'", '시행일자': '2024-02-02', '소관부처명_원문': "'다른부'", '제개정구분': "'제정'",
@@ -114,6 +117,8 @@ OTHER = {
     'field type': lambda: edit(current(), r'^발령일자보정: false$', '발령일자보정: 0'),
     'repeated field in a merge key': lambda: edit(
         current(), r"^기관코드: '1320000'$", "<<: {기관코드: '9999999', 기관코드: '1320000'}"),
+    'alias': lambda: edit(edit(current(), r"^상위기관명: '행정안전부'$", "상위기관명: &a '행정안전부'"),
+                          r"^소관부처명: '행정안전부'$", '소관부처명: *a'),
     'extra field': lambda: old().replace('출처:', '비고: 값\n출처:', 1),
 }
 
@@ -333,7 +338,7 @@ def test_three_publications_and_old_publications_only(case, texts, same):
     # Bytes that are not UTF-8 look equal to the replacement character if a reader replaces them.
     (current(articles='제1조 본문 \ufffd').encode(),
      current(articles='제1조 본문 \ufffd').encode().replace('\ufffd'.encode(), b'\xff')),
-    # Python cannot compare two circular values.
+    # A comparison of two circular values does not end.
     tuple(edit(current(status=status), r'^첨부파일:\n(?:[- ] .*\n)+', '첨부파일: &a [*a]\n') for status in 'YN'),
 ], ids=['not UTF-8', 'circular value'])
 def test_unreadable_publication_stays_a_conflict(case, texts):
@@ -341,6 +346,20 @@ def test_unreadable_publication_stays_a_conflict(case, texts):
         publish(case.repo, text)
     assert len(originals(case)) == 2
     assert source_run.SourceRun(publication.publication_state(case.repo), case.repo).targets == {'1': '123'}
+
+
+def test_error_in_one_comparison_keeps_only_that_conflict(case, monkeypatch):
+    from admrules import same_edition
+
+    publish(case.repo, old(REASON))
+    publish(case.repo, current())
+    entries, render = originals(case), same_edition._render_structured_body
+    monkeypatch.setattr(same_edition, '_render_structured_body', lambda *_: 1 // 0)
+    assert source_run.SourceRun(publication.publication_state(case.repo), case.repo).targets == {'1': '123'}
+    monkeypatch.setattr(same_edition, '_render_structured_body', render)
+    monkeypatch.setattr(publication, 'read_blob', Mock(side_effect=publication.PublicationReadError('Git')))
+    with pytest.raises(publication.PublicationReadError):
+        read_edition(case.repo, entries)
 
 
 def test_source_run_keeps_only_the_conflicts(case):
