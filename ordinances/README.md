@@ -8,6 +8,7 @@
 - `cache.py` — detail XML 캐시 (`.cache/ordinance/<MST>.xml`).
 - `checkpoint.py` — 페이지·상세 진행 체크포인트(`.cache/.ordinance-checkpoint.json`).
 - `fetch_cache.py`: 기본 현행 목록(`nw=1`) 수집과 명시적 `--history` 연혁 목록(`nw=2`) 수집을 제공합니다.
+- `source_errors.py`: 전체 연혁 수집에서 반복된 CDATA 오류를 검증합니다. 보류한 판본은 `.cache/ordinance/unresolved_history.json`에 적고 다음 수집에서 다시 조회합니다.
 - `failures.py` — 조회 실패 레코드 JSONL 기록 (`.cache/ordinance_failures.jsonl`).
 - `converter.py` — XML → Markdown/frontmatter 변환.
 - `byls_metadata.py` — 별표·별지 첨부파일 메타데이터 헬퍼.
@@ -23,6 +24,8 @@ LAW_OC=<api_key> python -m ordinances.fetch_cache --history --skip-quota-check -
 ```
 
 기본 수집은 `nw=1` 현행 목록을 사용합니다. `--history`를 명시하면 `nw=2` 연혁 목록을 수집하며 MST(`자치법규일련번호`)로 중복을 제거합니다.
+
+전체 연혁 수집에서 원천의 CDATA 오류가 반복되면 게시 이력과 대조합니다. 이때 `ordinance-kr`의 전체 이력(shallow가 아닌 저장소)이 필요합니다. 경로는 `--published-repo`로 주고, 기본값은 `ORDINANCE_KR_REPO`입니다. 저장소가 없으면 그 오류는 보류되지 않고 수집이 실패합니다.
 
 수집기는 무필터 전체 연혁 목록만 저장합니다. 저장한 목록을 재사용하려면 `--history --skip-list`를 명시합니다. 기본 수집은 목록을 다시 조회합니다.
 

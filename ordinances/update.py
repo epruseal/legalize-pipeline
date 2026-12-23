@@ -36,6 +36,24 @@ def _listed_missing_detail(entry: dict) -> bool:
     )
 
 
+def _unresolved_serials(entries: list[dict], current_entries: list[dict]) -> set[str]:
+    """Return the verified unresolved revisions that this run must skip.
+
+    The record holds only for a past revision with the same ID. A current revision or a changed ID
+    goes through the normal fetch, so a failure stops the run.
+    """
+    records = cache.load_unresolved()
+    current = {str(entry.get("자치법규일련번호", "")) for entry in current_entries}
+    return {
+        serial for entry in entries
+        if (serial := str(entry.get("자치법규일련번호", ""))) in records
+        and records[serial]["id"] == str(entry.get("자치법규ID", ""))
+        and serial not in current
+        and serial not in deferred_revisions.load_entries()
+        and cache.get_detail(serial, historical=True) is None
+    }
+
+
 def _current_serials(entries: list[dict], limit: int | None = None) -> list[str]:
     serials = []
     seen = set()
@@ -133,6 +151,11 @@ def run(
         entries = current_entries
     # Filter rows before an ID fallback can share a key with a listed serial.
     entries = [entry for entry in entries if not _listed_missing_detail(entry)]
+    unresolved = _unresolved_serials(entries, current_entries)
+    if unresolved:
+        logger.warning("Skipped %s verified unresolved ordinance revisions: %s",
+                       len(unresolved), ", ".join(sorted(unresolved)))
+        entries = [entry for entry in entries if str(entry.get("자치법규일련번호", "")) not in unresolved]
     pending = []
     if commit and limit is None and not (types or org or sborg):
         committed_serials, _ = _committed_metadata(repo)
@@ -176,6 +199,7 @@ def run(
         "fetched": fetched,
         "fetch_errors": fetch_errors,
         "deferred": len(deferred),
+        "unresolved": len(unresolved),
         **import_stats,
     }
     if commit:

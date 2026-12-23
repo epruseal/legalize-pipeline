@@ -97,6 +97,7 @@ CI에서는 `LEGALIZE-KR-WORKSPACE-ROOT/` 아래에 로컬과 같은 sibling che
     ordinance/{자치법규ID}.xml         # 기존 현행 자치법규 상세 XML
     ordinance/history/{자치법규일련번호}.xml # 자치법규 연혁 상세 XML
     ordinance/ordinance_history_entries.json # nw=2 전체 연혁 목록
+    ordinance/unresolved_history.json  # 검증한 원천 CDATA 오류 판본(다음 전체 연혁 수집에서 재조회)
     ordinance/_no_result_serials.txt   # 상세 API 영구 404 음성 캐시
     .checkpoint.json                    # 법령 처리 상태
     .failed_msts.json                   # 법령 실패 ledger
@@ -212,7 +213,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 python -m laws.fetch_cache --refresh-history --history-name-file laws/data/history_seed_names.txt --law-repo "$LEGALIZE_KR_REPO" --workers 5
 python -m precedents.fetch_cache
 python -m admrules.fetch_cache --published-repo "$GITHUB_WORKSPACE/LEGALIZE-KR-WORKSPACE-ROOT/admrule-kr"
-python -m ordinances.fetch_cache --history --display 500 --max-new-details 20000
+python -m ordinances.fetch_cache --history --display 500 --max-new-details 20000 --published-repo "$GITHUB_WORKSPACE/LEGALIZE-KR-WORKSPACE-ROOT/ordinance-kr"
 ```
 
 ## Commit Convention

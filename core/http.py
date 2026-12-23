@@ -164,11 +164,16 @@ def make_request(
     max_retries: int = 3,
     backoff_base: float = 2.0,
     non_retry_statuses: Collection[int] = (),
+    non_retry_error: Callable[[requests.RequestException], bool] | None = None,
     on_attempt: Callable[[], None] | None = None,
     charge_daily: Callable[[], None] | None = None,
     timeout: float = 30,
 ) -> requests.Response:
-    """Make a throttled HTTP GET with retry and exponential backoff."""
+    """Make a throttled HTTP GET with retry and exponential backoff.
+
+    ``non_retry_error`` gets each request error, also a 429, and returns True to stop the retries.
+    The error messages do not hold the key. The request and response objects of the error still hold it.
+    """
     params["OC"] = api_key
 
     for attempt in range(max_retries + 1):
@@ -190,10 +195,7 @@ def make_request(
                 if 300 <= resp.status_code < 400:
                     raise QuotaError("Redirect blocked in isolated run")
             if resp.status_code == 429:
-                wait = backoff_base * (2 ** attempt) + random.uniform(0, backoff_base)
-                logger.warning(f"Rate limited (429). Waiting {wait}s before retry.")
-                time.sleep(wait)
-                continue
+                raise requests.HTTPError("Rate limited (429)", response=resp)
             resp.raise_for_status()
             if params.get("type") == "XML" and re.match(
                 br"\s*(?:<\?xml[^>]*>\s*)?(?:<!doctype\s+html\b|<html\b)",
@@ -209,12 +211,15 @@ def make_request(
         except requests.RequestException as e:
             _redact_exception(e, api_key)
             status = e.response.status_code if e.response is not None else None
-            if status in non_retry_statuses:
+            if status in non_retry_statuses or (non_retry_error is not None and non_retry_error(e)):
                 raise
-            if attempt == max_retries:
+            if attempt == max_retries and status != 429:
                 raise
             wait = backoff_base * (2 ** attempt) + random.uniform(0, backoff_base)
-            logger.warning(f"Request failed: {e}. Retry {attempt + 1}/{max_retries} in {wait}s")
+            if status == 429:
+                logger.warning(f"Rate limited (429). Waiting {wait}s before retry.")
+            else:
+                logger.warning(f"Request failed: {e}. Retry {attempt + 1}/{max_retries} in {wait}s")
             time.sleep(wait)
 
     raise RuntimeError(f"Exceeded {max_retries} retries for {_redact_key(url, api_key)}")
