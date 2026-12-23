@@ -28,6 +28,14 @@ _throttle = Throttle(REQUEST_DELAY_SECONDS)
 _EMPTY_HISTORY_RETRIES = min(MAX_RETRIES, 3)
 
 
+class MissingLawIdError(RuntimeError):
+    """The source returned a detail without a 법령ID, such as an error page (#205)."""
+
+
+class NoResultError(MissingLawIdError):
+    """The source answered that it has no such law."""
+
+
 def _raise_if_api_error(root: ElementTree.Element, context: str) -> None:
     result = root.findtext("result", "")
     if result and "실패" in result:
@@ -328,6 +336,7 @@ def get_law_detail(
 
     Return metadata, articles, addenda, attachments, and validated XML bytes.
     The raw_xml field may contain supported repairs. Cache files use these bytes.
+    Raise MissingLawIdError for a response without a 법령ID. Return a cached detail without it.
     """
     params = {
         "target": "law",
@@ -364,6 +373,11 @@ def get_law_detail(
         reference_repaired = True
 
     _raise_if_api_error(root, f"MST {mst_id}")
+    if not cached and not root.findtext(".//법령ID", "").strip():
+        # The cache would keep this answer, and no later run would request the detail again.
+        if "일치하는 법령이 없습니다" in "".join(root.itertext()):
+            raise NoResultError(f"Upstream has no detail for MST {mst_id}")
+        raise MissingLawIdError(f"The detail of MST {mst_id} has no 법령ID")
 
     # Parse metadata
     metadata = {

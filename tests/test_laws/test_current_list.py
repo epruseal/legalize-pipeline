@@ -17,6 +17,8 @@ from laws import import_laws, update as update_mod
 from laws import converter
 
 DETAIL_XML = (Path(__file__).parents[1] / "fixtures/detail_response.xml").read_bytes()
+ERROR_PAGE = """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Error</title>
+<script type="text/javascript">alert("XML 파싱중 오류 발생"); history.back();</script></head><body></body></html>""".encode()
 RECENT = (date.today() - timedelta(days=3)).strftime("%Y%m%d")
 
 
@@ -325,6 +327,55 @@ def test_version_that_upstream_does_not_have(repo, upstream, caplog, answer, exp
     assert run() == len(expected) - 1
     assert commits(repo) == expected
     assert "MST 200" in caplog.text
+
+
+@pytest.mark.parametrize("prepare", [False, True])
+def test_answer_without_a_law_is_requested_again(repo, upstream, monkeypatch, prepare):
+    """An error page that the version check of the search window gets must not hold the law on later days (#205)."""
+    prepared = []
+    monkeypatch.setattr(update_mod, "configure_preparation_rendering", lambda **kwargs: None)
+    monkeypatch.setattr(update_mod, "prepare_attachments", lambda corpus, ids, *args: prepared.extend(ids) or {})
+    options = {"attachment_preparation": update_mod.PreparationOptions()} if prepare else {}
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    upstream.add("700", RECENT, name="새법", identity="009999", current=True)
+    upstream.answers["200"] = ERROR_PAGE
+    publish(repo, upstream, "100")
+    assert run(**options) == 1
+    assert commits(repo) == ["100", "700"] and cache.get_detail("200") is None
+    upstream.answers.clear()
+    assert run(**options) == 2
+    assert commits(repo) == ["100", "700", "200", "300"]
+    assert prepared == (["700", "200", "300"] if prepare else [])
+
+
+def test_answer_without_a_law_on_a_day_with_a_hold(repo, upstream):
+    """The publication step also fills the cache when a law is held."""
+    upstream.add("100", "20240101")
+    upstream.add("200", RECENT)
+    upstream.add("300", RECENT, current=True)
+    upstream.add("700", RECENT, name="새법", identity="009999", current=True)
+    upstream.add("710", RECENT, name="새법", identity="009999")
+    publish(repo, upstream, "100")
+    publish(repo, upstream, "700")
+    upstream.broken.add("200")
+    upstream.answers["710"] = ERROR_PAGE
+    assert run() == 0
+    assert cache.get_detail("710") is None
+
+
+def test_no_result_answer_does_not_hold_a_later_version(repo, upstream):
+    """The search row of version 200 has the 법령ID. The version list adds 300, which is not in force yet."""
+    upstream.add("100", "20240101")
+    upstream.add("200", RECENT, current=True)
+    upstream.add("300", RECENT)
+    upstream.answers["200"] = "<Law>일치하는 법령이 없습니다.</Law>".encode()
+    publish(repo, upstream, "100")
+    assert run() == 1
+    assert commits(repo) == ["100", "300"] and cache.get_detail("200") is None
+    assert json.loads(failures.FAILED_FILE.read_text())["failed_msts"]["200"]["reason"] == "api_error"
+    assert not ledger_path(repo).exists()
 
 
 def test_empty_body_does_not_hold(repo, upstream, monkeypatch):

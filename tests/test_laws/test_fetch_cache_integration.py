@@ -239,6 +239,22 @@ def test_fetch_detail_task_checks_active_allowlisted_failure_without_retries(
     assert counter.snapshot_all()["known_failures"] == 1
 
 
+@responses_lib.activate
+@pytest.mark.parametrize("known", [False, True])
+def test_fetch_detail_task_counts_an_answer_without_a_law(monkeypatch, known):
+    """The answer is not a fetched detail (#205). The allowlist can accept it."""
+    from core.counter import Counter
+
+    entry = {"law_name": "깨진법", "reason": "upstream_error_page", "expected_error": "has no 법령ID"}
+    monkeypatch.setattr(detail_failure_allowlist, "active_entry", lambda mst, **kwargs: entry if known else None)
+    responses_lib.add(responses_lib.GET, f"{LAW_API_BASE}/lawService.do", body=b"<html/>", status=200)
+    counter = Counter()
+    fetch_cache._fetch_detail_task("123", "", counter)
+    assert counter.snapshot() == (0, 0, 0 if known else 1)
+    assert counter.snapshot_all().get("known_failures", 0) == known
+    assert law_cache.get_detail("123") is None
+
+
 def test_fetch_detail_task_retries_normally_for_unexpected_allowlisted_error(
     tmp_path: Path,
     monkeypatch,
