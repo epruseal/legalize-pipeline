@@ -16,12 +16,13 @@ from core import attachments as files
 from core import quota_budget as budget
 from core.atomic_io import atomic_write_bytes
 from core.attachments import effective_rendering
-from core.publication import document_fields, revision_evidence, source_tip
+from core.publication import document_fields, revision_evidence
 
 from . import cache
 from .config import CONTENT_SOURCES, VALID_ADMRULE_TYPES
 from .converter import get_admrule_path, has_current_content, is_repeal_revision, xml_to_markdown
 from .detail_xml import parse_detail
+from .publication import identity as branch_identity
 from .snapshot import RebuildRequired
 
 active: ContextVar['SourceRun | None'] = ContextVar('admrule_update', default=None)
@@ -388,7 +389,7 @@ class SourceRun:
     def staged_details(self, repo: Path):
         """Restore active files on a write error or a rejected publication. Keep the folder only for the receipts."""
         backups = {}
-        head = source_tip(repo)
+        branch = branch_identity(repo)
         if self.targets:
             # Move it before the publication, so that a process that stops after the commits keeps their receipts.
             self._move(self._unpublished().parent)
@@ -416,9 +417,10 @@ class SourceRun:
                 else:
                     target.unlink(missing_ok=True)
             if self.targets:
-                # The receipts stay if the branch has their commits (CheckoutIncomplete), or if Git cannot tell.
+                # The receipts stay if the branch can have their commits (CheckoutIncomplete), or if Git cannot tell.
+                # Compare the name of the branch too. Another branch can still have the old commit.
                 with suppress(Exception):
-                    if source_tip(repo) == head:
+                    if branch_identity(repo) == branch:
                         self._move(self._unpublished())
             raise
         if self.targets:
@@ -426,7 +428,6 @@ class SourceRun:
             for path in self.directory.iterdir():
                 if path.name not in receipts:
                     path.unlink()  # The active cache has it now.
-        self.snapshot = None
         shutil.rmtree(self._unpublished(), ignore_errors=True)
 
 

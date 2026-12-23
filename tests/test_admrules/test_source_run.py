@@ -388,7 +388,7 @@ def test_only_receipts_and_the_newest_unpublished_folders_stay(conflict, monkeyp
 
 
 def test_folders_of_a_retry_and_of_a_failed_removal_are_removed_later(conflict, monkeypatch):
-    """The retries of one run count as folders. The next run removes what a run could not remove (#200)."""
+    """The retries of one run count as folders. The next publication removes what one could not remove (#200)."""
     monkeypatch.setattr(fetch_cache, 'sleep', lambda _: None)
     unpublished = evidence() / 'unpublished'
     with monkeypatch.context() as patch:
@@ -397,17 +397,20 @@ def test_folders_of_a_retry_and_of_a_failed_removal_are_removed_later(conflict, 
             with pytest.raises(api_client.SourceChanged, match='identity mismatch'):
                 update.run(repo=conflict.repo, commit=True)
     assert len(conflict.calls) == 4 and len(list(unpublished.iterdir())) == 3
-    with monkeypatch.context() as patch:
-        patch.setattr(source_run.shutil, 'rmtree', lambda *args, **kwargs: None)
+    oldest = min(unpublished.iterdir(), key=lambda path: path.stat().st_mtime_ns)
+    oldest.chmod(0o555)  # Neither the limit nor the publication can empty this folder.
+    try:
         assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
-    assert len(list(unpublished.iterdir())) == 3
+        assert list(unpublished.iterdir()) == [oldest]
+    finally:
+        oldest.chmod(0o755)
     receipts = {name: data for name, data in files(evidence()).items() if not name.startswith('unpublished/')}
     assert len(receipts) == 3
     assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
     assert files(evidence()) == receipts and not unpublished.exists()
 
 
-@pytest.mark.parametrize('case', ['published', 'rejected', 'disk full', 'checkout incomplete'])
+@pytest.mark.parametrize('case', ['published', 'rejected', 'disk full', 'checkout incomplete', 'branch switched'])
 def test_receipts_stay_only_with_their_commits(conflict, monkeypatch, case):
     """The folder has its place before the publication. It goes back only if the branch did not move (#200)."""
     from admrules import publication as branch
@@ -419,6 +422,7 @@ def test_receipts_stay_only_with_their_commits(conflict, monkeypatch, case):
     (cache.CACHE_DIR / SNAPSHOT_NAME).write_bytes((cache.CACHE_DIR / SNAPSHOT_NAME).read_bytes() + b'\n')
     conflict.response = detail('1', name='다른 규정')
     before = files(cache.CACHE_DIR)
+    git(conflict.repo, 'branch', 'other')
     head, publish, write, run, during = git(conflict.repo, 'rev-parse', 'HEAD'), branch.publish, source_run.atomic_write_bytes, subprocess.run, []
 
     def observed_publish(*args):
@@ -435,7 +439,10 @@ def test_receipts_stay_only_with_their_commits(conflict, monkeypatch, case):
     def broken_checkout(command, *args, **kwargs):
         if case == 'checkout incomplete' and 'read-tree' in command:
             raise subprocess.CalledProcessError(1, command)
-        return run(command, *args, **kwargs)
+        result = run(command, *args, **kwargs)
+        if case == 'branch switched' and 'update-ref' in command:
+            git(conflict.repo, 'symbolic-ref', 'HEAD', 'refs/heads/other')
+        return result
 
     with monkeypatch.context() as patch:
         patch.setattr(branch, 'publish', observed_publish)
@@ -446,8 +453,8 @@ def test_receipts_stay_only_with_their_commits(conflict, monkeypatch, case):
         else:
             with pytest.raises((RuntimeError, OSError), match='rejected|disk full|checkout is incomplete'):
                 update.run(repo=conflict.repo, commit=True)
-    advanced = case in ('published', 'checkout incomplete')
-    assert (git(conflict.repo, 'rev-parse', 'HEAD') != head) == advanced
+    advanced = case in ('published', 'checkout incomplete', 'branch switched')
+    assert (git(conflict.repo, 'rev-parse', 'main') != head) == advanced
     receipt, = (path for path in evidence().rglob('1.json') if path.relative_to(evidence()).as_posix() not in earlier)
     assert receipt.parent.parent == (evidence() if advanced else evidence() / 'unpublished')
     assert during == ([] if case == 'disk full' else [f'{receipt.parent.name}/1.json'])
@@ -456,7 +463,8 @@ def test_receipts_stay_only_with_their_commits(conflict, monkeypatch, case):
     if case != 'published':
         assert {name: data for name, data in files(cache.CACHE_DIR).items() if 'source-evidence' not in name} == {
             name: data for name, data in before.items() if 'source-evidence' not in name}
-    if case == 'checkout incomplete':
+    if case in ('checkout incomplete', 'branch switched'):
+        git(conflict.repo, 'symbolic-ref', 'HEAD', 'refs/heads/main')
         git(conflict.repo, 'reset', '-q', '--hard')
     assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
     assert earlier.items() <= files(evidence()).items() and not (evidence() / 'unpublished').exists()
