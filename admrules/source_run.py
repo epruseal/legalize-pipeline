@@ -3,7 +3,8 @@
 import json
 import logging
 import os
-from contextlib import contextmanager
+import shutil
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from hashlib import sha1, sha256
@@ -15,7 +16,7 @@ from core import attachments as files
 from core import quota_budget as budget
 from core.atomic_io import atomic_write_bytes
 from core.attachments import effective_rendering
-from core.publication import document_fields, revision_evidence
+from core.publication import document_fields, revision_evidence, source_tip
 
 from . import cache
 from .config import CONTENT_SOURCES, VALID_ADMRULE_TYPES
@@ -27,6 +28,7 @@ active: ContextVar['SourceRun | None'] = ContextVar('admrule_update', default=No
 # False only while a full fetch skips the daily limit at the request of the caller.
 check_daily_limit: ContextVar[bool] = ContextVar('admrule_check_daily_limit', default=True)
 _budget_lock = Lock()
+KEPT_UNPUBLISHED = 3  # The folders of unpublished collections, with the one of this collection (#200).
 
 
 def check_budget(count: int, *, charge: bool = False) -> None:
@@ -189,7 +191,10 @@ class SourceRun:
 
     def restart(self) -> None:
         """Start one collection without the responses and the decisions of an earlier one."""
-        self.directory = cache.CACHE_DIR / 'source-evidence' / uuid4().hex
+        unpublished = self._unpublished()
+        for directory in sorted(unpublished.glob('*'), key=lambda path: path.stat().st_mtime_ns)[:1 - KEPT_UNPUBLISHED]:
+            shutil.rmtree(directory, ignore_errors=True)
+        self.directory = unpublished / uuid4().hex
         self.snapshot = None
         self.observed = {}
         self.decisions = {}
@@ -202,6 +207,16 @@ class SourceRun:
         self.originals = {}
         self.details = {}  # The Detail of each serial that this collection has read. See remember().
         self.kept = {}  # The path and blob ID of each selected document that is already right, by key.
+
+    @staticmethod
+    def _unpublished() -> Path:
+        """The parent of the folders that no publication needs. No run reads the folder of another run."""
+        return cache.CACHE_DIR / 'source-evidence' / 'unpublished'
+
+    def _move(self, parent: Path) -> None:
+        self.directory = self.directory.rename(parent / self.directory.name)
+        if self.snapshot is not None:
+            self.snapshot = self.directory / self.snapshot.name
 
     def remember(self, serial: str, raw: bytes) -> None:
         """Read one detail for all the later steps, so that none of them reads the file again (#201)."""
@@ -370,9 +385,13 @@ class SourceRun:
                 raise RebuildRequired(f'Changed source rendering: {serial}')
 
     @contextmanager
-    def staged_details(self):
-        """Restore active files on a write error or a rejected publication."""
+    def staged_details(self, repo: Path):
+        """Restore active files on a write error or a rejected publication. Keep the folder only for the receipts."""
         backups = {}
+        head = source_tip(repo)
+        if self.targets:
+            # Move it before the publication, so that a process that stops after the commits keeps their receipts.
+            self._move(self._unpublished().parent)
         try:
             for serial in self.observed:
                 target = cache.CACHE_DIR / f'{serial}.xml'
@@ -396,12 +415,19 @@ class SourceRun:
                     backup.replace(target)
                 else:
                     target.unlink(missing_ok=True)
+            if self.targets:
+                # The receipts stay if the branch has their commits (CheckoutIncomplete), or if Git cannot tell.
+                with suppress(Exception):
+                    if source_tip(repo) == head:
+                        self._move(self._unpublished())
             raise
-        else:
-            for backup in backups.values():
-                backup.unlink(missing_ok=True)
-            for serial in self.observed.keys() - self.targets.keys():
-                (self.directory / f'{serial}.xml').unlink()  # The active cache has it now.
+        if self.targets:
+            receipts = {f'{serial}.{kind}' for serial in self.targets for kind in ('xml', 'md', 'json')}
+            for path in self.directory.iterdir():
+                if path.name not in receipts:
+                    path.unlink()  # The active cache has it now.
+        self.snapshot = None
+        shutil.rmtree(self._unpublished(), ignore_errors=True)
 
 
 def read_detail(serial: str) -> Detail | None:
