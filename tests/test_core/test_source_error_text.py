@@ -114,7 +114,7 @@ def test_absent_precedent_hides_the_key_when_the_cache_write_fails(source, monke
     # The limit of the message is in the middle of the key.
     (f"<Law>{'가' * 235} {KEY * 5}</Law>", "가 ***"),
 ], ids=["namespace", "text", "long"])
-@pytest.mark.parametrize("call", ["precedents_detail"])
+@pytest.mark.parametrize("call", ["precedents_search", "precedents_detail"])
 def test_unexpected_precedent_response_hides_the_key(source, caplog, call, body, message):
     source.body["text"] = body
     with pytest.raises(RuntimeError, match="Unexpected response") as error:

@@ -1,8 +1,9 @@
-"""#208: a response that is not a precedent is an error, not an absent precedent.
+"""#208, #209: a response that is not a precedent or a list is an error, not an absent precedent or an empty list.
 
 Only the HTTP responses are injected.
 """
 
+import json
 import runpy
 import sys
 
@@ -117,6 +118,52 @@ def test_an_absent_precedent_is_recorded_and_not_requested_again(cli, command):
     assert cli(command, [_page(1, "1")], {"1": NO_RESULT}) == (0, ["1"])
     assert prec_cache.load_no_result_ids() == {"1"}
     assert cli(command, [_page(1, "1")], {"1": NO_RESULT}) == (0, [])
+
+
+FULL_PAGE = _page(101, *map(str, range(1, 101)))
+
+
+@pytest.mark.parametrize("command", ["update", "fetch_cache"])
+@pytest.mark.parametrize("pages", [["<Law>서비스 점검 중입니다.</Law>"], ["<PrecSearch/>"], [FULL_PAGE, "<Law/>"]],
+                         ids=["first page", "no total", "second page"])
+def test_a_response_without_a_total_stops_the_run(cli, cache_dir, command, pages):
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "precedent_ids.json").write_text("old", encoding="utf-8")
+    assert cli(command, pages, {}) == (1, [])
+    assert (cache_dir / "precedent_ids.json").read_text(encoding="utf-8") == "old"
+
+
+@pytest.mark.parametrize("command", ["update", "fetch_cache"])
+def test_an_empty_list_is_not_an_error(cli, command):
+    assert cli(command, [_page(0)], {}) == (0, [])
+
+
+@pytest.mark.parametrize("command", ["update", "fetch_cache"])
+@pytest.mark.parametrize("serials", [["1"], []], ids=["one of two", "none of two"])
+def test_an_incomplete_list_processes_the_received_precedents_and_fails(cli, cache_dir, command, serials):
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "precedent_ids.json").write_text("old", encoding="utf-8")
+    assert cli(command, [_page(2, *serials)], {"1": _detail("1")}) == (1, serials)
+    assert (prec_cache.get_detail("1") is not None) == bool(serials)
+    assert (cache_dir / "precedent_ids.json").read_text(encoding="utf-8") == "old"
+    if command == "update":
+        assert len(_published(cli.repo)) == len(serials)
+
+
+@pytest.mark.parametrize("command", ["update", "fetch_cache"])
+def test_a_smaller_total_on_a_later_page_makes_the_list_incomplete(cli, cache_dir, command):
+    serials = [str(number) for number in range(1, 101)]
+    assert cli(command, [FULL_PAGE, _page(0)], {serial: _detail(serial) for serial in serials})[0] == 1
+    assert prec_cache.get_detail("100") is not None and not (cache_dir / "precedent_ids.json").exists()
+
+
+def test_a_repeated_row_does_not_make_the_list_incomplete(cli, cache_dir):
+    """The source adds a precedent during the collection, so the last row of page 1 is also on page 2."""
+    serials = [str(number) for number in range(1, 101)]
+    pages = [_page(100, *serials), _page(101, "100")]
+    assert cli("fetch_cache", [pages[0].replace(">100<", ">101<", 1), pages[1]],
+               {serial: _detail(serial) for serial in serials})[0] == 0
+    assert json.loads((cache_dir / "precedent_ids.json").read_text(encoding="utf-8"))["ids"] == serials
 
 
 @pytest.mark.parametrize("dry_run", [True, False])

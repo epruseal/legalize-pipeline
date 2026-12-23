@@ -79,7 +79,10 @@ def search_precedents(
     if result and "실패" in result:
         raise RuntimeError(_redact_key(f"API error (search page {page}): {result} - {root.findtext('msg', '')}", LAW_API_KEY))
 
-    total = root.findtext("totalCnt", "0")
+    total = root.findtext("totalCnt")
+    if total is None:
+        # An empty list has a total of 0. A response without a total is not a list (#209).
+        raise _unexpected_response(f"prec search page {page}", root)
     page_num = root.findtext("page", "1")
 
     precedents = []

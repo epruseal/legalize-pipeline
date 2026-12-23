@@ -33,15 +33,18 @@ def _exit_if_errors(errors: int) -> None:
         raise SystemExit(f"precedent detail fetch failed: errors={errors}")
 
 
-def fetch_all_ids() -> list[str]:
-    """Page through search API to collect all 판례일련번호 values."""
+def fetch_all_ids() -> tuple[list[str], bool]:
+    """Page through search API to collect all 판례일련번호 values. Tell if the list is complete."""
     all_ids: list[str] = []
     seen: set[str] = set()
     page = 1
+    total = 0
+    received = 0  # Repeated rows count. A row moves to the next page when the source adds a precedent.
 
     while True:
         result = search_precedents(query="", page=page, display=100, sort="dasc")
-        total = result["totalCnt"]
+        total = max(total, result["totalCnt"])  # If the source removes a row, the next page skips one.
+        received += len(result["precedents"])
 
         for prec in result["precedents"]:
             prec_id = prec.get("판례일련번호", "")
@@ -55,6 +58,11 @@ def fetch_all_ids() -> list[str]:
             break
         page += 1
 
+    if received < total:
+        # Do not save it. --skip-list must not use an incomplete list (#209).
+        logger.error(f"The precedent list is incomplete: totalCnt={total} received={received}")
+        return all_ids, False
+
     # Save for future --skip-list runs
     PREC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     data = {
@@ -65,7 +73,7 @@ def fetch_all_ids() -> list[str]:
     _IDS_PATH.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     logger.info(f"Saved {len(all_ids)} IDs to {_IDS_PATH}")
 
-    return all_ids
+    return all_ids, True
 
 
 def _fetch_detail_task(
@@ -113,6 +121,7 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+    counter = Counter()
     if args.skip_list:
         if not _IDS_PATH.exists():
             logger.error(f"precedent_ids.json not found at {_IDS_PATH}. Run without --skip-list first.")
@@ -123,7 +132,9 @@ def main():
         logger.info(f"Loaded {len(all_ids)} IDs from {_IDS_PATH} (collected: {collected_at})")
     else:
         logger.info("Fetching precedent ID list...")
-        all_ids = fetch_all_ids()
+        all_ids, complete = fetch_all_ids()
+        if not complete:
+            counter.inc("errors")
         logger.info(f"Total precedents found: {len(all_ids)}")
 
     if args.limit:
@@ -136,7 +147,6 @@ def main():
         f"(workers={workers}, known_no_result={len(no_result_ids)})..."
     )
 
-    counter = Counter()
     done = 0
     total = len(all_ids)
 
