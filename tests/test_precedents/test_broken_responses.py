@@ -71,6 +71,7 @@ def cli(tmp_path, cache_dir, monkeypatch):
             try:
                 runpy.run_module(module, run_name="__main__")
             except (SystemExit, RuntimeError) as exc:
+                run.message = str(exc)
                 code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 1
             requested = [call.request.params["ID"] for call in http.calls if "ID" in call.request.params]
         return code, requested
@@ -153,6 +154,32 @@ def test_an_incomplete_list_processes_the_received_precedents_and_fails(cli, cac
 
 
 @pytest.mark.parametrize("command", ["update", "fetch_cache"])
+@pytest.mark.parametrize("serials", [[""], ["1", ""], ["1", "1", ""]], ids=["only", "mixed", "with a repeated row"])
+def test_a_row_without_a_serial_makes_the_list_incomplete(cli, cache_dir, command, serials):
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "precedent_ids.json").write_text("old", encoding="utf-8")
+    received = sorted(set(serials) - {""})
+    pages = [_page(max(1, len(received)), *serials).replace("<판례일련번호></판례일련번호>", "")]
+    assert cli(command, pages, {"1": _detail("1")}) == (1, received)
+    assert (prec_cache.get_detail("1") is not None) == bool(received)
+    assert (cache_dir / "precedent_ids.json").read_text(encoding="utf-8") == "old"
+
+
+@pytest.mark.parametrize("serials,errors", [([], 1), (["1"], 1), (["1", "2"], 2)])
+def test_the_update_counts_the_list_and_each_detail(cli, capsys, serials, errors):
+    details = {"1": _detail("1"), "2": BROKEN["other text"]}
+    assert cli("update", [_page(3, *serials)], details) == (1, serials)
+    assert capsys.readouterr().out.endswith(f" errors={errors}\n")
+    assert cli.message == f"Precedent update incomplete: errors={errors}"
+
+
+def test_the_cache_collection_counts_the_list_and_each_detail(cli):
+    details = {"1": _detail("1"), "2": BROKEN["other text"]}
+    assert cli("fetch_cache", [_page(3, "1", "2")], details)[0] == 1
+    assert cli.message == "precedent detail fetch failed: errors=2"
+
+
+@pytest.mark.parametrize("command", ["update", "fetch_cache"])
 def test_a_smaller_total_on_a_later_page_makes_the_list_incomplete(cli, cache_dir, command):
     serials = [str(number) for number in range(1, 101)]
     assert cli(command, [FULL_PAGE, _page(0)], {serial: _detail(serial) for serial in serials})[0] == 1
@@ -166,6 +193,16 @@ def test_a_repeated_row_does_not_make_the_list_incomplete(cli, cache_dir, comman
     assert cli(command, [FULL_PAGE, _page(101, "100")], {serial: _detail(serial) for serial in serials})[0] == 0
     if command == "fetch_cache":
         assert json.loads((cache_dir / "precedent_ids.json").read_text(encoding="utf-8"))["ids"] == serials
+
+
+@pytest.mark.parametrize("body", ["<Law/>", "<Law>", "<Law>&unknown;</Law>"], ids=["removed", "parse error", "repaired"])
+def test_cleanup_hides_the_key_in_a_file_name(cache_dir, caplog, monkeypatch, body):
+    monkeypatch.setattr(cleanup, "LAW_API_KEY", "testkey")
+    cache_dir.mkdir(parents=True)
+    for name in ("OC=other-value.xml", "testkey.xml"):
+        (cache_dir / name).write_text(body, encoding="utf-8")
+    cleanup.run(dry_run=True)
+    assert "***" in caplog.text and "other-value" not in caplog.text and "testkey" not in caplog.text
 
 
 @pytest.mark.parametrize("dry_run", [True, False])

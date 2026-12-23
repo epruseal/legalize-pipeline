@@ -14,11 +14,12 @@ import argparse
 import logging
 from xml.etree import ElementTree
 
+from core.http import _redact_key
 from core.xml import parse_xml
 
 from . import cache
 from .api_client import is_no_result
-from .config import PREC_CACHE_DIR
+from .config import LAW_API_KEY, PREC_CACHE_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -35,10 +36,11 @@ def run(dry_run: bool = False) -> dict:
     parse_errors = 0
 
     for i, path in enumerate(xml_files, 1):
+        name = _redact_key(path.name, LAW_API_KEY)
         try:
-            root, _raw = parse_xml(path.read_bytes(), context=f"precedent cache {path.name}")
+            root, _raw = parse_xml(path.read_bytes(), context=f"precedent cache {name}")
         except ElementTree.ParseError as e:
-            logger.warning(f"Parse error on {path.name}: {e}")
+            logger.warning(f"Parse error on {name}: {e}")
             parse_errors += 1
             continue
 
@@ -50,7 +52,7 @@ def run(dry_run: bool = False) -> dict:
             if no_result:
                 migrated += 1
             else:
-                logger.warning(f"Not a precedent and not a no-result response: {path.name}")
+                logger.warning(f"Not a precedent and not a no-result response: {name}")
                 removed += 1
             if not dry_run:
                 if no_result and prec_id not in existing_no_result:
