@@ -20,7 +20,7 @@ from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, VALID_ADMRULE_TYPES
 from .detail_xml import parse_detail
 from .git_engine import committed_serials
 from .snapshot import _source_date
-from .source_run import check_daily_limit
+from .source_run import active, check_daily_limit
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +164,9 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
                        force_refresh: bool = False, listing: dict | None = None) -> str | None:
     """Fetch one detail. Return the serial if the source has no result for it."""
     cached = cache.get_validated_detail(serial_no)
+    run = active.get()
+    if run is not None and cached is not None:
+        run.remember(serial_no, cached)  # Each later step of this run uses this one read.
     refresh = force_refresh and cached is not None
     if cached is not None and not refresh:
         if refresh_current:

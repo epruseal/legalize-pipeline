@@ -141,13 +141,17 @@ def _not_current(identity: str, fields: dict, rules: dict) -> str:
     raise RebuildRequired(f"Administrative rule rebuild required: current identity set differs: {identity}")
 
 
+def _require_clean_worktree(repo: Path) -> None:
+    if subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain=v1", "--untracked-files=all"]):
+        raise RuntimeError("Administrative rule update requires a clean worktree")
+
+
 def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False,
                          first_handoff: bool = False) -> dict[str, int]:
     def git(*args):
         return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
-    if git("status", "--porcelain=v1", "--untracked-files=all").stdout:
-        raise RuntimeError("Administrative rule update requires a clean worktree")
+    _require_clean_worktree(repo)
     from core.publication import publication_state, revision_evidence, source_tip
     # Only a HEAD that Git reports as unborn is missing. Any other failure to read it refuses the update.
     base = source_tip(repo)
@@ -234,6 +238,7 @@ def run(
     initial = identity(repo) if commit and limit is None and knd is None and not org else None
     if initial is None:
         return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial, first_handoff)
+    _require_clean_worktree(repo)  # The run reads the current documents from HEAD.
     from core.publication import publication_state
     run = source_run.SourceRun(publication_state(repo), repo)
     token = source_run.active.set(run)
@@ -285,6 +290,8 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         selected = [serial for serial in import_serials if unpublished is None or serial in unpublished]
         selected = list(dict.fromkeys(selected + (list(selection["rules"].values()) if full_run else [])))
         prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
+        if run is not None:
+            run.forget_rendering()
     if full_run and commit:
         run.removals, run.leaving = _confirm_leaving(repo, selection["rules"], import_serials, selection["observed_on"])
         run.log_revised_history(repo, selection["rules"])

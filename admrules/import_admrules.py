@@ -144,8 +144,16 @@ def _is_covered(state, path: str, identity: str) -> bool:
 
 
 def _frontmatter_from_markdown(path: Path) -> dict:
+    return document_front_matter(path.read_bytes())
+
+
+# The fields of a current document that an update reads. Keep no other field of each document in memory.
+_DOCUMENT_FIELDS = ("행정규칙ID", "행정규칙일련번호", "발령일자", "발령일자원문", "시행일자", "제개정구분", "제개정구분코드", "본문출처")
+
+
+def document_front_matter(content: bytes) -> dict:
     try:
-        text = path.read_text(encoding="utf-8")
+        text = content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError:
         return {}
     if not text.startswith("---\n"):
@@ -158,11 +166,14 @@ def _frontmatter_from_markdown(path: Path) -> dict:
 
 
 def _current_documents(repo_dir: Path) -> Iterator[tuple[str, str, dict]]:
-    for path in repo_dir.rglob("본문.md"):
-        metadata = _frontmatter_from_markdown(path)
+    from .source_run import active
+    run = active.get()
+    documents = run.documents(repo_dir) if run is not None else (
+        (path.relative_to(repo_dir).as_posix(), _frontmatter_from_markdown(path)) for path in repo_dir.rglob("본문.md"))
+    for path, metadata in documents:
         identity = admrule_identity(metadata)
         if identity:
-            yield identity, path.relative_to(repo_dir).as_posix(), metadata
+            yield identity, path, metadata
 
 
 def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | None = None) -> dict[tuple[str, str], str]:
