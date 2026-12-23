@@ -58,8 +58,8 @@ def fetch_all_ids() -> tuple[list[str], bool]:
             break
         page += 1
 
-    if received < total:
-        # Do not save it. --skip-list must not use an incomplete list (#209).
+    if not 0 < total <= received:
+        # The full list is never empty. Do not save it. --skip-list must not use an incomplete list (#209).
         logger.error(f"The precedent list is incomplete: totalCnt={total} received={received}")
         return all_ids, False
 

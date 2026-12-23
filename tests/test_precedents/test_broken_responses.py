@@ -114,8 +114,9 @@ def test_a_broken_detail_of_the_id_window_is_an_error(cli):
 
 
 @pytest.mark.parametrize("command", ["update", "fetch_cache"])
-def test_an_absent_precedent_is_recorded_and_not_requested_again(cli, command):
-    assert cli(command, [_page(1, "1")], {"1": NO_RESULT}) == (0, ["1"])
+@pytest.mark.parametrize("body", [NO_RESULT, "<Law><msg>일치하는 판례가 없습니다.</msg></Law>"], ids=["root", "child"])
+def test_an_absent_precedent_is_recorded_and_not_requested_again(cli, command, body):
+    assert cli(command, [_page(1, "1")], {"1": body}) == (0, ["1"])
     assert prec_cache.load_no_result_ids() == {"1"}
     assert cli(command, [_page(1, "1")], {"1": NO_RESULT}) == (0, [])
 
@@ -133,9 +134,10 @@ def test_a_response_without_a_total_stops_the_run(cli, cache_dir, command, pages
     assert (cache_dir / "precedent_ids.json").read_text(encoding="utf-8") == "old"
 
 
-@pytest.mark.parametrize("command", ["update", "fetch_cache"])
-def test_an_empty_list_is_not_an_error(cli, command):
-    assert cli(command, [_page(0)], {}) == (0, [])
+@pytest.mark.parametrize("command,code", [("update", 0), ("fetch_cache", 1)])
+def test_only_the_list_of_a_period_can_be_empty(cli, cache_dir, command, code):
+    assert cli(command, [_page(0)], {}) == (code, [])
+    assert not (cache_dir / "precedent_ids.json").exists()
 
 
 @pytest.mark.parametrize("command", ["update", "fetch_cache"])
@@ -157,13 +159,13 @@ def test_a_smaller_total_on_a_later_page_makes_the_list_incomplete(cli, cache_di
     assert prec_cache.get_detail("100") is not None and not (cache_dir / "precedent_ids.json").exists()
 
 
-def test_a_repeated_row_does_not_make_the_list_incomplete(cli, cache_dir):
+@pytest.mark.parametrize("command", ["update", "fetch_cache"])
+def test_a_repeated_row_does_not_make_the_list_incomplete(cli, cache_dir, command):
     """The source adds a precedent during the collection, so the last row of page 1 is also on page 2."""
     serials = [str(number) for number in range(1, 101)]
-    pages = [_page(100, *serials), _page(101, "100")]
-    assert cli("fetch_cache", [pages[0].replace(">100<", ">101<", 1), pages[1]],
-               {serial: _detail(serial) for serial in serials})[0] == 0
-    assert json.loads((cache_dir / "precedent_ids.json").read_text(encoding="utf-8"))["ids"] == serials
+    assert cli(command, [FULL_PAGE, _page(101, "100")], {serial: _detail(serial) for serial in serials})[0] == 0
+    if command == "fetch_cache":
+        assert json.loads((cache_dir / "precedent_ids.json").read_text(encoding="utf-8"))["ids"] == serials
 
 
 @pytest.mark.parametrize("dry_run", [True, False])

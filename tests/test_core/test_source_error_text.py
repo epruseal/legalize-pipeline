@@ -111,9 +111,10 @@ def test_absent_precedent_hides_the_key_when_the_cache_write_fails(source, monke
 @pytest.mark.parametrize("body,message", [
     (f'<Law xmlns="{KEY}/?OC=other-value"/>', "<{***/?OC=***"),
     (f"<Law>점검 중 ?OC=other-value {KEY}</Law>", "<Law> 점검 중 ?OC=*** ***"),
+    (f"<Law><code>ERR</code><url>OC=other-value</url><msg>{KEY}</msg></Law>", "<Law> ERR OC=*** ***"),
     # The limit of the message is in the middle of the key.
-    (f"<Law>{'가' * 235} {KEY * 5}</Law>", "가 ***"),
-], ids=["namespace", "text", "long"])
+    (f"<Law>{'가' * 240} {KEY * 5}</Law>", "가 ***"),
+], ids=["namespace", "text", "elements", "long"])
 @pytest.mark.parametrize("call", ["precedents_search", "precedents_detail"])
 def test_unexpected_precedent_response_hides_the_key(source, caplog, call, body, message):
     source.body["text"] = body

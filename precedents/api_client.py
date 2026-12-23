@@ -40,10 +40,14 @@ def is_no_result(root: ElementTree.Element) -> bool:
             and "일치하는 판례가 없습니다" in "".join(root.itertext()))
 
 
+def _text(root: ElementTree.Element) -> str:
+    """Put a space between the elements, so that the key filter finds a parameter at the start of a text."""
+    return " ".join(" ".join(root.itertext()).split())
+
+
 def _unexpected_response(context: str, root: ElementTree.Element) -> RuntimeError:
-    text = " ".join("".join(root.itertext()).split())
     # Hide the key before the cut. A cut can leave a part of the key that the filter does not find.
-    return RuntimeError(_redact_key(f"Unexpected response ({context}): <{root.tag}> {text}", LAW_API_KEY)[:300])
+    return RuntimeError(_redact_key(f"Unexpected response ({context}): <{root.tag}> {_text(root)}", LAW_API_KEY)[:300])
 
 
 def search_precedents(
@@ -150,7 +154,7 @@ def get_precedent_detail(prec_id: str | int, *, refresh: bool = False, write_cac
         raise RuntimeError(_redact_key(f"API error for prec_id {prec_id}: {result} - {root.findtext('msg', '')}", LAW_API_KEY))
 
     if is_no_result(root):
-        raise NoResultError(prec_id, _redact_key("".join(root.itertext()).strip(), LAW_API_KEY))
+        raise NoResultError(prec_id, _redact_key(_text(root), LAW_API_KEY))
     if root.tag != "PrecService":
         raise _unexpected_response(f"prec detail ID={prec_id}", root)
 
