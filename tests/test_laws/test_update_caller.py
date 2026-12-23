@@ -218,6 +218,9 @@ def test_empty_body_in_update_quarantines_existing_markdown(tmp_path, monkeypatc
     import laws.checkpoint as checkpoint_mod
     import laws.cache as law_cache
 
+    # The search for a repository starts at the law file and must not go above the folder of the test (#207).
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+
     # Point workspace roots
     kr_dir = tmp_path / "kr"
     kr_dir.mkdir()

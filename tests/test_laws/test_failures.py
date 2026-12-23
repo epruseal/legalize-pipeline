@@ -1,6 +1,7 @@
 """Tests for laws/failures.py."""
 
 import logging
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -54,6 +55,13 @@ def test_mark_search_miss_goes_to_search_misses_only():
     assert "민법" not in failures.get_failed_msts()
 
 
+@pytest.fixture
+def empty_repository(tmp_path: Path) -> None:
+    """Make the folder of the test a repository, so that the search for one does not go above it (#207)."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+
+
+@pytest.mark.usefixtures("empty_repository")
 def test_mark_failed_and_quarantine_renames_stale_file(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(failures, "FAILED_FILE", tmp_path / ".failed_msts.json")
     law_dir = tmp_path / "kr" / "foo"
@@ -72,6 +80,7 @@ def test_mark_failed_and_quarantine_renames_stale_file(tmp_path: Path, monkeypat
     assert failures.get_failed_msts()["999"]["reason"] == "empty_body"
 
 
+@pytest.mark.usefixtures("empty_repository")
 def test_mark_failed_and_quarantine_no_rename_when_absent(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(failures, "FAILED_FILE", tmp_path / ".failed_msts.json")
     missing_path = tmp_path / "kr" / "nonexistent" / "법률.md"
