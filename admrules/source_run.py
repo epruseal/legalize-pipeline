@@ -128,6 +128,18 @@ def verify_attachments(raw: bytes, content: bytes) -> list:
     return hashes
 
 
+def checked_metadata(raw: bytes) -> dict:
+    """Reject a detail that cannot change the current tree: it has two rule IDs, or an unknown status."""
+    from .import_admrules import metadata_from_raw
+
+    root, _ = parse_detail(raw, context='admrule source observation')
+    metadata = metadata_from_raw(raw)
+    ids = {(node.text or '').strip() for node in root.iter('행정규칙ID')}
+    if ids != {metadata['행정규칙ID']} or metadata['현행여부'] not in ('Y', 'N'):
+        raise RebuildRequired(f"Invalid source detail: {metadata['행정규칙ID']}/{metadata['행정규칙일련번호']}")
+    return metadata
+
+
 class SourceRun:
     def __init__(self, state, repo: Path | None = None):
         from .identity_reissue import find_reissued
@@ -163,17 +175,13 @@ class SourceRun:
 
     def verify_target(self, serial: str) -> None:
         """Reject a response that cannot correct a current document."""
-        from .import_admrules import metadata_from_raw
-
         raw, identity = self.read(serial), self.targets[serial]
-        root, _ = parse_detail(raw, context='admrule source observation')
-        metadata = metadata_from_raw(raw)
+        metadata = checked_metadata(raw)
         if serial in self.reissued:
             identity = self.targets[serial] = metadata['행정규칙ID']
             if not self.reissued[serial].accepts(serial, identity, xml_to_markdown(raw).encode()):
                 raise RebuildRequired(f'Invalid source detail: {identity}/{serial}')
-        ids = {(node.text or '').strip() for node in root.iter('행정규칙ID')}
-        if (ids != {identity} or metadata['행정규칙ID'] != identity or not metadata['행정규칙명'].strip()
+        if (metadata['행정규칙ID'] != identity or not metadata['행정규칙명'].strip()
                 or metadata['행정규칙종류'] not in VALID_ADMRULE_TYPES
                 or is_repeal_revision(metadata)):
             raise RebuildRequired(f'Invalid source detail: {identity}/{serial}')

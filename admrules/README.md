@@ -137,13 +137,13 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 - 그 일련번호의 원 게시에는 ID가 하나뿐입니다. 정정한 현행 트리 커밋의 ID는 세지 않습니다.
 - `행정규칙명`, `기관코드`, `발령번호`, `발령일자`가 원 게시와 같습니다.
 
-현행 문서나 새로 게시할 판이 있는 규칙이 현행 선택에 없으면 이유를 확인합니다. 그 판보다 나중이고 시행일이 된 폐지가 있으면 폐지로 끝난 규칙입니다(#181). 그 밖에는 현행 문서에 실린 판의 상세를 이번 실행에서 받아, 아래 가운데 하나일 때만 현행 트리에서 뺍니다. 현행 문서가 없으면 새로 게시할 판 가운데 가장 나중 판의 상세를 봅니다. 나머지는 `current identity set differs`로 중단합니다.
+현행 문서나 새로 게시할 판이 있는 규칙이 현행 선택에 없으면 이유를 확인합니다. 그 판보다 나중이고 시행일이 된 폐지가 있으면 폐지로 끝난 규칙입니다(#181). 이미 게시한 폐지는 원천에서 한 번 더 확인합니다. 원천이 시행일을 미뤘거나 폐지를 거두었으면 폐지로 보지 않습니다. 그 밖에는 현행 문서에 실린 판의 상세를 이번 실행에서 받아, 아래 가운데 하나일 때만 현행 트리에서 뺍니다. 현행 문서가 없으면 새로 게시할 판 가운데 가장 나중 판의 상세를 봅니다. 나머지는 `current identity set differs`로 중단합니다. 상세에 행정규칙ID가 둘이거나 `현행여부`가 Y도 N도 아니면 `Invalid source detail`로 중단합니다. 보충 선택과 정정에 쓰는 상세도 같게 봅니다.
 
 - 두 번 모두 무결과이고, 발령일의 연혁 목록에도 없습니다.
 - 같은 ID이고 `현행여부`가 N입니다. 시행일이 오지 않은 제정도 여기에 해당합니다. 이력에는 게시하고 현행 트리에는 넣지 않습니다.
 - 다른 ID이고 그 ID가 현행으로 선택됐습니다. 그 ID의 선택판이 같은 일련번호이면 Y, 다른 판이면 N이어야 합니다.
 
-폐지 없이 현행 목록에서 사라진 규칙이 하루에 100개 이상이면 상세를 요청하기 전에 `Too many administrative rules left the current list`로 중단합니다. 현행 목록 한 쪽(100개)만 빠져도 걸리는 수입니다. 지난 성공 때 이미 확인한 부재는 세지 않습니다. 정말로 많이 사라진 날이면 원천을 확인한 뒤 `snapshot.ABSENT_RULE_LIMIT`을 조정합니다.
+폐지 없이 현행 목록에서 사라진 규칙이 하루에 100개 이상이면 그 규칙의 상세를 요청하기 전에 `Too many administrative rules left the current list`로 중단합니다. 현행 문서가 있는 규칙을 셉니다. 현행 목록 한 쪽(100개)만 빠져도 걸리는 수입니다. 지난 성공 때 이미 확인한 부재는 세지 않습니다. 캐시 상세의 `현행여부`는 보지 않습니다. 정말로 많이 사라진 날이면 원천을 확인한 뒤 `snapshot.ABSENT_RULE_LIMIT`을 조정합니다.
 
 이미 게시한 판이 현행 선택에 다시 들어오면 현행 트리에 넣습니다. 시행일이 된 제정도 이 경로로 들어옵니다. 원 게시의 경로를 쓰고, 다른 규칙이 그 경로를 쓰면 접미사를 붙입니다. 그 판보다 나중이고 시행일이 된 폐지가 게시돼 있으면 `the current list has a rule with a published repeal`로 중단합니다. 상세나 시행일이 없는 폐지도 같게 봅니다.
 
@@ -234,7 +234,7 @@ The pipeline removes that revision only if all of these conditions are true:
 - Both live details say `N`. The detail of the repeal has the kind and the dates of its list row.
 
 The exclusion records the serial of the repeal and the removed revision in `listed_serial`.
-If the live detail of the listed revision says `Y`, that revision stays current. An unavailable repeal, a conflicting detail or a difference between the two lists stops the update.
+If the live detail of the listed revision says `Y`, that revision stays current. If the same update also publishes the repeal, it stops with `the current list has a rule with a published repeal`. An unavailable repeal, a conflicting detail or a difference between the two lists stops the update.
 The pipeline saves `.cache/admrule/current_snapshot.json` after all selected details are available.
 Its schema contains `schema_version: 1`, `observed_on` (KST date), `rules` (ID to serial), `excluded`, `supplemental`, and `conflicts`. It has `unresolved_history` when an entry is pending.
 A missing search row does not prove repeal.

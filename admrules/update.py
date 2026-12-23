@@ -74,7 +74,7 @@ def _confirm_leaving(repo: Path, rules: dict, serials: list[str], observed_on: s
     from core.publication import publication_state, revision_evidence
     from . import cache
     from .import_admrules import _current_documents, _document_key, admrule_identity, is_repeal_revision, metadata_from_raw
-    from .snapshot import _source_date, check_absent_rules
+    from .snapshot import ending_repeal, repeal_details
 
     state = publication_state(repo)
     evidence = revision_evidence(state)
@@ -88,19 +88,13 @@ def _confirm_leaving(repo: Path, rules: dict, serials: list[str], observed_on: s
         identity = admrule_identity(metadata) or metadata["행정규칙일련번호"]
         if identity not in rules:
             (repeals if is_repeal_revision(metadata) else bodies).setdefault(identity, []).append(metadata)
-    found = []
+    today = date.fromisoformat(observed_on)
+    removals, leaving = [], set()
     for identity, revisions in sorted(bodies.items()):
         newest = max(revisions, key=lambda fields: _document_key(fields)[1])
-        published = [metadata_from_raw(raw) for serial in state.repeals.get(identity, {}) if (raw := cache.get_validated_detail(serial))]
-        last = max(published + repeals.get(identity, []), key=lambda fields: _document_key(fields)[1], default=None)
-        effective = _source_date(last, "시행일자") if last else None
-        ended = (last is not None and _document_key(last)[1] > _document_key(newest)[1]
-                 and effective is not None and effective <= date.fromisoformat(observed_on))
-        found.append((identity, newest, last, ended))
-    check_absent_rules(sum(identity in documents and not ended for identity, _, _, ended in found))
-    removals, leaving = [], set()
-    for identity, newest, last, ended in found:
-        revision = bodies[identity][0] if identity in documents else newest  # The document must not be current.
+        last = ending_repeal(newest, repeal_details(state.repeals.get(identity, {})) + repeals.get(identity, []), today)
+        ended = last is not None and ending_repeal(newest, _live_repeal(identity, last), today) is not None
+        revision = revisions[0] if identity in documents else newest  # The document must not be current.
         reason = "repeal in force" if ended else _not_current(identity, revision, rules)
         logger.warning("Admrule %s/%s is not in the current tree: %s", identity, revision["행정규칙일련번호"], reason)
         leaving.add(identity)
@@ -109,15 +103,29 @@ def _confirm_leaving(repo: Path, rules: dict, serials: list[str], observed_on: s
     return removals, leaving
 
 
+def _live_repeal(identity: str, fields: dict) -> list[dict]:
+    """Return the repeal that the source has now. It can change the date of a published repeal, or withdraw it."""
+    from .api_client import NoResultError, get_admrule_detail
+    from .import_admrules import admrule_identity, is_repeal_revision
+    from .source_run import checked_metadata
+
+    try:
+        metadata = checked_metadata(get_admrule_detail(fields["행정규칙일련번호"], refresh=True))
+    except NoResultError:
+        return []
+    return [metadata] if admrule_identity(metadata) == identity and is_repeal_revision(metadata) else []
+
+
 def _not_current(identity: str, fields: dict, rules: dict) -> str:
     """Return the reason that the live detail gives, or stop the update."""
     from .api_client import NoResultError, get_admrule_detail
-    from .import_admrules import admrule_identity, is_repeal_revision, metadata_from_raw
+    from .import_admrules import admrule_identity, is_repeal_revision
     from .snapshot import _source_date
+    from .source_run import checked_metadata
 
     serial = str(fields["행정규칙일련번호"])
     try:
-        metadata = metadata_from_raw(get_admrule_detail(serial, refresh=True))
+        metadata = checked_metadata(get_admrule_detail(serial, refresh=True))
     except NoResultError:
         issued = {_source_date(fields, "발령일자원문" if fields.get("발령일자원문") else "발령일자")}
         if listed_history({serial}, issued):

@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import subprocess
-from collections.abc import Callable, Set
+from collections.abc import Callable, Iterable, Set
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from itertools import chain
@@ -119,11 +119,13 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             remember_issue_date(entry)
             later.setdefault(identity, set()).add(serial)
 
-    paths = {}
+    paths, unlisted = {}, {}
     if repo is not None:
         for identity, path, metadata in _current_documents(repo):
             paths[identity] = path
             consider_later(identity, metadata)
+            if identity not in seen:
+                unlisted[identity] = metadata
 
     # A missing search row is not proof of repeal. Recheck candidate details.
     latest = {}
@@ -187,12 +189,21 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         if admrule_identity(metadata) == identity and (metadata.get("현행여부") != "Y" or is_repeal_revision(metadata)):
             continue
         absent.append((identity, serial))
-    from .source_run import active
+    from .source_run import active, checked_metadata
     run = active.get()
     if run:
-        known = {(entry["id"], entry["serial"]) for key in ("excluded", "supplemental")
-                 for entry in (previous or {}).get(key, [])}
-        check_absent_rules(sum(rule not in known for rule in absent))
+        # The previous selection has an entry for each absence that it confirmed.
+        for entry in chain(*((previous or {}).get(key, []) for key in ("excluded", "supplemental"))):
+            unlisted.pop(entry["id"], None)
+        from core.publication import publication_state
+        published = publication_state(repo).repeals
+        listed_repeals = {}
+        for entry in chain(entries, history_entries or ()):
+            if entry.get("행정규칙ID") in unlisted and _listed_repeal(entry):
+                listed_repeals.setdefault(entry["행정규칙ID"], []).append(entry)
+        check_absent_rules(sum(
+            ending_repeal(fields, repeal_details(published.get(identity, {})) + listed_repeals.get(identity, []), observed_on) is None
+            for identity, fields in unlisted.items()))
 
     for identity, serials in sorted(later.items()):
         listed_serial = rules[identity]
@@ -220,7 +231,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             excluded.append({"id": identity, "serial": serial, "reason": "live_detail_no_result"})
             logger.warning("Current list omits admrule %s/%s and live detail has no result. The pipeline preserves cached history.", identity, serial)
             continue
-        metadata = metadata_from_raw(raw)
+        metadata = checked_metadata(raw)
         live_identity = admrule_identity(metadata)
         if live_identity != identity and metadata["행정규칙일련번호"] == serial:
             selected = rules.get(live_identity)
@@ -487,14 +498,32 @@ def _original_blob(repo: Path, oid: bytes) -> bytes:
     return result.stdout
 
 
+def repeal_details(repeals: Iterable[str]) -> list[dict]:
+    """Return the cached metadata of the published repeals that have a detail."""
+    from .import_admrules import metadata_from_raw
+
+    return [metadata_from_raw(raw) for serial in repeals if (raw := cache.get_validated_detail(serial))]
+
+
+def ending_repeal(revision: dict, repeals: list[dict], observed_on: date) -> dict | None:
+    """Return the newest repeal if it is newer than ``revision`` and its effective date is not in the future."""
+    from .import_admrules import _document_key
+
+    last = max(repeals, key=lambda fields: _document_key(fields)[1], default=None)
+    effective = _source_date(last, "시행일자") if last else None
+    if effective is None or effective > observed_on or _document_key(last)[1] <= _document_key(revision)[1]:
+        return None
+    return last
+
+
 def repeal_in_force(revision: dict, repeals: dict[str, str], observed_on: date) -> bool:
     """Tell whether a published repeal ends ``revision``: it is newer and its effective date is not in the future.
 
     A repeal without a detail or an effective date counts as one, because it cannot show that the rule is current.
     """
-    from .import_admrules import _document_key, metadata_from_raw
+    from .import_admrules import _document_key
 
-    details = [metadata_from_raw(raw) for serial in repeals if (raw := cache.get_validated_detail(serial))]
+    details = repeal_details(repeals)
     if len(details) != len(repeals):
         return True
     later = [metadata for metadata in details if _document_key(metadata)[1] > _document_key(revision)[1]]
