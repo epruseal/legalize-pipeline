@@ -198,14 +198,15 @@ def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | 
         if selection is None or identity not in selection:
             reserve_path(path, identity)
     if selection is not None:
-        selected_owners = {}
-        for identity, serial in selection.items():
-            path = paths.get((identity, serial))
-            if path is not None:
-                if path in selected_owners and selected_owners[path] != identity:
-                    raise RebuildRequired("Administrative rule rebuild required: selected path has another owner")
-                selected_owners[path] = identity
-                reserve_path(path, identity)
+        # The current documents keep their paths first. A rule that comes back gets a new path if another rule has its own.
+        chosen = sorted(selection.items(), key=lambda key: held.get(key[0], ("", ""))[1] != key[1])
+        taken = {path: identity for path, identity in owners.items() if identity not in selection}
+        for key in chosen:
+            path = paths.get(key)
+            if path is not None and taken.setdefault(path, key[0]) != key[0]:
+                del paths[key]
+            elif path is not None:
+                reserve_path(path, key[0])
     return paths
 
 

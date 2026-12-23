@@ -133,11 +133,21 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 
 3에서 원천의 행정규칙ID만 바뀐 판(#123)은 아래 조건을 모두 만족할 때 정정합니다. 아니면 게시를 중단합니다. 원 게시에 ID가 둘 이상이면 [행정규칙ID 재발급](#행정규칙id-재발급)을 따릅니다.
 
-- 현행 선택과 이번에 받은 상세가 같은 ID입니다. `HEAD`의 현행 문서에 다른 ID가 있으면 중단합니다.
+- 현행 선택과 이번에 받은 상세가 같은 ID입니다.
 - 그 일련번호의 원 게시에는 ID가 하나뿐입니다. 정정한 현행 트리 커밋의 ID는 세지 않습니다.
 - `행정규칙명`, `기관코드`, `발령번호`, `발령일자`가 원 게시와 같습니다.
 
-정정은 `build(admrules): 현행 트리 생성` 커밋으로 남깁니다. 일련번호 표식이 없으므로 원 게시로도 폐지로도 세지 않습니다.
+현행 문서나 새로 게시할 판이 있는 규칙이 현행 선택에 없으면 이유를 확인합니다. 그 판보다 나중이고 시행일이 된 폐지가 있으면 폐지로 끝난 규칙입니다(#181). 그 밖에는 이번 실행에서 받은 상세가 아래 가운데 하나일 때만 현행 트리에서 뺍니다. 나머지는 `current identity set differs`로 중단합니다.
+
+- 두 번 모두 무결과이고, 발령일의 연혁 목록에도 없습니다.
+- 같은 ID이고 `현행여부`가 N입니다. 시행일이 오지 않은 제정도 여기에 해당합니다. 이력에는 게시하고 현행 트리에는 넣지 않습니다.
+- 다른 ID이고 그 ID가 현행으로 선택됐습니다. 그 ID의 선택판이 같은 일련번호이면 Y, 다른 판이면 N이어야 합니다.
+
+폐지 없이 현행 목록에서 사라진 규칙이 하루에 100개 이상이면 상세를 요청하기 전에 `Too many administrative rules left the current list`로 중단합니다. 현행 목록 한 쪽(100개)만 빠져도 걸리는 수입니다. 지난 성공 때 이미 확인한 부재는 세지 않습니다. 정말로 많이 사라진 날이면 원천을 확인한 뒤 `snapshot.ABSENT_RULE_LIMIT`을 조정합니다.
+
+이미 게시한 판이 현행 선택에 다시 들어오면 현행 트리에 넣습니다. 시행일이 된 제정도 이 경로로 들어옵니다. 원 게시의 경로를 쓰고, 다른 규칙이 그 경로를 쓰면 접미사를 붙입니다. 그 판보다 나중이고 시행일이 된 폐지가 게시돼 있으면 `the current list has a rule with a published repeal`로 중단합니다. 상세나 시행일이 없는 폐지도 같게 봅니다.
+
+정정, 제외와 재투입은 `build(admrules): 현행 트리 생성` 커밋으로 남깁니다. 일련번호 표식이 없으므로 원 게시로도 폐지로도 세지 않습니다.
 
 compiler 빌드를 처음 인수하는 실행에서는 게시된 과거 판 전부를 캐시와 대조합니다. manifest의 빌드 커밋이 `HEAD`와 같으면 처음 인수하는 실행입니다. 본문이 다르면 `original publication body differs: count=N serials=...`로 거부합니다. 50건을 넘으면 앞 50건 뒤에 `,...`를 붙입니다. `현행여부`의 Y와 N 차이만 허용합니다.
 
@@ -282,12 +292,8 @@ A lost body stops the update if the published document previously contained text
 The update reports the additional published-body detail checks as `snapshot_refetched`.
 The daily update tests new revisions in a detached worktree and fast-forwards only if the resulting files match the verified selection.
 The candidate rejects another identity at the selected path.
-Its identity set must agree with the selection, with two exceptions for a published repeal (#181):
-
-- The repeal is not yet in force, and the selection still has the rule. The update publishes the repeal and keeps the rule in the current tree.
-- The repeal is in force, and the selection does not have the rule. The update removes the rule from the current tree.
-
-In both cases the repeal must be later than the document, and the effective date comes from its cached detail. An unknown date stops the update.
+The section "증분 게시의 대조와 정정" has the rules for a correction, a removal and a rule that comes back.
+A repeal must be later than the document, and its effective date comes from its cached detail.
 The daily update finds a new repeal only in its issue date window (`--days`, 14 by default). After a longer interruption, use a window that contains the last successful update.
 The update reports `rebuild required` for unverified removals, an unverified ID change, or a missing stored selection.
 Validate and compare a fresh compiler output before replacing the published repository.

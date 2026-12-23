@@ -378,13 +378,9 @@ def test_absent_rule_no_result_excludes_current_but_preserves_history(tmp_path, 
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: rows)
     monkeypatch.setattr(update, "listed_history", lambda serials, issued: [])
     if entrypoint == "update":
-        with pytest.raises(snapshot.RebuildRequired, match="rebuild required"):
-            update.run(repo=repo, commit=True)
-        assert len(list(repo.rglob("본문.md"))) == 2
-        assert snapshot.load_current_snapshot()["rules"] == {"123": "1", "456": "2"}  # A stopped run keeps the snapshot.
-        snapshot.write_current_snapshot(rows, history_entries=[])
-        repo = tmp_path / "rebuilt"
-        rebuild_repo(repo, monkeypatch)
+        stats = update.run(repo=repo, commit=True)
+        assert (stats["committed"], stats["snapshot_deleted"], stats["snapshot_committed"]) == (0, 1, 1)
+        assert git(repo, "log", "-1", "--format=%B") == "build(admrules): 현행 트리 생성"
     else:
         monkeypatch.setattr(sys, "argv", ["admrules.fetch_cache", "--skip-quota-check"])
         fetch_cache.main()
@@ -1272,104 +1268,21 @@ def test_published_repeal_ends_the_rule_on_its_effective_date(tmp_path, monkeypa
     assert git(repo, "rev-parse", "HEAD") == head
 
 
-@pytest.mark.parametrize("case, removed, kept", [
-    ("in_force", True, False), ("not_in_force", False, True), ("no_date", False, False), ("older_repeal", False, False),
-    ("other_identity", False, False), ("not_a_repeal", False, False), ("missing_detail", False, False),
-    ("one_missing_detail", False, False), ("no_repeal", False, False),
+@pytest.mark.parametrize("case, expected", [
+    ("in_force", True), ("not_in_force", False), ("no_date", True), ("older_repeal", False),
+    ("missing_detail", True), ("one_missing_detail", True), ("no_repeal", False),
 ])
-def test_only_a_later_published_repeal_explains_a_different_identity_set(tmp_path, monkeypatch, case, removed, kept):
+def test_only_a_later_repeal_in_force_ends_a_revision(tmp_path, monkeypatch, case, expected):
+    """A repeal without a detail or a date cannot show that the rule is current, so it also ends the rule."""
     from datetime import date
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    cache.put_detail("5", detail("5", issue="20240501"))
-    raw = detail("6", issue="20240401" if case == "older_repeal" else "20240601", status="N",
-                 effective={"not_in_force": "20260102", "no_date": ""}.get(case, "20260101"),
-                 amendment="일부개정" if case == "not_a_repeal" else "폐지", code="200403" if case == "not_a_repeal" else "200404")
-    if case == "other_identity":
-        raw = raw.replace(b">123<", b">456<")
     if case != "missing_detail":
-        cache.put_detail("6", raw)
+        cache.put_detail("6", detail("6", issue="20240401" if case == "older_repeal" else "20240601", status="N",
+                                     effective={"not_in_force": "20260102", "no_date": ""}.get(case, "20260101"),
+                                     amendment="폐지", code="200404"))
     repeals = {} if case == "no_repeal" else {"6": "2024-06-01"}
     if case == "one_missing_detail":
         repeals["7"] = "2024-07-01"
-    document = {"행정규칙ID": "123", "행정규칙일련번호": "5", "발령일자": "2024-05-01"}
-    today = date(2026, 1, 1)
-    assert snapshot._published_repeal_explains("123", document, None, repeals, today) is removed
-    assert snapshot._published_repeal_explains("123", None, "5", repeals, today) is kept
-
-
-def test_consecutive_days_publish_each_source_change_once(tmp_path, monkeypatch):
-    """Run the update day by day. A day with a change publishes it, and a day without a change has no commit."""
-    from datetime import datetime, timedelta
-    from types import SimpleNamespace
-    from admrules import api_client
-    from core.publication import publication_state
-
-    first = datetime(2026, 12, 14, 3, tzinfo=snapshot.ZoneInfo("Asia/Seoul"))
-    # Serial, ID, issue date, effective date, repeal.
-    revisions = [("1", "101", "20240101", "20240101", False), ("2", "102", "20240101", "20240101", False),
-                 ("3", "103", "20240101", "20240101", False), ("4", "104", "20240101", "20240101", False),
-                 ("11", "101", "20261215", "20261215", False),   # Amendment in force at once.
-                 ("12", "102", "20261216", "20261216", True),    # Repeal in force at once.
-                 ("13", "103", "20261217", "20261220", True)]    # Repeal in force later.
-    today = [first]
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls.fromtimestamp(today[0].timestamp(), tz)
-
-    monkeypatch.setattr(snapshot, "datetime", Clock)
-    monkeypatch.setattr(update, "datetime", Clock)
-    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-
-    def current():
-        day = f"{today[0]:%Y%m%d}"
-        newest = {}
-        for serial, identity, _, effective, repeal in revisions:
-            if effective <= day:
-                newest[identity] = None if repeal else serial
-        return set(newest.values()) - {None}
-
-    def source(serial):
-        _, identity, issue, effective, repeal = next(row for row in revisions if row[0] == serial)
-        amendment, code = ("폐지", "200404") if repeal else ("제정", "200401")
-        return detail(serial, name=f"규정 {identity}", issue=issue, effective=effective, amendment=amendment, code=code,
-                      status="Y" if serial in current() else "N").replace(b">123<", f">{identity}<".encode())
-
-    def rows(date_range=None, **kwargs):
-        start, end = date_range.split("~") if date_range else ("", f"{today[0]:%Y%m%d}")
-        return [source_row(serial, 행정규칙ID=identity, 발령일자=issue, 시행일자=effective,
-                           현행연혁구분="현행" if serial in current() else "연혁", 제개정구분명="폐지" if repeal else "제정",
-                           제개정구분코드="200404" if repeal else "200401")
-                for serial, identity, issue, effective, repeal in revisions
-                if (start <= issue <= end if date_range else serial in current())]
-
-    monkeypatch.setattr(update, "fetch_all_current", rows)
-    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=source(params["ID"])))
-    repo = tmp_path / "repo"
-    init_repo(repo)
-    for serial in "1234":
-        cache.put_detail(serial, source(serial))
-    assert import_from_cache(repo, commit=True)["committed"] == 4
-
-    def run():
-        head = git(repo, "rev-parse", "HEAD")
-        update.run(repo=repo, workers=1, commit=True)
-        assert not git(repo, "status", "--porcelain")
-        documents = {path.read_text(encoding="utf-8").split("행정규칙일련번호: ")[1].split("\n")[0].strip("'\"")
-                     for path in repo.rglob("본문.md")}
-        assert documents == current()
-        messages = git(repo, "log", "--reverse", "--format=%B", f"{head}..HEAD")
-        return messages.count("행정규칙일련번호: "), messages.count("현행 트리 생성")
-
-    published = []
-    for day in range(10):
-        today[0] = first + timedelta(days=day)
-        published.append(run())
-        assert run() == (0, 0)
-    # Publications and corrections of the current tree, December 14 to 23.
-    assert published == [(0, 0), (1, 0), (1, 0), (1, 1), (0, 0), (0, 0), (0, 1), (0, 0), (0, 0), (0, 0)]
-    originals = publication_state(repo).originals
-    assert {serial: len(entries) for (_, serial), entries in originals.items()} == dict.fromkeys(
-        ["1", "2", "3", "4", "11"], 1)
+    revision = {"행정규칙ID": "123", "행정규칙일련번호": "5", "발령일자": "20240501"}
+    assert snapshot.repeal_in_force(revision, repeals, date(2026, 1, 1)) is expected

@@ -20,6 +20,8 @@ from .api_client import SourceChanged
 from .converter import admrule_identity, format_date, get_admrule_path, has_current_content, is_repeal_revision, reset_path_registry, xml_to_markdown
 
 SNAPSHOT_NAME = "current_snapshot.json"
+# One page of the current list has 100 rows. The loss of one page must stop a daily update.
+ABSENT_RULE_LIMIT = 100
 logger = logging.getLogger(__name__)
 
 
@@ -178,6 +180,23 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             if repeals.setdefault(identity, {}).setdefault(serial, facts) != facts:
                 raise SourceChanged(f"The lists show different admrule repeals: {identity}/{serial}")
 
+    # The current list omits these rules, and the cached detail does not explain it.
+    absent = []
+    for identity, (_, serial) in sorted(latest.items()):
+        raw = cache.get_validated_detail(serial)
+        if not raw:
+            continue
+        metadata = metadata_from_raw(raw)
+        if admrule_identity(metadata) == identity and (metadata.get("현행여부") != "Y" or is_repeal_revision(metadata)):
+            continue
+        absent.append((identity, serial))
+    from .source_run import active
+    run = active.get()
+    if run:
+        known = {(entry["id"], entry["serial"]) for key in ("excluded", "supplemental")
+                 for entry in (previous or {}).get(key, [])}
+        check_absent_rules(sum(rule not in known for rule in absent))
+
     for identity, serials in sorted(later.items()):
         listed_serial = rules[identity]
         selected = _resolve_later_revisions(
@@ -197,13 +216,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         raise RuntimeError("Empty current admrule selection")
 
     supplemental = []
-    for identity, (_, serial) in sorted(latest.items()):
-        raw = cache.get_validated_detail(serial)
-        if not raw:
-            continue
-        metadata = metadata_from_raw(raw)
-        if admrule_identity(metadata) == identity and (metadata.get("현행여부") != "Y" or is_repeal_revision(metadata)):
-            continue
+    for identity, serial in absent:
         try:
             raw = get_admrule_detail(serial, refresh=True)
         except NoResultError:
@@ -260,8 +273,6 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     if unresolved_history:
         snapshot["unresolved_history"] = unresolved_history
     cache.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    from .source_run import active
-    run = active.get()
     destination = cache.CACHE_DIR / SNAPSHOT_NAME
     if run:
         run.directory.mkdir(parents=True, exist_ok=True)
@@ -269,6 +280,13 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         run.snapshot = destination
     atomic_write_text(destination, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
     return snapshot
+
+
+def check_absent_rules(count: int) -> None:
+    """Stop before the detail requests if too many rules left the current list without a repeal."""
+    if count >= ABSENT_RULE_LIMIT:
+        raise RuntimeError(f"Too many administrative rules left the current list: count={count} limit={ABSENT_RULE_LIMIT}. "
+                           "The list can be incomplete")
 
 
 def _source_date(metadata: dict, field: str) -> date | None:
@@ -469,25 +487,21 @@ def _original_blob(repo: Path, oid: bytes) -> bytes:
     return result.stdout
 
 
-def _published_repeal_explains(identity: str, document: dict | None, selected: str | None,
-                               repeals: dict[str, str], observed_on: date) -> bool:
-    """Tell whether a published repeal is the reason that the tree and the selection differ on one rule (#181).
+def repeal_in_force(revision: dict, repeals: dict[str, str], observed_on: date) -> bool:
+    """Tell whether a published repeal ends ``revision``: it is newer and its effective date is not in the future.
 
-    A repeal in force can end a rule that the tree still has. A repeal that is not yet in force can have
-    removed a rule that is still current.
+    A repeal without a detail or an effective date counts as one, because it cannot show that the rule is current.
     """
     from .import_admrules import _document_key, metadata_from_raw
 
-    if document is None:
-        document = _selected_detail(identity, selected)[1]
     details = [metadata_from_raw(raw) for serial in repeals if (raw := cache.get_validated_detail(serial))]
-    if not details or len(details) != len(repeals):
+    if len(details) != len(repeals):
+        return True
+    later = [metadata for metadata in details if _document_key(metadata)[1] > _document_key(revision)[1]]
+    if not later:
         return False
-    newest = max(details, key=lambda metadata: _document_key(metadata)[1])
-    effective = _source_date(newest, "시행일자")
-    return (admrule_identity(newest) == identity and is_repeal_revision(newest) and effective is not None
-            and _document_key(document)[1] < _document_key(newest)[1]
-            and (effective > observed_on if selected else effective <= observed_on))
+    effective = _source_date(max(later, key=lambda metadata: _document_key(metadata)[1]), "시행일자")
+    return effective is None or effective <= observed_on
 
 
 def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
@@ -511,10 +525,17 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     observed_on = date.fromisoformat(snapshot["observed_on"])
     from .source_run import active, resolved_path
     run = active.get()
-    for identity in revisions.keys() ^ snapshot["rules"].keys():
-        if not _published_repeal_explains(identity, revisions.get(identity), snapshot["rules"].get(identity),
-                                          state.repeals.get(identity, {}), observed_on):
-            raise RebuildRequired(f"Administrative rule rebuild required: current identity set differs: {identity}")
+    expected_absent = run.leaving if run else set()
+    returning, repealed = set(), set()
+    for identity in snapshot["rules"].keys() - revisions.keys():
+        # The rule comes back to the current selection, or its first revision is now in force.
+        revision = _selected_detail(identity, snapshot["rules"][identity])[1]
+        (repealed if repeal_in_force(revision, state.repeals.get(identity, {}), observed_on) else returning).add(identity)
+    if repealed:
+        raise RebuildRequired("Administrative rule rebuild required: "
+                              f"the current list has a rule with a published repeal: {','.join(sorted(repealed)[:5])}")
+    if different := (revisions.keys() ^ snapshot["rules"].keys()) - expected_absent - returning:
+        raise RebuildRequired(f"Administrative rule rebuild required: current identity set differs: {','.join(sorted(different)[:5])}")
     reset_path_registry()
     verified_paths = reserve_publication_paths(repo, state.originals, selection=snapshot["rules"])
     required = set(snapshot.get("required_body_ids", []))

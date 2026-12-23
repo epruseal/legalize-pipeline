@@ -143,6 +143,8 @@ class SourceRun:
         self.observed = {}
         self.decisions = {}
         self.missing = set()
+        self.removals = []  # The documents of the rules that left the current selection.
+        self.leaving = set()
         # The selected revisions that this run corrects: the rule ID by serial, and the originals by key.
         # A reissued serial has None until capture() sets the source ID.
         self.targets = {}
@@ -245,9 +247,9 @@ class SourceRun:
 
         registry = {}
         if self.targets:
-            registry.update((path, identity) for identity, path, _ in _current_documents(repo))
+            registry.update((path, identity) for identity, path, _ in _current_documents(repo) if path not in self.removals)
             originals = publication_state(repo).originals
-            for key in selection.items():  # A selection can return to an earlier original path.
+            for key in selection.items():  # A rule that comes back can need its original path.
                 if key not in self.originals and originals.get(key):
                     registry.setdefault(next(iter(originals[key]))[0].decode(), key[0])
         for serial, identity in sorted(self.targets.items()):

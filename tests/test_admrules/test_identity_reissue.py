@@ -191,14 +191,15 @@ def test_rule_a_rejects_third_id(reissued):
     assert git(reissued.repo, 'rev-parse', 'HEAD') == head
 
 
-def test_selected_return_to_old_id_keeps_head(reissued):
-    """Out of scope (#123): HEAD still holds the body of the other ID, so the run stops."""
+def test_selected_return_to_old_id_corrects_the_document(reissued):
+    """HEAD has the document of the other ID. The published IDs include the source ID, so rule A accepts it."""
     reissued.response = reissued.first
     reissued.current = source_row('1', 행정규칙ID=OLD)
-    head = git(reissued.repo, 'rev-parse', 'HEAD')
-    with pytest.raises(RebuildRequired):
-        update.run(repo=reissued.repo, commit=True)
-    assert git(reissued.repo, 'rev-parse', 'HEAD') == head
+    originals = {key: set(value) for key, value in publication.publication_state(reissued.repo).originals.items()}
+    assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
+    assert list(reissued.repo.rglob('본문.md')) == [reissued.base]
+    assert reissued.base.read_bytes() == xml_to_markdown(reissued.first).encode()
+    assert publication.publication_state(reissued.repo).originals == originals
 
 
 def publish_revision_two(case, **kwargs):

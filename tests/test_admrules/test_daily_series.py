@@ -1,0 +1,385 @@
+"""Run the daily update over days of source changes (#180, #181).
+
+One repository holds all the cases that must publish. Each case owns one rule name, so its documents and
+publications can be checked by themselves. A case that must stop has a repository of its own.
+"""
+
+import hashlib
+import re
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from admrules import api_client, cache, fetch_cache, snapshot, update
+from admrules.api_client import SourceChanged
+from admrules.converter import xml_to_markdown
+from admrules.fetch_cache import NoResultError
+from admrules.import_admrules import import_from_cache
+from admrules.snapshot import RebuildRequired
+from core import publication
+from tests.test_admrules.test_snapshot import detail, git, init_repo, source_row
+
+FIRST = datetime(2026, 12, 14, 3, tzinfo=snapshot.ZoneInfo("Asia/Seoul"))
+NO_RESULT = "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
+TREE = "build(admrules): 현행 트리 생성"
+PATH, MOVED = "국무총리/금융위원회/금융감독원/세칙/{}", "국무총리/금융위원회/세칙/{}"
+
+
+def day_text(day) -> str:
+    return "20240101" if day is None else f"{FIRST + timedelta(days=day):%Y%m%d}"
+
+
+def rev(id="A", *, day=None, effective=None, state="current", repeal=False, name="{}", org="금융감독원", file="하나"):
+    """Describe one revision in the source. ``day`` is its issue day, or None for an old revision.
+
+    The states are: current (listed, Y), past (not listed, N), hidden (not listed, Y), stale (listed, N).
+    """
+    return SimpleNamespace(id=id, issue=day_text(day), effective=day_text(day if effective is None else effective),
+                           state=state, repeal=repeal, name=name, org=org, file=file)
+
+
+A, PAST = rev(), rev(state="past")
+
+
+def repealed(day, id="A", **kwargs):
+    return rev(id, day=day, state="past", repeal=True, **kwargs)
+
+
+# Case: the revisions by day, then each expected change: the day, the published revisions, whether the current
+# tree is corrected, and the documents after it. A day without an expected change must make no commit.
+CASES = {
+    "개정": ({1: dict(a=PAST, b=rev(day=1))}, [(1, "b", False, dict(b=PATH))]),
+    "즉시 폐지": ({1: dict(a=PAST, r=repealed(1))}, [(1, "r", False, {})]),
+    "시행 전 폐지": ({1: dict(a=A, r=repealed(1, effective=3)), 3: dict(a=PAST, r=repealed(1, effective=3))},
+                 [(1, "r", True, dict(a=PATH)), (3, "", True, {})]),
+    "시행 전 폐지의 시행일에 목록만 늦음": (
+        {1: dict(a=A, r=repealed(1, effective=2)), 2: dict(a=rev(state="stale"), r=repealed(1, effective=2)),
+         3: dict(a=PAST, r=repealed(1, effective=2))}, [(1, "r", True, dict(a=PATH)), (2, "", True, {})]),
+    "시행 전 폐지와 하루 빠짐": (
+        {1: dict(a=PAST, r=repealed(1, effective=3)), 2: dict(a=A, r=repealed(1, effective=3)),
+         3: dict(a=PAST, r=repealed(1, effective=3))}, [(1, "r", True, {}), (2, "", True, dict(a=PATH)), (3, "", True, {})]),
+    "시행 전 개정": ({1: dict(a=A, b=rev(day=1, effective=3, state="past")), 3: dict(a=PAST, b=rev(day=1, effective=3))},
+                [(1, "b", True, dict(a=PATH)), (3, "", True, dict(b=PATH))]),
+    "시행 전 제정": ({0: {}, 1: dict(b=rev(day=1, effective=3, state="past")), 3: dict(b=rev(day=1, effective=3))},
+                [(1, "b", True, {}), (3, "", True, dict(b=PATH))]),
+    "시행 전 제정의 폐지": ({0: {}, 1: dict(b=rev(day=1, effective=3, state="past")),
+                     2: dict(b=rev(day=1, effective=3, state="past"), r=repealed(2))}, [(1, "b", True, {}), (2, "r", False, {})]),
+    "이름을 바꾼 새 판": ({1: dict(a=PAST, b=rev(day=1, name="{} 새 이름")),
+                   2: dict(a=PAST, b=rev(day=1, name="{} 새 이름", state="past"), c=rev(day=2, name="{} 새 이름"))},
+                  [(1, "b", False, dict(b=PATH + " 새 이름")), (2, "c", False, dict(c=PATH + " 새 이름"))]),
+    "이름 정정": ({1: dict(a=rev(name="{} 정정")), 2: dict(a=rev(name="{} 정정", state="past"), b=rev(day=2, name="{} 정정"))},
+              [(1, "", True, dict(a=PATH + " 정정")), (2, "b", False, dict(b=PATH + " 정정"))]),
+    "기관을 옮긴 새 판": ({1: dict(a=PAST, b=rev(day=1, org="금융위원회")),
+                   2: dict(a=PAST, b=rev(day=1, org="금융위원회"), c=rev("C", day=2))},
+                  [(1, "b", False, dict(b=MOVED)), (2, "c", False, dict(b=MOVED, c=PATH))]),
+    "기관 정정": ({1: dict(a=rev(org="금융위원회"))}, [(2, "", True, dict(a=MOVED))]),  # Day 2 receives the detail again.
+    "첨부 정정": ({1: dict(a=rev(file="둘"))}, [(2, "", True, dict(a=PATH))]),
+    "첨부를 바꾼 새 판": ({1: dict(a=PAST, b=rev(day=1, file="둘"))}, [(1, "b", False, dict(b=PATH))]),
+    "상태 N으로 바뀜": ({1: dict(a=rev(state="stale")), 3: dict(a=A)}, [(1, "", True, dict(a=PATH)), (3, "", True, dict(a=PATH))]),
+    "앞 판으로 되돌아감": ({1: dict(a=PAST, b=rev(day=1)), 3: dict(a=A, b=rev(day=1, state="past"))},
+                   [(1, "b", False, dict(b=PATH)), (3, "", True, dict(a=PATH))]),
+    "새 판이 없어짐": ({1: dict(a=PAST, b=rev(day=1)), 3: dict(a=A)}, [(1, "b", False, dict(b=PATH)), (3, "", True, dict(a=PATH))]),
+    "목록에서만 빠짐": ({1: dict(a=rev(state="hidden")), 2: dict(a=A)}, []),
+    "무결과로 두 번 빠짐": ({1: {}, 2: dict(a=A), 3: {}, 4: dict(a=A)},
+                    [(1, "", True, {}), (2, "", True, dict(a=PATH)), (3, "", True, {}), (4, "", True, dict(a=PATH))]),
+    "상태 N으로 빠짐": ({1: dict(a=PAST), 2: dict(a=A)}, [(1, "", True, {}), (2, "", True, dict(a=PATH))]),
+    "빠진 뒤 새 판": ({1: {}, 2: dict(a=PAST, b=rev(day=2))}, [(1, "", True, {}), (2, "b", False, dict(b=PATH))]),
+    "빠진 뒤 고친 판": ({1: {}, 2: dict(a=rev(name="{} 고침"))}, [(1, "", True, {}), (2, "", True, dict(a=PATH + " 고침"))]),
+    "돌아올 경로가 찼음": ({1: {}, 2: dict(c=rev("C", day=2)), 3: dict(a=A, c=rev("C", day=2))},
+                   [(1, "", True, {}), (2, "c", False, dict(c=PATH)), (3, "", True, dict(a=PATH + "_제1호", c=PATH))]),
+    "같은 날 같은 이름의 새 규칙": ({1: dict(a=PAST, c=rev("C", day=1))}, [(1, "c", True, dict(c=PATH))]),
+    "아이디 변경과 되돌림": ({1: dict(a=rev("C")), 3: dict(a=A)}, [(1, "", True, dict(a=PATH)), (3, "", True, dict(a=PATH))]),
+    "아이디가 셋째로 바뀜": ({1: dict(a=rev("C")), 3: dict(a=rev("D"))}, [(1, "", True, dict(a=PATH)), (3, "", True, dict(a=PATH))]),
+    "아이디 변경 뒤 개정": ({1: dict(a=rev("C")), 2: dict(a=rev("C", state="past"), b=rev("C", day=2))},
+                    [(1, "", True, dict(a=PATH)), (2, "b", False, dict(b=PATH))]),
+    "아이디 변경 뒤 폐지": ({1: dict(a=rev("C")), 2: dict(a=rev("C", state="past"), r=repealed(2, "C"))},
+                    [(1, "", True, dict(a=PATH)), (2, "r", False, {})]),
+    "아이디를 옮긴 개정": ({1: dict(a=rev("C", state="past"), b=rev("C", day=1))}, [(1, "b", True, dict(b=PATH))]),
+    "옛 형식 과거 판": ({0: dict(a=PAST, b=rev())}, []),
+    "폐지로 잘못 게시한 판": ({}, []),
+}
+RECEIVED = {1: ["상태 N으로 바뀜"], 2: ["기관 정정", "첨부 정정", "옛 형식 과거 판"]}  # The cache lost these details, so the update asks again.
+
+
+class World:
+    """The source, its clock and one published repository."""
+
+    def __init__(self, tmp_path, monkeypatch, cases):
+        self.plans = {title: {0: dict(a=A), **plan} for title, plan in cases.items()}
+        self.serials = {(title, key): str(1000 + 10 * number + "abcr".index(key))
+                        for number, title in enumerate(cases) for key in "abcr"}
+        self.day, self.calls, self.history = 0, [], []
+        world = self
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls.fromtimestamp((FIRST + timedelta(days=world.day)).timestamp(), tz)
+
+        for module in (snapshot, update):
+            monkeypatch.setattr(module, "datetime", Clock)
+        for module in (fetch_cache, api_client):
+            monkeypatch.setattr(module, "sleep", lambda delay: None)
+        monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+        monkeypatch.setattr(update, "fetch_all_current", self.rows)
+        monkeypatch.setattr(update, "listed_history", lambda serials, issued: list(self.history))
+        monkeypatch.setattr(api_client, "_request", self.request)
+        self.repo = tmp_path / "repo"
+        init_repo(self.repo)
+
+    def revisions(self):
+        for title, plan in self.plans.items():
+            for key, item in plan[max(day for day in plan if day <= self.day)].items():
+                yield title, key, self.serials[title, key], item
+
+    def identity(self, title, item):
+        return str(5000 + 10 * list(self.plans).index(title) + "ACD".index(item.id))
+
+    def source(self, serial) -> bytes:
+        title, _, _, item = next(entry for entry in self.revisions() if entry[2] == serial)
+        kind = dict(amendment="폐지", code="200404") if item.repeal else {}
+        raw = detail(serial, name=item.name.format(title), issue=item.issue, effective=item.effective,
+                     status="Y" if item.state in ("current", "hidden") else "N", **kind).decode()
+        return (raw.replace(">123<", f">{self.identity(title, item)}<").replace("<소관부처명>금융감독원", f"<소관부처명>{item.org}")
+                .replace("<발령일자>", "<발령번호>제1호</발령번호><소관부처코드>1160100</소관부처코드><발령일자>")
+                .replace("</AdmRulService>", "<별표><별표번호>1</별표번호><별표구분>서식</별표구분>"
+                         f"<별표제목>서식 {item.file}</별표제목><별표서식파일링크>/LSW/flDownload.do?flSeq={len(item.file)}{serial}"
+                         "</별표서식파일링크></별표></AdmRulService>")).encode()
+
+    def request(self, url, params):
+        self.calls.append(params["ID"])
+        found = any(entry[2] == params["ID"] for entry in self.revisions())
+        return SimpleNamespace(content=self.source(params["ID"]) if found else NO_RESULT)
+
+    def rows(self, date_range=None, **kwargs):
+        start, end = date_range.split("~") if date_range else ("", "")
+        return [source_row(serial, 행정규칙ID=self.identity(title, item), 행정규칙명=item.name.format(title), 발령번호="제1호",
+                           발령일자=item.issue, 시행일자=item.effective, 제개정구분명="폐지" if item.repeal else "제정",
+                           제개정구분코드="200404" if item.repeal else "200401",
+                           현행연혁구분="현행" if item.state in ("current", "stale") else "연혁")
+                for title, _, serial, item in self.revisions()
+                if (item.state != "hidden" and start <= item.issue <= end if date_range else item.state in ("current", "stale"))]
+
+    def publish_first_day(self):
+        serials = [serial for _, _, serial, _ in self.revisions()]
+        for serial in serials:
+            cache.put_detail(serial, self.source(serial))
+        assert import_from_cache(self.repo, commit=True)["committed"] == len(serials)
+
+    def run(self):
+        """Run once with the evidence read again from Git. Return the commits as (subject, serial, paths)."""
+        publication._SESSION_RECORDS.clear()
+        self.calls.clear()
+        head = git(self.repo, "rev-parse", "HEAD")
+        update.run(repo=self.repo, workers=1, commit=True)
+        assert not git(self.repo, "status", "--porcelain")
+        commits = []
+        for commit in git(self.repo, "rev-list", "--reverse", f"{head}..HEAD").split():
+            message = git(self.repo, "show", "-s", "--format=%B", commit)
+            serial = re.search(r"(?m)^행정규칙일련번호: (.+)$", message)
+            paths = git(self.repo, "-c", "core.quotePath=false", "show", "--no-renames", "--format=", "--name-only", commit)
+            commits.append((message.splitlines()[0], serial and serial[1], paths.splitlines()))
+        return commits
+
+    def documents(self):
+        result = {}
+        for path in self.repo.rglob("본문.md"):
+            content = path.read_bytes()
+            serial = re.search(r"(?m)^행정규칙일련번호: '?(\d+)", content.decode())[1]
+            assert serial not in result
+            result[serial] = (str(path.parent.relative_to(self.repo)), content)
+        return result
+
+
+def publish_defects(world):
+    """Publish one body in an old format, and one body as a repeal that a later commit restores."""
+    title = "옛 형식 과거 판"
+    old = next(path for path in world.repo.rglob("본문.md") if path.parent.name == title)
+    original = old.read_text()
+    body = re.sub(r"(?m)^현행여부: .*\n", "", original)
+    assert body != original
+    old.write_text(body)
+    git(world.repo, "commit", "-qam", f"세칙: {title}\n\n행정규칙일련번호: {world.serials[title, 'a']}")
+    title = "폐지로 잘못 게시한 판"
+    path = next(path for path in world.repo.rglob("본문.md") if path.parent.name == title)
+    serial, content = world.serials[title, "a"], path.read_text()
+    marker = f"세칙: {title}\n\n행정규칙일련번호: {serial}\n행정규칙ID: {world.identity(title, A)}"
+    path.unlink()
+    git(world.repo, "commit", "-qam", marker)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(content)
+    git(world.repo, "add", "-A")
+    git(world.repo, "commit", "-qm", marker)
+    kinds = {kind for kind, _ in publication.revision_evidence(publication.publication_state(world.repo))[serial]}
+    assert kinds == {"admrules", "admrules_repeal"}
+
+
+def test_each_source_change_is_published_once(tmp_path, monkeypatch, caplog):
+    world = World(tmp_path, monkeypatch, {title: plan for title, (plan, _) in CASES.items()})
+    # An old body has to be published before the current body of its rule.
+    old = world.plans["옛 형식 과거 판"]
+    later = old.pop(0)
+    old[0] = dict(a=A)
+    world.publish_first_day()
+    publish_defects(world)
+    old[0] = later
+    serial = world.serials["옛 형식 과거 판", "b"]
+    cache.put_detail(serial, world.source(serial))
+    assert import_from_cache(world.repo, serials=[serial], commit=True, skip_dedup=True)["committed"] == 1
+
+    expected = {title: dict(a=PATH) for title in CASES}
+    expected["시행 전 제정"] = expected["시행 전 제정의 폐지"] = {}
+    expected["옛 형식 과거 판"] = dict(b=PATH)
+    originals = {key: set(value) for key, value in publication.publication_state(world.repo).originals.items()}
+    scans, read = [], publication._publications
+    monkeypatch.setattr(publication, "_publications", lambda *args: scans.append(args) or read(*args))
+    for world.day in range(6):
+        changes = {title: change for title, (_, items) in CASES.items() for change in items if change[0] == world.day}
+        for title in RECEIVED.get(world.day, ()):
+            (cache.CACHE_DIR / f"{world.serials[title, 'a']}.xml").unlink()
+        for turn in (1, 2):
+            scans.clear()
+            commits = world.run()
+            assert len(scans) == 1  # A correction must not cause another scan of the complete history.
+            documents = world.documents()
+            published = [serial for _, serial, _ in commits if serial]
+            corrected = {max((title for title in CASES if path.split("/")[-2].startswith(title)), key=len)
+                         for _, serial, paths in commits if not serial for path in paths}
+            assert {subject for subject, serial, _ in commits if not serial} <= {TREE}
+            assert len(published) == len(set(published)) and len(commits) - len(published) <= 2
+            seen = {}
+            for title in CASES:
+                _, new, tree, after = changes.get(title, (0, "", False, expected[title])) if turn == 1 else (0, "", False, expected[title])
+                expected[title] = after
+                own = {key: world.serials[title, key] for key in "abcr"}
+                where = (world.day, turn, title)
+                assert (where, {own[key] for key in new}) == (where, set(own.values()) & set(published))
+                assert (where, tree) == (where, title in corrected)
+                for key, path in after.items():
+                    seen[own[key]] = path.format(title)
+                    unseen = title in ("기관 정정", "첨부 정정") and world.day == 1  # The list does not show this change.
+                    if not unseen:
+                        assert (where, documents[own[key]][1]) == (where, xml_to_markdown(world.source(own[key])).encode())
+            assert {serial: path for serial, (path, _) in documents.items()} == seen
+            requests = {serial: world.calls.count(serial) for serial in world.calls}
+            present = {serial for _, _, serial, _ in world.revisions()}
+            assert all(count == 1 or serial not in present for serial, count in requests.items())
+            if turn == 2:  # Only a rule with a list and a detail that do not agree, or with a newer revision, is confirmed again.
+                unclear = {title for title, _, _, item in world.revisions() if item.state in ("stale", "hidden")} | {
+                    "앞 판으로 되돌아감", "새 판이 없어짐"}
+                assert requests.keys() & present <= {world.serials[title, key] for title in unclear for key in "abcr"}
+    state = publication.publication_state(world.repo).originals
+    assert {key: value for key, value in state.items() if key in originals} == originals
+    assert all(len(value) == 1 for key, value in state.items() if key not in originals)
+    # The update received this past revision again. It differs from the publication, and the run continued.
+    assert re.search(rf"the history stays: count=\d+ serials=.*\b{world.serials['옛 형식 과거 판', 'a']}\b", caplog.text)
+
+
+# Case: the revisions of day 1, the reason of the stop, the revisions that end it, and the documents after it.
+STOPS = {
+    "아이디와 이름이 함께 바뀜": (dict(a=rev("C", name="{} 새 이름")), "published serial identity changed", dict(a=A), dict(a=PATH)),
+    "폐지한 규칙이 돌아옴": (dict(a=PAST, r=repealed(0)), "the current list has a rule with a published repeal", dict(a=PAST, r=repealed(0)), {}),
+    "시행 전 폐지와 상세 Y": (dict(a=rev(state="hidden"), r=repealed(1, effective=2)), "current identity set differs",
+                     dict(a=PAST, r=repealed(1, effective=2)), {}),
+    "다른 아이디의 폐지": (dict(a=rev("C", state="past", repeal=True)), "identity mismatch", dict(a=A), dict(a=PATH)),
+    "선택되지 않은 아이디로 옮김": (dict(a=rev("C", state="past")), "identity mismatch", dict(a=A), dict(a=PATH)),
+    "무결과인데 연혁 목록에 있음": ({}, "Missing live details", dict(a=A), dict(a=PATH)),
+}
+
+
+def contents(folder):
+    return {str(path.relative_to(folder)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in folder.rglob("*") if path.is_file() and "source-evidence" not in path.parts}
+
+
+@pytest.mark.parametrize("title", STOPS)
+def test_stop_changes_nothing_and_the_next_run_continues(tmp_path, monkeypatch, title):
+    change, reason, recovered, after = STOPS[title]
+    plan = {1: change, 2: recovered}
+    if title == "폐지한 규칙이 돌아옴":
+        plan = {0: change, 1: dict(a=A, r=repealed(0)), 2: recovered}
+    world = World(tmp_path, monkeypatch, {title: plan, "기준": {}})
+    if title == "폐지한 규칙이 돌아옴":
+        world.plans[title][0] = dict(a=A)
+        world.publish_first_day()
+        world.plans[title][0] = change
+    else:
+        world.publish_first_day()
+    world.run()
+    world.day = 1
+    if title == "무결과인데 연혁 목록에 있음":
+        world.history = [source_row(world.serials[title, "a"])]
+    before = git(world.repo, "rev-parse", "HEAD"), contents(cache.CACHE_DIR), contents(world.repo)
+    for _ in range(2):
+        with pytest.raises((RebuildRequired, NoResultError, SourceChanged), match=reason):
+            world.run()
+        assert git(world.repo, "rev-parse", "HEAD") == before[0]
+        assert contents(cache.CACHE_DIR) == before[1]
+        assert {path: value for path, value in contents(world.repo).items() if not path.startswith(".git/")} == {
+            path: value for path, value in before[2].items() if not path.startswith(".git/")}
+    world.day, world.history = 2, []
+    world.run()
+    documents = {serial: path for serial, (path, _) in world.documents().items()}
+    assert documents == {**{world.serials[title, key]: path.format(title) for key, path in after.items()},
+                         world.serials["기준", "a"]: PATH.format("기준")}
+    assert world.run() == []
+
+
+@pytest.mark.parametrize("state, cached", [("hidden", False), ("past", False), ("past", True), (None, False)])
+def test_incomplete_current_list_stops_before_the_detail_requests(tmp_path, monkeypatch, state, cached):
+    """Three rules leave the list on one day. The limit counts neither a known absence nor a repeal."""
+    left = {1: dict(a=rev(state=state)) if state else {}}
+    plans = {"기준": {}, "하나": left, "둘": left, "셋": left, "폐지": {1: dict(a=PAST, r=repealed(1))}}
+    world = World(tmp_path, monkeypatch, plans)
+    world.publish_first_day()
+    world.run()
+    world.day = 1
+    if cached:  # An earlier run received the status N while the list still had the rules.
+        for title in ("하나", "둘", "셋"):
+            cache.put_detail(world.serials[title, "a"], world.source(world.serials[title, "a"]))
+    before = git(world.repo, "rev-parse", "HEAD"), contents(cache.CACHE_DIR)
+    monkeypatch.setattr(snapshot, "ABSENT_RULE_LIMIT", 3)
+    with pytest.raises(RuntimeError, match="left the current list: count=3 limit=3"):
+        world.run()
+    assert set(world.calls) <= {world.serials["폐지", "r"]}  # The new repeal is in the list of the window.
+    assert (git(world.repo, "rev-parse", "HEAD"), contents(cache.CACHE_DIR)) == before
+    monkeypatch.setattr(snapshot, "ABSENT_RULE_LIMIT", 4)
+    world.run()
+    monkeypatch.setattr(snapshot, "ABSENT_RULE_LIMIT", 1)
+    assert world.run() == []
+
+
+def test_one_run_uses_one_response(tmp_path, monkeypatch):
+    """The source changes its body for each request. The selection and the correction use the same response."""
+    title = "정정"
+    world = World(tmp_path, monkeypatch, {title: {1: dict(a=rev(name="{} 뒤"))}})
+    world.publish_first_day()
+    world.run()
+    world.day, answers = 1, []
+
+    def request(url, params):
+        answers.append(world.source(params["ID"]).replace("본문 ".encode(), f"본문 {len(answers)}번째 ".encode()))
+        return SimpleNamespace(content=answers[-1])
+
+    monkeypatch.setattr(api_client, "_request", request)
+    assert [subject for subject, _, _ in world.run()] == [TREE]
+    serial = world.serials[title, "a"]
+    assert len(answers) == 1 and cache.get_detail(serial) == answers[0]
+    assert world.documents() == {serial: (PATH.format(title) + " 뒤", xml_to_markdown(answers[0]).encode())}
+
+
+def test_attachment_preparation_skips_published_past_revisions(tmp_path, monkeypatch):
+    from core.attachments import PreparationOptions
+
+    title = "규정"
+    world = World(tmp_path, monkeypatch, {title: {1: dict(a=PAST, b=rev(day=1)),
+                                                 2: dict(a=PAST, b=rev(day=1, state="past"), c=rev(day=2))}})
+    world.publish_first_day()
+    prepared = []
+    monkeypatch.setattr(update, "configure_preparation_rendering", lambda: None)
+    monkeypatch.setattr(update, "prepare_attachments", lambda corpus, serials, options: prepared.append(serials))
+    for world.day in (1, 2):
+        update.run(repo=world.repo, workers=1, commit=True, attachment_preparation=PreparationOptions())
+    # The list of day 2 still has revision b, but history already has its body.
+    assert prepared == [[world.serials[title, "b"]], [world.serials[title, "c"]]]

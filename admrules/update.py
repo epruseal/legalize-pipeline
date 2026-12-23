@@ -18,7 +18,7 @@ from . import absent_published_details, source_run
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
 from .fetch_cache import fetch_all_current, fetch_details, listed_history, recover_details, retry_source_change
 from .import_admrules import import_from_cache, verify_history
-from .snapshot import RebuildRequired, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
+from .snapshot import RebuildRequired, commit_current_tree, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,73 @@ def _require_published_details(cache, evidence) -> set[str]:
     return exempt
 
 
+def _confirm_leaving(repo: Path, rules: dict, serials: list[str], observed_on: str) -> tuple[list[str], set[str]]:
+    """Confirm each rule that has a document, or gets one in this run, and that is not in the selection.
+
+    A repeal in force ends its rule (#181). Otherwise the live detail must show that the rule is not current.
+    Return the documents to remove before the import, and the confirmed rules.
+    """
+    from datetime import date
+    from core.publication import publication_state, revision_evidence
+    from . import cache
+    from .import_admrules import _current_documents, _document_key, admrule_identity, is_repeal_revision, metadata_from_raw
+    from .snapshot import _source_date, check_absent_rules
+
+    state = publication_state(repo)
+    evidence = revision_evidence(state)
+    documents, bodies, repeals = {}, {}, {}
+    for identity, path, fields in _current_documents(repo):
+        if identity not in rules:
+            documents[identity] = path
+            bodies[identity] = [fields]
+    new = [metadata_from_raw(raw) for serial in serials if serial not in evidence and (raw := cache.get_validated_detail(serial))]
+    for metadata in new:
+        identity = admrule_identity(metadata) or metadata["행정규칙일련번호"]
+        if identity not in rules:
+            (repeals if is_repeal_revision(metadata) else bodies).setdefault(identity, []).append(metadata)
+    found = []
+    for identity, revisions in sorted(bodies.items()):
+        newest = max(revisions, key=lambda fields: _document_key(fields)[1])
+        published = [metadata_from_raw(raw) for serial in state.repeals.get(identity, {}) if (raw := cache.get_validated_detail(serial))]
+        last = max(published + repeals.get(identity, []), key=lambda fields: _document_key(fields)[1], default=None)
+        effective = _source_date(last, "시행일자") if last else None
+        ended = (last is not None and _document_key(last)[1] > _document_key(newest)[1]
+                 and effective is not None and effective <= date.fromisoformat(observed_on))
+        found.append((identity, newest, last, ended))
+    check_absent_rules(sum(identity in documents and not ended for identity, _, _, ended in found))
+    removals, leaving = [], set()
+    for identity, newest, last, ended in found:
+        reason = "repeal in force" if ended else _not_current(identity, newest, rules)
+        logger.warning("Admrule %s/%s is not in the current tree: %s", identity, newest["행정규칙일련번호"], reason)
+        leaving.add(identity)
+        if identity in documents and not (ended and last in repeals.get(identity, [])):  # A new repeal deletes its document.
+            removals.append(documents[identity])
+    return removals, leaving
+
+
+def _not_current(identity: str, fields: dict, rules: dict) -> str:
+    """Return the reason that the live detail gives, or stop the update."""
+    from .api_client import NoResultError, get_admrule_detail
+    from .import_admrules import admrule_identity, is_repeal_revision, metadata_from_raw
+    from .snapshot import _source_date
+
+    serial = str(fields["행정규칙일련번호"])
+    try:
+        metadata = metadata_from_raw(get_admrule_detail(serial, refresh=True))
+    except NoResultError:
+        issued = {_source_date(fields, "발령일자원문" if fields.get("발령일자원문") else "발령일자")}
+        if listed_history({serial}, issued):
+            raise NoResultError(f"Missing live details still listed: {[serial]}", {serial: issued})
+        return "no result"
+    live, status = admrule_identity(metadata), metadata["현행여부"]
+    if not is_repeal_revision(metadata):
+        if live == identity and status == "N":
+            return "non-current"
+        if live != identity and live in rules and status == ("Y" if rules[live] == serial else "N"):
+            return f"moved to ID {live}"
+    raise RebuildRequired(f"Administrative rule rebuild required: current identity set differs: {identity}")
+
+
 def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False,
                          first_handoff: bool = False) -> dict[str, int]:
     def git(*args):
@@ -101,18 +168,24 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
         from core.publication import hand_over_state
         try:
             hand_over_state(repo, candidate)
+            run = source_run.active.get()
+            if run and run.removals:
+                # Remove them before the import, so that a new document can take a free path (#123).
+                commit_current_tree(candidate, run.removals, {}, selection["observed_on"])
             stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo,
                                       original_publications=originals,
                                       selected_serials=set(selection["rules"].values()))
             if not stats["errors"]:
                 from .snapshot import reconcile_published_selection
                 stats.update(reconcile_published_selection(candidate, selection))
+                if run and run.removals:
+                    stats["snapshot_deleted"] += len(run.removals)
+                    stats["snapshot_committed"] += 1
                 require_current_snapshot(candidate, selection)
                 head = subprocess.check_output(["git", "-C", str(candidate), "rev-parse", "HEAD"]).decode().strip()
                 if compiler_mode:
                     from core.compiler_handoff import require_repeal_sources
                     require_repeal_sources(candidate)
-                run = source_run.active.get()
                 if run:
                     run.finalize()
                     with run.staged_details():
@@ -208,6 +281,7 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         selected = list(dict.fromkeys(selected + (list(selection["rules"].values()) if full_run else [])))
         prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
     if full_run and commit:
+        run.removals, run.leaving = _confirm_leaving(repo, selection["rules"], import_serials, selection["observed_on"])
         run.log_revised_history(repo, selection["rules"])
         run.select_corrections(repo, selection)
         run.decide(repo, selection["rules"])
