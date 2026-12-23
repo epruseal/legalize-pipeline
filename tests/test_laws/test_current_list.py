@@ -26,7 +26,8 @@ class Upstream:
     def __init__(self):
         self.versions = {}
         self.current = []
-        self.broken = set()        # MSTs without a detail
+        self.broken = set()        # MSTs with a failed detail request
+        self.answers = {}          # detail responses without a law, by MST
         self.lost_rows = set()     # MSTs that the version list omits
         self.empty_lists = set()   # names with an empty version list
         self.damage = None         # change the rows and the total of one page of the current list
@@ -45,7 +46,7 @@ class Upstream:
             self.requests.append(("detail", params["MST"]))
             if params["MST"] in self.broken:
                 raise RuntimeError("upstream detail failure")
-            return SimpleNamespace(content=self.detail(params["MST"]))
+            return SimpleNamespace(content=self.answers.get(params["MST"]) or self.detail(params["MST"]))
         window = params.get("ancYd")
         self.requests.append(("window" if window else "current", params["page"]))
         rows = [self.versions[mst] for mst in self.current]
@@ -266,6 +267,22 @@ def test_known_detail_failure_does_not_hold(repo, upstream, monkeypatch, known):
     publish(repo, upstream, "100")
     assert run() == 1
     assert commits(repo) == ["100", "300" if known == "200" else "200"]
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ("<Law>일치하는 법령이 없습니다.  법령명을 확인하여 주십시오.</Law>", ["100", "300"]),
+    ("<Law>temporary message</Law>", ["100"]),
+])
+def test_version_that_upstream_does_not_have(repo, upstream, caplog, answer, expected):
+    """A clear "no such law" answer is the same each day, so it must not hold the law. A damaged answer must."""
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", "20250101", current=True)
+    upstream.answers["200"] = answer.encode()
+    publish(repo, upstream, "100")
+    assert run() == len(expected) - 1
+    assert commits(repo) == expected
+    assert "MST 200" in caplog.text
 
 
 def test_empty_body_does_not_hold(repo, upstream, monkeypatch):

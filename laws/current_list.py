@@ -122,15 +122,21 @@ def _detail_order(metadata: dict) -> tuple:
 
 
 def _read_metadata(mst: str) -> dict | None:
-    """Read the identity of a version. Return None for a known upstream failure."""
+    """Read the identity of a version. Return None when upstream never gives the version."""
     try:
         # The detail cache is an input of the cache backfill. Only the publication step may add to it.
-        return get_law_detail(mst, write_cache=False)["metadata"]
+        detail = get_law_detail(mst, write_cache=False)
     except Exception as exc:
         if detail_failure_allowlist.accepted_entry(mst, exc) is not None:
             logger.warning("Known upstream detail failure for MST %s: %s", mst, exc)
             return None
         raise _Held(f"no detail for MST {mst}: {exc}") from exc
+    if detail["metadata"]["법령ID"]:
+        return detail["metadata"]
+    if "일치하는 법령이 없습니다" in detail["raw_xml"].decode("utf-8", "replace"):
+        logger.warning("Upstream has no detail for MST %s", mst)
+        return None
+    raise _Held(f"the detail of MST {mst} has no 법령ID")
 
 
 def _version_rows(row: dict, title: str) -> dict[str, tuple[str, dict]]:
@@ -166,7 +172,7 @@ def _select(result: Comparison, row: dict, head: tuple[tuple, str] | None) -> No
     metadata = _read_metadata(current)
     if metadata and metadata["법령ID"] != law_id:
         raise _Held(f"the detail of MST {current} has 법령ID {metadata['법령ID']}", metadata["법령ID"])
-    # The list row gives the order of a version with a known detail failure.
+    # The list row gives the order of a version without a detail.
     current_order = _detail_order(metadata or {**row, "법령MST": current})
     if current_order < last:
         result.older.add(current)
