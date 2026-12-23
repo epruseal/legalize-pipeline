@@ -570,6 +570,24 @@ def test_snapshot_path_swap_preserves_both_identities(tmp_path, monkeypatch, set
     assert snapshot.reconcile_current_snapshot(repo, commit=True)["snapshot_committed"] == 0
 
 
+def test_snapshot_commit_reads_a_document_name_as_text(tmp_path, monkeypatch):
+    """The name `규칙[12]` is also a pattern that matches `규칙1`. The change of the user in `규칙1` is not committed."""
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", detail("1", name="규칙[12]"))
+    cache.put_detail("2", detail("2", name="규칙1").replace(b">123<", b">456<"))
+    repo = tmp_path / "out"
+    init_repo(repo)
+    import_from_cache(repo, commit=True)
+    cache.put_detail("3", detail("3", name="규칙[12]", issue="20250101"))
+    snapshot.write_current_snapshot([source_row("3"), source_row("2", 행정규칙ID="456")])
+    changes = snapshot._snapshot_changes(repo, snapshot.load_current_snapshot())
+    (other,) = [path for path in repo.rglob("본문.md") if path.parent.name == "규칙1"]
+    other.write_text(other.read_text() + "사용자의 변경\n")
+    snapshot.reconcile_current_snapshot(repo, commit=True, changes=changes)
+    status = subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain", "-z"], text=True).split("\0")
+    assert [line[:2] for line in status if line] == [" M"]
+
+
 @pytest.mark.parametrize('stale_kind', ['name', 'body', 'empty'])
 def test_daily_rechecks_changed_cached_y_against_live_detail(tmp_path, monkeypatch, stale_kind):
     from admrules import api_client

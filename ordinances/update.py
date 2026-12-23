@@ -8,6 +8,7 @@ from pathlib import Path
 
 from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
+from core.git_engine import require_own_repository
 from core.github_actions import report_partial_fetch
 
 from . import cache, deferred_revisions, detail_failure_allowlist
@@ -140,6 +141,8 @@ def run(
     days: int = 14,
     attachment_preparation: PreparationOptions | None = None,
 ) -> dict[str, int]:
+    if commit:
+        require_own_repository(repo)
     date_range = _date_range(days)
     logger.info("searching ordinances in date range %s", date_range)
     current_entries = fetch_all_current(types, org=org, sborg=sborg, max_entries=limit, date_range=date_range)

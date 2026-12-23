@@ -63,16 +63,17 @@ class RevisionGuard:
     def __init__(self, repo_dir: Path, key_of: Callable[[dict], tuple[str, tuple]], current: dict[str, str], *, commit: bool):
         self.repo_dir = Path(repo_dir)
         self.current = current
-        self.commit = commit and (self.repo_dir / ".git").exists()
+        self.commit = commit
+        self.tip = source_tip(self.repo_dir) if commit else ""
         self._lost: dict[str, dict[str, tuple]] = {}
         self._staged: dict[str, bytes] = {}
+        if self.tip:
+            self._lost = lost_documents(self.repo_dir, self.tip, key_of)
         if self.commit:
             # Git accepts the empty tree without its object. Its name shows the object format (SHA-1 or SHA-256).
             empty = _git(self.repo_dir, "hash-object", "-t", "tree", "--stdin", stdin=b"").strip()
             self._no_entry = b"0 " + b"0" * len(empty)
-            tree = source_tip(self.repo_dir) or empty.decode()
-            self._lost = lost_documents(self.repo_dir, tree, key_of)
-            self._staged = _changes(self.repo_dir, tree, "--cached")
+            self._staged = _changes(self.repo_dir, self.tip or empty.decode(), "--cached")
 
     def newest_lost(self, identity: str) -> tuple:
         """Return the newest version of ``identity`` that HEAD has and the work tree lost, or ``()``."""

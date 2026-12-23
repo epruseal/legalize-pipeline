@@ -3,6 +3,7 @@
 import pytest
 
 from ordinances import update
+from tests.git_fault import new_repo
 
 
 @pytest.fixture(autouse=True)
@@ -12,6 +13,7 @@ def isolate_reviewed_source_defects(monkeypatch):
 
 @pytest.mark.parametrize("fail", [False, True])
 def test_preparation_excludes_deferred_and_no_result(tmp_path, monkeypatch, fail):
+    new_repo(tmp_path)
     from core.attachments import AttachmentCacheError, PreparationOptions
 
     class Counter:
@@ -45,6 +47,7 @@ def test_preparation_excludes_deferred_and_no_result(tmp_path, monkeypatch, fail
 
 
 def test_run_fetches_then_imports(tmp_path, monkeypatch):
+    new_repo(tmp_path)
     class Counter:
         def snapshot(self):
             return (1, 2, 0)
@@ -97,6 +100,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
 
 
 def test_run_imports_only_uncommitted_serials_for_existing_identity(tmp_path, monkeypatch):
+    new_repo(tmp_path)
     class Counter:
         def snapshot(self):
             return (2, 0, 0)
