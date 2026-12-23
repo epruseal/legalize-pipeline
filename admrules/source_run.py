@@ -206,6 +206,20 @@ class SourceRun:
             if serial not in self.observed:
                 raise RebuildRequired(f'No live response for {serial}')
 
+    def log_revised_history(self, repo: Path, selection: dict) -> None:
+        """Name the published past revisions that this run received again with another body."""
+        from core.publication import publication_state, read_blob
+
+        originals = {}
+        for (_, serial), entries in publication_state(repo).originals.items():
+            if serial in self.observed:
+                originals.setdefault(serial, set()).update(oid for _, oid in entries)
+        changed = sorted(serial for serial in originals.keys() - set(selection.values())
+                         if xml_to_markdown(cache.get_validated_detail(serial)).encode() not in [read_blob(repo, oid) for oid in originals[serial]])
+        if changed:
+            logging.getLogger(__name__).warning("The source changed published past revisions; the history stays: count=%s serials=%s",
+                                                len(changed), ",".join(changed[:50]))
+
     def decide(self, repo=None, selection=None) -> None:
         from .import_admrules import _current_documents, metadata_from_raw
         from core.publication import publication_state

@@ -17,7 +17,7 @@ from core.recovery import pending
 from . import absent_published_details, source_run
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
 from .fetch_cache import fetch_all_current, fetch_details, listed_history, recover_details, retry_source_change
-from .import_admrules import import_from_cache
+from .import_admrules import import_from_cache, verify_history
 from .snapshot import RebuildRequired, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
 
 logger = logging.getLogger(__name__)
@@ -67,7 +67,8 @@ def _require_published_details(cache, evidence) -> set[str]:
     return exempt
 
 
-def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False) -> dict[str, int]:
+def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False,
+                         first_handoff: bool = False) -> dict[str, int]:
     def git(*args):
         return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
@@ -88,11 +89,14 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     evidence = revision_evidence(state)
     del state
     from . import cache
-    serials = list(dict.fromkeys(serials + list(selection["rules"].values()) + sorted(evidence)))
+    # History keeps each published revision. Import only the others (#180).
+    serials = [serial for serial in dict.fromkeys([*serials, *selection["rules"].values()]) if serial not in evidence]
     exempt = _require_published_details(cache, evidence)
     for serial in evidence:
         if serial not in exempt and cache.get_validated_detail(serial) is None:
             raise RebuildRequired(f"Administrative rule rebuild required: published detail input is absent: count=1 serials={serial}")
+    if first_handoff:
+        verify_history(repo, originals, evidence, selected=set(selection["rules"].values()), exempt=exempt)
     # Keep the candidate tree and the import spool on the data disk. /tmp can be RAM-backed.
     with TemporaryDirectory(prefix=".admrule-update-", dir=repo.parent) as temporary:
         candidate = Path(temporary) / "candidate"
@@ -101,8 +105,7 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
         try:
             hand_over_state(repo, candidate)
             stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo,
-                                      original_publications=originals, _index_snapshot=True,
-                                      publication_evidence=evidence,
+                                      original_publications=originals,
                                       selected_serials=set(selection["rules"].values()))
             if not stats["errors"]:
                 from .snapshot import reconcile_published_selection
@@ -144,26 +147,27 @@ def run(
         # The full update imports into a candidate worktree, then moves the branch of this repository.
         require_own_repository(repo)
     from core.compiler_handoff import require_compiler_handoff
-    require_compiler_handoff(repo, "admrules", manifest=compiler_manifest, attachments=compiler_attachments,
-                             full_commit=commit and limit is None and knd is None and not org,
-                             planned_rendering=effective_rendering(prepare=attachment_preparation is not None))
+    first_handoff = require_compiler_handoff(
+        repo, "admrules", manifest=compiler_manifest, attachments=compiler_attachments,
+        full_commit=commit and limit is None and knd is None and not org,
+        planned_rendering=effective_rendering(prepare=attachment_preparation is not None))
     if attachment_preparation is not None:
         configure_preparation_rendering()
     from .publication import identity
     initial = identity(repo) if commit and limit is None and knd is None and not org else None
     if initial is None:
-        return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial)
+        return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial, first_handoff)
     from core.publication import publication_state
     run = source_run.SourceRun(publication_state(repo), repo)
     token = source_run.active.set(run)
     try:
-        return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial)
+        return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial, first_handoff)
     finally:
         source_run.active.reset(token)
 
 
 @retry_source_change
-def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial, *,
+def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial, first_handoff, *,
              _recheck=None):
     active_run = source_run.active.get()
     if active_run is not None:
@@ -174,16 +178,16 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
     full_run = limit is None and knd is None and not org
     current = fetch_all_current(history=False) if full_run else []
     current_serials = _current_serials(entries + current, limit)
-    unpublished = None
-    if full_run and commit:
-        # Use the publication evidence. A commit message alone does not prove a publication.
-        from core.publication import publication_state, revision_evidence
-        unpublished = set(current_serials) - revision_evidence(publication_state(repo)).keys()
     _recheck = _recheck or {}
     if gone := _recheck.keys() - set(current_serials):
         # A revision without a detail left the lists of this run. The history list can still have it.
         entries = entries + listed_history(gone, set().union(*(_recheck[serial] for serial in gone)))
         current_serials = _current_serials(entries + current, limit)
+    unpublished = None
+    if full_run and commit:
+        # Use the publication evidence. A commit message alone does not prove a publication.
+        from core.publication import publication_state, revision_evidence
+        unpublished = set(current_serials) - revision_evidence(publication_state(repo)).keys()
     import_serials = current_serials
     fetch_counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run,
                                   unpublished=unpublished,
@@ -198,23 +202,21 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         from . import cache
         run = source_run.active.get()
         run.collect()
-        import_serials = list(dict.fromkeys(import_serials + sorted(run.targets)))
         _require_published_details(cache, revision_evidence(publication_state(repo)))
     if full_run:
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
                                            observed_serials=observed_serials,
                                            read_history=listed_history)
-        if commit:
-            from core.publication import publication_state, revision_evidence
-            published_serials = set(revision_evidence(publication_state(repo)))
-            import_serials = list(dict.fromkeys(import_serials + sorted(observed_serials & published_serials)))
     if attachment_preparation is not None:
-        selected = list(dict.fromkeys(import_serials + (list(selection["rules"].values()) if full_run else [])))
+        # A published past revision is not rendered again.
+        selected = [serial for serial in import_serials if unpublished is None or serial in unpublished]
+        selected = list(dict.fromkeys(selected + (list(selection["rules"].values()) if full_run else [])))
         prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
     if full_run and commit:
+        run.log_revised_history(repo, selection["rules"])
         run.decide(repo, selection["rules"])
         import_stats = _publish_incremental(repo, import_serials, selection, expected=initial,
-                                            compiler_mode=compiler_manifest is not None)
+                                            compiler_mode=compiler_manifest is not None, first_handoff=first_handoff)
     else:
         import_stats = import_from_cache(repo, limit=None, commit=commit, serials=import_serials, skip_dedup=commit)
         if full_run and not import_stats["errors"]:

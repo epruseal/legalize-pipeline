@@ -76,8 +76,11 @@ def _enforcement(repo: Path, tip: str) -> None:
 def require_compiler_handoff(
     repo: Path, corpus: str, *, manifest: Path | None = None,
     attachments: str | None = None, full_commit: bool = True, planned_rendering: bool | None = None,
-) -> None:
-    """Check the explicit baseline and reject definitive enforcement evidence."""
+) -> bool:
+    """Check the explicit baseline and reject definitive enforcement evidence.
+
+    Return True for the first update of an explicit baseline: HEAD is the commit that the compiler built.
+    """
     repo = Path(repo)
     explicit = manifest is not None or attachments is not None
     if (repo / ".git").exists():
@@ -97,7 +100,7 @@ def require_compiler_handoff(
     tip = source_tip(repo)
     _enforcement(repo, tip)
     if not explicit:
-        return
+        return False
     if manifest is None or attachments not in {"on", "off"}:
         raise CompilerHandoffError("Compiler handoff requires a manifest and an explicit attachment mode")
     actual_rendering = rendering_root() is not None if planned_rendering is None else planned_rendering
@@ -141,6 +144,7 @@ def require_compiler_handoff(
     for fields in current.fields.values():
         if not fields.get(identity_key) or not fields.get(revision_key):
             raise CompilerHandoffError("Compiler historical body has no publication identity")
+    return build == tip
 
 
 def _check_build_revisions(repo: Path, corpus: str, build: str, tip: str, revisions: list) -> None:

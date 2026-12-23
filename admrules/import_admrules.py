@@ -13,7 +13,7 @@ from core.attachments import AttachmentCacheError, add_rendering_argument, apply
 from core.atomic_io import atomic_write_text
 from core.recovery import RecoveryStateError, defer_revision, pending
 from core.frontmatter import load_front_matter
-from core.publication import PublicationReadError, source_tip
+from core.publication import PublicationReadError, read_blob, source_tip
 from core.git_engine import require_own_repository
 from core.revision_guard import RevisionGuard
 
@@ -215,21 +215,6 @@ def publication_path(metadata: dict, paths: dict, *, reserve: bool = True) -> st
     return path
 
 
-class _BodyMismatch(RebuildRequired):
-    def __init__(self, count: int, serials: list[str]):
-        shown = ",".join(serials) + (",..." if count > len(serials) else "")
-        super().__init__("Administrative rule rebuild required: original publication body differs: "
-                         f"count={count} serials={shown}")
-
-
-def _by_serial(originals: dict) -> dict:
-    """Keep every identity and its blob set from the base publication snapshot."""
-    index = {}
-    for (identity, serial), blobs in originals.items():
-        index.setdefault(serial, []).append((identity, blobs))
-    return index
-
-
 def _other_status_only(original: bytes, rendered: bytes) -> bool:
     """Tell whether two bodies differ only in the Y/N value of their one status line."""
     pattern = r"(?m)^현행여부: (?:Y|N|'Y'|'N'|\"Y\"|\"N\")$".encode("utf-8")
@@ -241,47 +226,29 @@ def _other_status_only(original: bytes, rendered: bytes) -> bool:
                 and old_body == new_body and old_header == new_header)
 
 
-def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *, selected: bool = False,
-                    by_serial: dict | None = None) -> None:
-    """Reject revised publication bytes except one nonselected Y/N observation.
+def verify_history(repo: Path, originals: dict, evidence: dict, *, selected: set[str], exempt: set[str]) -> None:
+    """Compare the cached detail of each past revision with its publication, at the first compiler handoff.
 
-    One edition can have more than one publication (#117). The rendered bytes must agree with one of them.
+    A daily update does not repeat this check (#180). It checks each selected revision in every run.
     """
-    serial = entry["serial"]
-    matches = (by_serial.get(serial, ()) if by_serial is not None else
-               [(identity, blobs) for (identity, revision), blobs in originals.items() if revision == serial])
-    records = evidence.get(serial, set())
-    if records and {identity for _, identity in records} != {entry["identity"]}:
-        from .source_run import canonical_identity
-        if canonical_identity(serial) != entry["identity"]:
-            raise RebuildRequired("Administrative rule rebuild required: published serial identity changed")
-        # The source reissued the rule ID (#116). Compare only the originals of the canonical ID.
-        matches = [match for match in matches if match[0] == entry["identity"]]
-    was_repeal = ("admrules_repeal", entry["identity"]) in records
-    if was_repeal != entry["repeal"] and records:
-        raise RebuildRequired("Administrative rule rebuild required: published revision kind changed")
-    if not matches:
-        if records and not was_repeal:
-            raise RebuildRequired("Administrative rule rebuild required: original publication is absent")
-        return
-    if len(matches) == 1 and matches[0][0] == entry["identity"]:
-        from .source_run import resolved_path
-        source_path = resolved_path((entry["identity"], serial), matches[0][1], entry["markdown"].encode())
-        if source_path is not None:
-            if entry["repeal"] or entry["rel_path"] != source_path:
-                raise RebuildRequired("Administrative rule source path or kind changed")
-            return
-    from .same_edition import read_edition
-    bodies = read_edition(repo, matches[0][1]) if len(matches) == 1 and matches[0][0] == entry["identity"] else None
-    if bodies is None:
-        raise RebuildRequired("Administrative rule rebuild required: ambiguous original publication identity")
-    path, _ = next(iter(matches[0][1]))
-    rendered = entry["markdown"].encode("utf-8")
-    if entry["repeal"] or path != entry["rel_path"].encode("utf-8"):
-        raise RebuildRequired("Administrative rule rebuild required: original publication changed")
-    if rendered in bodies or (not selected and any(_other_status_only(original, rendered) for original in bodies)):
-        return
-    raise _BodyMismatch(1, [serial])
+    differs = []
+    for serial in sorted(evidence.keys() - selected - exempt):
+        raw = cache.get_validated_detail(serial)
+        metadata = metadata_from_raw(raw)
+        identity = admrule_identity(metadata) or serial
+        kind = "admrules_repeal" if is_repeal_revision(metadata) else "admrules"
+        if evidence[serial] != {(kind, identity)}:
+            raise RebuildRequired(f"Administrative rule rebuild required: published serial identity or kind changed: {serial}")
+        if kind == "admrules_repeal":
+            continue
+        content = xml_to_markdown(raw).encode("utf-8")
+        bodies = [read_blob(repo, oid) for _, oid in originals.get((identity, serial), ())]
+        if content not in bodies and not any(_other_status_only(body, content) for body in bodies):
+            differs.append(serial)
+    if differs:
+        shown = ",".join(differs[:50]) + (",..." if len(differs) > 50 else "")
+        raise RebuildRequired("Administrative rule rebuild required: original publication body differs: "
+                              f"count={len(differs)} serials={shown}")
 
 
 def import_from_cache(
@@ -293,9 +260,7 @@ def import_from_cache(
     skip_dedup: bool = False,
     recovery_repo: Path | None = None,
     original_publications: dict | None = None,
-    _index_snapshot: bool = False,
     selected_serials: set[str] | None = None,
-    publication_evidence: dict | None = None,
 ) -> dict[str, int]:
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     if commit:
@@ -359,10 +324,6 @@ def import_from_cache(
                 counters["errors"] += 1
 
         entries = sorted(entries, key=_sort_key)
-        by_serial = (_by_serial(original_publications)
-                     if _index_snapshot and original_publications is not None and entries else None)
-        mismatch_count = 0
-        shown = []
         # The work tree does not show a published repeal. An import that changes the repository directly
         # must not publish an older body after it (#161).
         direct = commit and original_publications is None
@@ -373,17 +334,6 @@ def import_from_cache(
                 metadata = entry["metadata"]
                 rel_path = entry["rel_path"]
                 previous_path = latest_paths.get(entry["identity"])
-                if original_publications is not None:
-                    try:
-                        verify_original(repo_dir, entry, original_publications, publication_evidence or {},
-                                        by_serial=by_serial, selected=entry["serial"] in (selected_serials or set()))
-                    except _BodyMismatch:
-                        mismatch_count += 1
-                        if len(shown) < 50:
-                            shown.append(entry["serial"])
-                    # Preserve earlier recovery records. Only check originals after the first mismatch.
-                    if mismatch_count:
-                        continue
                 state = publication_state(repo_dir)
                 done = ("admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]) in state.records
                 repeals = state.repeals.get(entry["identity"], {})
@@ -419,12 +369,11 @@ def import_from_cache(
                     raise ValueError(f"The work tree hides a document of HEAD: serial={entry['serial']} ID={entry['identity']}; "
                                      "make the documents of the work tree the same as in HEAD, then run the import again")
                 if original_publications is not None and not entry["repeal"]:
-                    reset_path_registry()
-                    reserve_publication_paths(repo_dir, original_publications)
-                    owners = {path: identity for identity, path, _ in _current_documents(repo_dir)}
-                    for (identity, revision), path in verified_paths.items():
-                        if revision in (selected_serials or set()) and owners.get(path, identity) == identity:
-                            reserve_path(path, identity)
+                    # The guard keeps the current paths. Do not scan the tree again for each revision.
+                    owners = {path: identity for identity, path in latest_paths.items()}
+                    kept = {path: identity for (identity, revision), path in verified_paths.items()
+                            if revision in (selected_serials or set()) and owners.get(path, identity) == identity}
+                    reset_path_registry(kept | owners)
                     rel_path = publication_path(metadata, verified_paths)
                 with guard.revision(entry["identity"], _sort_key(entry)[:2], None if entry["repeal"] else rel_path) as stale_paths:
                     if entry["repeal"]:
@@ -465,8 +414,6 @@ def import_from_cache(
                 counters["errors"] += 1
             finally:
                 del entry["markdown"]
-        if mismatch_count:
-            raise _BodyMismatch(mismatch_count, shown)
     recovery_count = len(pending(recovery_repo or repo_dir))
     if recovery_count:
         counters["recovery_pending"] = recovery_count

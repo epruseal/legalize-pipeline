@@ -232,17 +232,14 @@ def test_old_format_after_the_current_format_projects_the_current_format(case, c
     assert head(case) == before and case.calls == []
 
 
-@pytest.mark.parametrize('selected', [True, False])
-def test_changed_detail_of_one_edition_stops_the_publication(case, selected):
+def test_changed_selected_detail_of_one_edition_stops_the_publication(case):
     publish(case.repo, old(REASON))
     publish(case.repo, current())
-    if not selected:
-        select_second(case)
-    changed = detail(status='Y' if selected else 'N', articles=ARTICLES.replace('업무를', '사무를'))
+    changed = detail(articles=ARTICLES.replace('업무를', '사무를'))
     cache.put_detail('1', changed)
     case.responses['1'] = changed
     before = head(case)
-    with pytest.raises(RebuildRequired, match='original publication body differs: count=1 serials=1$'):
+    with pytest.raises(RebuildRequired, match='selected body differs from its original publication$'):
         update.run(repo=case.repo, commit=True)
     assert head(case) == before
 
@@ -252,7 +249,7 @@ def test_selected_detail_must_have_a_published_status(case):
     publish(case.repo, current())
     cache.put_detail('1', detail(status='N'))
     case.responses['1'] = detail(status='N')
-    with pytest.raises(RebuildRequired, match='original publication body differs: count=1 serials=1$'):
+    with pytest.raises(RebuildRequired, match='selected body differs from its original publication$'):
         update.run(repo=case.repo, commit=True)
 
 

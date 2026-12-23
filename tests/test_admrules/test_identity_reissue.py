@@ -13,7 +13,7 @@ import requests
 
 from admrules import api_client, cache, identity_reissue, source_run, update
 from admrules.converter import get_admrule_path, xml_to_markdown
-from admrules.import_admrules import build_commit_msg, import_from_cache, metadata_from_raw, verify_original
+from admrules.import_admrules import build_commit_msg, import_from_cache, metadata_from_raw
 from admrules.snapshot import RebuildRequired
 from core import http, publication, quota_budget
 from tests.test_admrules.test_snapshot import detail as plain_detail
@@ -249,7 +249,7 @@ def test_single_originals_need_a_live_response(single, selected, change):
 def test_single_originals_compare_the_original_bytes(single):
     single.response = single.response.replace('본문 1'.encode(), '바뀐 본문'.encode())
     head = git(single.repo, 'rev-parse', 'HEAD')
-    with pytest.raises(RebuildRequired, match='original publication body differs: count=1 serials=1'):
+    with pytest.raises(RebuildRequired, match='selected body differs'):
         update.run(repo=single.repo, commit=True)
     assert git(single.repo, 'rev-parse', 'HEAD') == head
 
@@ -446,30 +446,6 @@ def test_id_without_an_original_is_not_a_reissue(reissued):
     publication._SESSION_RECORDS.clear()
     with pytest.raises(RebuildRequired, match='Ambiguous source identity'):
         update.run(repo=reissued.repo, commit=True)
-
-
-def test_verify_original_needs_the_settled_id(reissued):
-    """Without a source detail of this run, two IDs for one serial stay a conflict."""
-    state = publication.publication_state(reissued.repo)
-    evidence = publication.revision_evidence(state)
-    entry = {'serial': '1', 'identity': NEW, 'repeal': False, 'markdown': xml_to_markdown(reissued.response),
-             'rel_path': reissued.base.relative_to(reissued.repo).as_posix()}
-    with pytest.raises(RebuildRequired, match='published serial identity changed'):
-        verify_original(reissued.repo, entry, state.originals, evidence)
-    run = source_run.SourceRun(state, reissued.repo)
-    token = source_run.active.set(run)
-    try:
-        with pytest.raises(RebuildRequired, match='published serial identity changed'):
-            verify_original(reissued.repo, entry, state.originals, evidence)
-        run.capture('1', reissued.response)
-        verify_original(reissued.repo, entry, state.originals, evidence)
-        with pytest.raises(RebuildRequired, match='published serial identity changed'):
-            verify_original(reissued.repo, {**entry, 'identity': OLD}, state.originals, evidence)
-        changed = {**entry, 'markdown': entry['markdown'].replace('본문 1', '바뀐 본문')}
-        with pytest.raises(RebuildRequired, match='original publication body differs'):
-            verify_original(reissued.repo, changed, state.originals, evidence, selected=True)
-    finally:
-        source_run.active.reset(token)
 
 
 LINK = 'https://github.com/example/repo/issues/1#issuecomment-1'
