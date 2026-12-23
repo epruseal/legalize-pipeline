@@ -91,7 +91,7 @@ def test_law_cli_metadata_failure_retry_and_dry_boundary(tmp_path, monkeypatch):
         monkeypatch.setattr(metadata, key, value)
     monkeypatch.setattr(update, 'search_laws', lambda **kw: {'laws': [{'법령일련번호': '504', '법령명한글': '검증법', '공포일자': '20030101'}], 'totalCnt': 1})
     (cache / 'detail' / '504.xml').write_bytes(law_xml('504', '20030101', '제1조 새 본문'))
-    argv = ['laws.update', '--no-augment-history', '--compiler-manifest', str(manifest), '--compiler-attachments', 'off']
+    argv = ['laws.update', '--no-augment-history', '--no-compare-current', '--compiler-manifest', str(manifest), '--compiler-attachments', 'off']
     monkeypatch.setattr(sys, 'argv', argv)
     original = metadata.save
     def fail():
