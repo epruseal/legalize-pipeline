@@ -9,7 +9,7 @@ import subprocess
 
 import yaml
 
-from .frontmatter import load_front_matter, load_yaml
+from .frontmatter import load_front_matter
 
 class PublicationReadError(RuntimeError):
     """Publication evidence cannot be read safely."""
@@ -37,7 +37,7 @@ def document_fields(raw: bytes, *, cached: bool = True) -> dict:
         return {}
     try:
         text = front.decode("utf-8")
-        value = load_front_matter(text) if cached else load_yaml(text)
+        value = load_front_matter(text) if cached else yaml.safe_load(text)
     except (UnicodeError, yaml.YAMLError):
         return {}
     return value if isinstance(value, dict) else {}
