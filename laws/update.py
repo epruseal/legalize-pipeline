@@ -13,9 +13,10 @@ Usage (from legalize-pipeline root):
 
 import argparse
 import logging
+from collections import Counter
 from datetime import datetime, timedelta
 
-from core.attachments import AttachmentCacheError, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, prepare_attachments
+from core.attachments import MAX_NO_RESPONSE, AttachmentCacheError, AttachmentPending, Fetcher, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from .api_client import get_law_detail, get_law_history, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
@@ -343,6 +344,9 @@ def update(
     logger.info(f"Found {len(all_laws)} results, {len(new_laws)} commit candidates")
 
     committed = 0
+    attachment_failures: Counter = Counter()
+    attachment_fetcher = Fetcher()  # One for all laws, so the limit of the tries is for the run.
+    pending_documents = 0
     errors = 0
     preview_owners = {}
     selected_candidates = False
@@ -393,7 +397,16 @@ def update(
                 continue
             selected_candidates = True
             if attachment_preparation is not None and not dry_run:
-                prepare_attachments(ATTACHMENT_CORPUS, [mst], attachment_preparation)
+                try:
+                    attachment_failures.update(prepare_attachments(
+                        ATTACHMENT_CORPUS, [mst], attachment_preparation, attachment_fetcher))
+                except AttachmentPending:
+                    pending_documents += 1
+                    if attachment_fetcher.no_response >= MAX_NO_RESPONSE:
+                        break
+                if pending_documents:
+                    # Publish nothing more. Only try the other attachments, so that one waiting period covers all.
+                    continue
                 complete, content = prepare_revision(mst, meta, file_path, True, lambda: law_to_markdown(detail))
                 if complete:
                     finalize_revision(mst, meta)
@@ -487,6 +500,11 @@ def update(
             if i % 50 == 0:
                 logger.info(f"Progress: {i}/{len(new_laws)} (committed={committed}, errors={errors})")
 
+    if attachment_preparation is not None and not dry_run:
+        # Documents published before a pending one also need this line.
+        log_attachment_failures(ATTACHMENT_CORPUS, attachment_failures)
+    if pending_documents:
+        raise AttachmentPending(f"laws: {pending_documents} documents have pending attachments. The next run tries again.")
     if not dry_run and selected_candidates:
         set_last_update(format_date(today))
 
