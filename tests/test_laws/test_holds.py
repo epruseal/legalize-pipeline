@@ -84,6 +84,7 @@ def test_failure_before_the_published_version_does_not_hold(repo, upstream, capl
     upstream.broken.add("100")
     assert run(compare) is (current_list.CurrentListError if compare == "damaged" else update.IncompleteUpdate)
     assert commits(repo) == ["200", "300"] and not held(caplog)
+    assert cache.get_detail("300")
 
 
 @COMPARE
@@ -278,7 +279,7 @@ def test_version_list_fails_only_for_the_search_window(repo, upstream, monkeypat
     original, calls = upstream._history, []
     monkeypatch.setattr(upstream, "_history", lambda name: calls.append(name) or (original(name) if len(calls) > 1 else 1 / 0))
     assert run() is None
-    assert commits(repo) == ["100"] and held(caplog) == {"001234"}
+    assert commits(repo) == ["100"] and held(caplog) == {"001234"} and cache.get_detail("300") is None
     assert run() is None
     assert commits(repo) == ["100", "200", "300"]
 
