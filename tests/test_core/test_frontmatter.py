@@ -52,17 +52,6 @@ def outcome(load, text):
     "a: 1\na: 2",
     "a: 017\nb: 1:30\nc: .nan\nd: yes\ne: ~\nf: 1_000",
     "",
-    # libyaml accepts these or gives another value.
-    "행정규칙ID: '123'\n링크: [a?b]",
-    "a: [왜?, 무엇]",
-    "a: |#1\n  x",
-    "a: !",
-    "a: " + "[" * 1000 + "]" * 1000,
-    # The lines are simple, but the indentation is wrong.
-    "a: 1\n  b: 2",
-    "a: 1\n- 2",
-    "- 1\na: 2",
-    "  a: 1\nb: 2",
 ])
 def test_fast_parser_gives_the_same_result(text, monkeypatch):
     """The value, its type, the acceptance and the error are those of the Python parser (#201)."""

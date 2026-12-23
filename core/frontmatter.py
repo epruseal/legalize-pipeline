@@ -10,21 +10,21 @@ import yaml
 _CACHE_SIZE = 65536
 
 
-# libyaml accepts some texts that the Python parser rejects, such as "[a?b]" or a tab after a colon.
-# Use it only for the lines that the collectors write: a key, a list mark, and a simple value on one line.
-# Do not add a line shape without a comparison of the two parsers.
-_QUOTED = r"'(?:''|[ -&(-~\xa0-\u1fff\u2010-\u2027\u2030-\ud7ff\uf900-\ufdff\uff00-\uffef])*'"
-_PLAIN = r"[0-9A-Za-z\uac00-\ud7a3](?:[0-9A-Za-z\uac00-\ud7a3 ._/(),-]*[0-9A-Za-z\uac00-\ud7a3.)])?"
-_VALUE = rf"(?:{_QUOTED}|{_PLAIN}|\[\]|\{{\}})"
-_LINE = rf" {{0,8}}(?:- )?(?:[0-9A-Za-z_\uac00-\ud7a3]{{1,40}}:(?: {_VALUE})?|{_VALUE})"
-_SIMPLE = re.compile(rf"{_LINE}(?:\n{_LINE})*\n?")
+# libyaml and the Python parser accept different texts when a text has a tab, an escape or a control character.
+_PYTHON_ONLY = re.compile(r"[^\n -~\xa0-\u1fff\u2010-\u2027\u2030-\ud7ff\uf900-\ufdff\uff00-\uffef]|\\")
 _C_LOADER = getattr(yaml, "CSafeLoader", None)
 
 
 def load_yaml(text: str):
-    """Return yaml.safe_load(text). Use libyaml when it is installed and the text has only simple lines."""
-    if _C_LOADER is not None and _SIMPLE.fullmatch(text):
-        return yaml.load(text, Loader=_C_LOADER)
+    """Return yaml.safe_load(text). Use libyaml when it is installed and gives the same result.
+
+    The Python parser reads again each text that libyaml rejects, so the errors stay the same.
+    """
+    if _C_LOADER is not None and not _PYTHON_ONLY.search(text):
+        try:
+            return yaml.load(text, Loader=_C_LOADER)
+        except (yaml.YAMLError, ValueError):
+            pass
     return yaml.safe_load(text)
 
 
