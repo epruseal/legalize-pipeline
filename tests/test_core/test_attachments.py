@@ -1750,7 +1750,7 @@ def test_status_images_accepts_both_kinds_of_folders(attachment_store, capsys):
 
 @pytest.mark.parametrize("old", [False, True], ids=["digest", "old"])
 @pytest.mark.parametrize("damage", ["changed", "missing file", "added file", "no manifest", "missing folder",
-                                    "no images", "images is a file"])
+                                    "stray file", "no images", "images is a file"])
 def test_status_images_reports_damage_only_with_the_option(attachment_store, capsys, old, damage):
     folder = _with_images(attachment_store, "100", old)
     _with_images(attachment_store, "200", old)
@@ -1762,6 +1762,8 @@ def test_status_images_reports_damage_only_with_the_option(attachment_store, cap
         (folder / "other.png").write_bytes(b"x")
     elif damage == "no manifest":
         (folder / "manifest.json").unlink()
+    elif damage == "stray file":
+        (folder.parent / ".DS_Store").write_bytes(b"x")
     elif damage == "missing folder":
         shutil.rmtree(folder)
     else:
@@ -1773,13 +1775,30 @@ def test_status_images_reports_damage_only_with_the_option(attachment_store, cap
     assert att.run_cli(corpus, ["status", "--all"]) == 0
     plain = capsys.readouterr()
     # The name of an old folder is not a digest, so the check finds only a missing image that the text links to.
-    found = not old or damage in ("missing file", "missing folder", "no images", "images is a file")
+    found = not old or damage in ("missing file", "missing folder", "stray file", "no images", "images is a file")
     assert att.run_cli(corpus, ["status", "--all", "--images"]) == int(found)
     checked = capsys.readouterr()
     assert "그림" not in plain.out + plain.err
     assert checked.out.startswith(plain.out) and f"그림손상: {int(found)}\n" in checked.out
     assert ("100 (document a): " in checked.err) == found and "200" not in checked.err
     assert _files(attachment_store.root) == before
+
+
+@pytest.mark.parametrize("old, linked", [(False, True), (False, False), (True, True)])
+def test_status_images_continues_after_an_unreadable_folder(attachment_store, capsys, old, linked):
+    _skip_if_root("no_permission")
+    folder = _with_images(attachment_store, "100", old)
+    if not linked:
+        attachment_store.converted("100", "링크 없음\n")
+    (_with_images(attachment_store, "200", old=False) / "image_001.png").write_bytes(b"bad")
+    folder.chmod(0)
+    try:
+        assert att.run_cli(_corpus({"a": [_item("100"), _item("200")]}), ["status", "--all", "--images"]) == 1
+    finally:
+        folder.chmod(0o755)
+    captured = capsys.readouterr()
+    assert "변환됨: 2\n" in captured.out and "그림손상: 2\n" in captured.out
+    assert "100 (document a): " in captured.err and "200 (document a): " in captured.err
 
 
 def test_status_images_checks_keys_without_a_valid_conversion(attachment_store, capsys):

@@ -943,8 +943,9 @@ def check_images(directory: Path, markdown: str | None) -> tuple[int, int, list[
         names = []
     except OSError as exc:  # The path is a file, or it cannot be read.
         return 0, 0, [f"cannot list the image folders: {exc}"]
-    problems = [f"{images / link}: converted.md links to this image, but it does not exist"
-                for link in dict.fromkeys(_STORED_IMAGE_LINK.findall(markdown or "")) if not (images / link).is_file()]
+    # Path.is_file() can raise on a permission or disk error. os.path.isfile() returns False.
+    problems = [f"{images / link}: converted.md links to this image, but it is missing or cannot be read"
+                for link in dict.fromkeys(_STORED_IMAGE_LINK.findall(markdown or "")) if not os.path.isfile(images / link)]
     current = [name for name in names if not name.startswith(_OLD_IMAGE_FOLDER)]
     for name in current:
         try:
