@@ -143,11 +143,13 @@ def files(root):
 
 def test_missed_versions_are_published_in_order_once(repo, upstream, tmp_path, caplog):
     """Criteria 1, 2, 3 and 6, on two days and with the audit of the scheduled workflow."""
-    upstream.add("50", "20230101")          # an older version that Git does not have
+    upstream.add("50", "20230101")          # older versions that Git does not have
+    upstream.add("90", "20240101")
     upstream.add("100", "20240101")
     upstream.add("200", "20240601")         # between the published and the current version
     upstream.add("300", "20250101", current=True)
-    upstream.add("400", "20260101")         # not in force yet
+    upstream.add("310", "20250101")         # versions after the current one
+    upstream.add("400", "20260101")
     upstream.add("700", "20240301", name="새법", identity="009999")
     upstream.add("800", "20240701", name="새법", identity="009999", current=True)
     publish(repo, upstream, "100")
