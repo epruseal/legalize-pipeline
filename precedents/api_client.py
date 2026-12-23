@@ -34,6 +34,18 @@ def _request(url: str, params: dict) -> requests.Response:
     )
 
 
+def is_no_result(root: ElementTree.Element) -> bool:
+    """Tell if a detail response says that the precedent does not exist. A failure response never does."""
+    return (root.tag == "Law" and "실패" not in root.findtext("result", "")
+            and "일치하는 판례가 없습니다" in "".join(root.itertext()))
+
+
+def _unexpected_response(context: str, root: ElementTree.Element) -> RuntimeError:
+    text = " ".join("".join(root.itertext()).split())
+    # Hide the key before the cut. A cut can leave a part of the key that the filter does not find.
+    return RuntimeError(_redact_key(f"Unexpected response ({context}): <{root.tag}> {text}", LAW_API_KEY)[:300])
+
+
 def search_precedents(
     query: str = "",
     page: int = 1,
@@ -111,7 +123,8 @@ def get_precedent_detail(prec_id: str | int, *, refresh: bool = False, write_cac
     validates that the response root tag is ``PrecService``, stores to cache unless
     ``write_cache`` is false, and returns raw XML bytes. Raises :class:`NoResultError`
     for the "no matching precedent" error response so the caller can record the ID
-    in the negative cache without polluting the positive cache.
+    in the negative cache without polluting the positive cache. Any other root is an
+    error, so that the next run requests the ID again (#208).
     """
     prec_id = str(prec_id)
 
@@ -133,10 +146,10 @@ def get_precedent_detail(prec_id: str | int, *, refresh: bool = False, write_cac
     if result and "실패" in result:
         raise RuntimeError(_redact_key(f"API error for prec_id {prec_id}: {result} - {root.findtext('msg', '')}", LAW_API_KEY))
 
+    if is_no_result(root):
+        raise NoResultError(prec_id, _redact_key("".join(root.itertext()).strip(), LAW_API_KEY))
     if root.tag != "PrecService":
-        # Upstream returns <Law>일치하는 판례가 없습니다...</Law> for some IDs.
-        # Treat any non-PrecService root as a no-result response and do not cache.
-        raise NoResultError(prec_id, _redact_key((root.text or "").strip() or f"unexpected root <{root.tag}>", LAW_API_KEY))
+        raise _unexpected_response(f"prec detail ID={prec_id}", root)
 
     if write_cache:
         cache.put_detail(prec_id, raw)

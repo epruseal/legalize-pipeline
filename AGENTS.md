@@ -390,8 +390,8 @@ python -m precedents.fetch_cache --workers 3
   `lawService.do?target=prec&ID=...`에서 `<Law>일치하는 판례가 없습니다...</Law>`
   응답을 돌려준다. 결정적 업스트림 이슈이며 수집 버그가 아니다. `precedents/api_client.py`
   의 `NoResultError`와 `.cache/precedent/_no_result_ids.txt` 네거티브 캐시로
-  격리한다. 기존 잘못된 캐시는 `python -m precedents.cleanup_no_result`로 이관
-  가능. 자세한 내용은 루트 `KNOWN_ISSUES.md` §10 참조.
+  격리한다. 이 문구가 없는 다른 응답은 오류로 세고 격리하지 않는다(#208).
+  기존 잘못된 캐시는 `python -m precedents.cleanup_no_result`로 이관 가능. 자세한 내용은 루트 `KNOWN_ISSUES.md` §10 참조.
 
 ## History Allowlist & Failure Baseline
 

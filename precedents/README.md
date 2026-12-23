@@ -97,7 +97,7 @@ python -m precedents.import_precedents --git --output-dir PATH  # 선고일자 �
 - 실행이 끝나면 `total= converted= skipped_errors= skipped_empty=` 줄을 출력합니다. `skipped_errors`가 0이 아니면 `Precedent import incomplete` 메시지와 종료 코드 1로 끝납니다. `--dry-run`도 같습니다. 일련번호가 없는 XML(`skipped_empty`)은 오류가 아닙니다.
 - `--git`에서 게시 근거 읽기가 실패하면(`PublicationReadError`, 예: 중복 확인의 `git log`가 신호로 끝남) 그 자리에서 실행을 멈추고 종료 코드 1로 끝납니다. 통계 줄은 출력하지 않습니다. 그 항목의 Markdown 파일은 커밋되지 않은 채 작업 트리에 남고, 이미 만든 커밋도 남습니다. 원인을 해소한 뒤 같은 명령을 다시 실행하면 중복 확인으로 이어서 처리합니다.
 - 그 밖의 Git 명령 실패(`git add`, `git status`, `git commit`, `git rev-parse`)는 위의 항목 오류로 셉니다. 실패한 항목의 파일은 스테이지에 남을 수 있습니다.
-- 루트가 `PrecService`가 아닌 캐시 XML(이전 무결과 응답 잔여)은 파일 이름을 ERROR로 기록하고 파싱 오류로 셉니다. `python -m precedents.cleanup_no_result`로 정리합니다.
+- 루트가 `PrecService`가 아닌 캐시 XML(이전 무결과 응답 잔여)은 파일 이름을 ERROR로 기록하고 파싱 오류로 셉니다. `python -m precedents.cleanup_no_result`로 정리합니다. 이 명령은 그런 파일을 모두 지우고, 무결과 응답의 일련번호만 무결과 목록에 적습니다(`migrated`). 다른 응답은 적지 않으므로(`removed`) 캐시 수집이 다시 받습니다. 이미 목록에 있는 일련번호는 파일을 지워도 다시 받지 않습니다(#208).
 
 ### 정기 갱신 (`update`)
 
@@ -108,7 +108,7 @@ python -m precedents.update --days 180 --id-overlap 2000 --id-probe-horizon 500 
 `.github/workflows/daily-precedent-update.yml`이 매일 이 명령을 실행합니다.
 
 - `--output-dir`는 자기 Git 저장소의 최상위 폴더여야 합니다. 아니면(bare 저장소 포함) 원천에 요청하거나 파일을 쓰기 전에 오류로 끝납니다(#168). `--dry-run`은 확인하지 않습니다.
-- 후보마다 상세 조회, Markdown 쓰기, 커밋을 하고 실패한 후보는 `errors`로 센 뒤 다음 후보로 진행합니다. 상세 API 조회 실패(일시적 실패 포함), 상세 캐시 읽기와 쓰기 실패, XML 파싱과 경로 계산과 Markdown 변환의 예외, Markdown 쓰기 실패, `git add`/`status`/`commit`/`rev-parse` 실패가 `errors`에 듭니다. 상세 조회의 무결과(`no_result`)와 변경 없음은 오류가 아닙니다. 루트가 `PrecService`가 아닌 상세 응답(캐시에 남은 이전 무결과 응답 등)은 오류로도 무결과로도 세지 않고 건너뜁니다. `git rev-parse`는 커밋 뒤에 실행하므로 이 실패에서는 `committed`가 실제 커밋 수보다 작을 수 있습니다.
+- 후보마다 상세 조회, Markdown 쓰기, 커밋을 하고 실패한 후보는 `errors`로 센 뒤 다음 후보로 진행합니다. 상세 API 조회 실패(일시적 실패 포함), 상세 캐시 읽기와 쓰기 실패, XML 파싱과 경로 계산과 Markdown 변환의 예외, Markdown 쓰기 실패, `git add`/`status`/`commit`/`rev-parse` 실패가 `errors`에 듭니다. 상세 조회의 무결과(`no_result`)와 변경 없음은 오류가 아닙니다. 무결과는 루트가 `Law`이고 "일치하는 판례가 없습니다" 문구가 있는 응답입니다. `PrecService`도 무결과도 아닌 응답은 `errors`로 세며, 캐시와 무결과 목록에 남기지 않습니다(#208). 캐시에 이미 있는 `PrecService`가 아닌 XML은 오류로도 무결과로도 세지 않고 건너뜁니다. `git rev-parse`는 커밋 뒤에 실행하므로 이 실패에서는 `committed`가 실제 커밋 수보다 작을 수 있습니다.
 - 일련번호 창의 기준인 최대 `판례일련번호`는 HEAD에 커밋된 문서에서 구합니다. Git index를 쓰지 않으므로 index 파일이 없거나 항목이 빠져도 창이 같습니다(#159). 커밋하지 않은 추가, 수정, 삭제는 반영하지 않습니다. HEAD나 HEAD의 문서를 읽지 못하면 `Cannot read the precedent IDs from HEAD` 경고를 남기고 index에 있는 문서에서 구합니다. index도 읽지 못하면(Git 저장소가 아니거나 Git을 실행할 수 없을 때 포함) 폴더의 문서에서 구합니다. 커밋이 없는 저장소에서도 이 경고가 나오며 오류가 아닙니다. 일련번호를 하나도 찾지 못하면 `Skipping ID window probe` 로그를 남기고 창 탐색을 건너뜁니다. 이것만으로는 실행이 실패하지 않습니다.
 - 쓸 경로에 일련번호가 다른 문서가 있으면 파일 이름에 `_{판례일련번호}`를 붙입니다. 작업 트리에 그 파일이 없으면 HEAD에서 확인하므로, checkout이 끝나지 않은 저장소에서도 커밋된 다른 판례를 덮어쓰지 않습니다(#159). 같은 판례가 접미사가 있거나 없는 이름으로 이미 있으면, 처리 순서나 다른 판례의 실패와 관계없이 그 경로를 다시 씁니다(#118, #176). HEAD에 그 문서가 있는데 읽지 못하거나 HEAD가 손상되었으면 파일을 쓰지 않고 그 후보를 `errors`로 셉니다.
 - sparse checkout으로 판례 폴더를 뺀 저장소에는 이 명령을 쓰지 않습니다. 창 탐색은 HEAD를 읽어 동작하지만, 찾은 판례의 `git add`가 실패하므로 `errors`로 세고 종료 코드 1로 끝납니다. 커밋된 문서는 바뀌지 않습니다.
