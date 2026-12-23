@@ -79,7 +79,11 @@ jobs:
           git config user.name "legalize-kr-bot"
           git config user.email "bot@legalize.kr"
 
+      # A failed update does not stop the job here, so the checks and the push still run for the
+      # commits that it made (#118). The last step then fails the job.
       - name: Run precedent update
+        id: update
+        continue-on-error: true
         working-directory: ${{ env.PIPELINE_REPO }}
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
@@ -167,4 +171,12 @@ jobs:
             done
           else
             echo "No new commits to push"
+          fi
+
+      - name: Report update failure
+        if: always()
+        run: |
+          if [ "${{ steps.update.outcome }}" = "failure" ]; then
+            echo "::error::The precedent update failed. See the step \"Run precedent update\"."
+            exit 1
           fi

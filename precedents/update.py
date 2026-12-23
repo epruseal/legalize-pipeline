@@ -185,18 +185,40 @@ def _head_serial(output_dir: Path, path: str) -> str | None:
         raise
 
 
-def _resolve_output_path(path: str, parsed: dict, output_dir: Path) -> str:
-    """Avoid overwriting an existing different serial when an incremental path collides."""
+def _document_serial(output_dir: Path, path: str) -> str | None:
+    """Return the serial of the document at ``path`` in the work tree, or in HEAD when the file is absent."""
     abs_path = output_dir / path
-    serial = parsed.get("판례정보일련번호", "")
-    existing_serial = _frontmatter_serial(abs_path)
-    if not abs_path.exists():
-        existing_serial = _head_serial(output_dir, path)
-    if existing_serial is None or existing_serial == serial:
-        return path
+    return _frontmatter_serial(abs_path) if abs_path.exists() else _head_serial(output_dir, path)
 
-    base = Path(path)
-    return str(base.with_name(f"{base.stem}_{serial}{base.suffix}"))
+
+def _resolve_output_path(path: str, parsed: dict, output_dir: Path) -> str:
+    """Return the path that the document already has, or the first free path from ``path``.
+
+    ``path`` depends on the other documents of the run: the first document with a name reserves it,
+    and the next one gets its serial as a suffix. The order and the failures differ between runs, so
+    a published document keeps its path. Without this, it gets a second file (#118, #176).
+    """
+    serial = parsed.get("판례정보일련번호", "")
+    base, suffix = Path(path), f"_{serial}"
+    # A merged case number can end like a suffix, so a document can have the suffix twice.
+    stems = [base.stem + suffix * count for count in range(3)]
+    if base.stem.endswith(suffix):
+        stems.insert(0, base.stem.removesuffix(suffix))
+    names = [str(base.with_name(stem + base.suffix)) for stem in stems]
+    # A document that has its file does not need a Git call.
+    for name in names:
+        if _frontmatter_serial(output_dir / name) == serial:
+            return name
+    free = None
+    for name in names:
+        owner = _document_serial(output_dir, name)
+        if owner == serial:
+            return name
+        if owner is None and free is None and len(name) >= len(path):
+            free = name
+    if free is None:
+        raise RuntimeError(f"Other documents have every path of {serial}: {path}")
+    return free
 
 
 def _collect_recent_ids(days: int) -> list[dict]:
