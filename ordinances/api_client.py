@@ -8,7 +8,7 @@ from xml.etree import ElementTree
 
 import requests
 
-from core.http import make_request
+from core.http import _redact_key, make_request
 from core.throttle import Throttle
 from core.xml import parse_xml
 
@@ -45,7 +45,7 @@ class UpstreamXMLFailure(RuntimeError):
 def _invalid_cdata_page(raw: bytes, serial: str) -> bool:
     try:
         root = ElementTree.fromstring(raw)
-    except ElementTree.ParseError:
+    except (ElementTree.ParseError, LookupError, ValueError):  # An unknown encoding is a LookupError.
         return False
     ns = "{http://www.w3.org/1999/xhtml}"
     if root.tag != ns + "html" or [child.tag for child in root] != [ns + "head", ns + "body"]:
@@ -115,10 +115,15 @@ def _request(
     )
 
 
+def _response_error(message: str) -> RuntimeError:
+    """Make an error from text of the response. The source can repeat the request URL in it."""
+    return RuntimeError(_redact_key(message, LAW_API_KEY))
+
+
 def _require_no_api_error(root: ElementTree.Element, context: str) -> None:
     result = root.findtext("result")
     if result and "실패" in result:
-        raise RuntimeError(f"API error ({context}): {result} - {root.findtext('msg', '')}")
+        raise _response_error(f"API error ({context}): {result} - {root.findtext('msg', '')}")
 
 
 def _list_items(root: ElementTree.Element) -> list[ElementTree.Element]:
@@ -239,11 +244,11 @@ def live_detail(
     actual_id = (root.findtext(".//자치법규ID") or "").strip()
     actual_serial = (root.findtext(".//자치법규일련번호") or "").strip()
     if mst and actual_serial != str(mst):
-        raise RuntimeError(
+        raise _response_error(
             f"ordin detail MST={mst} returned invalid 자치법규일련번호={actual_serial or '<missing>'}"
         )
     if actual_id != str(ordinance_id):
-        raise RuntimeError(
+        raise _response_error(
             f"ordin detail ID={ordinance_id} returned invalid 자치법규ID={actual_id or '<missing>'}"
         )
     return raw

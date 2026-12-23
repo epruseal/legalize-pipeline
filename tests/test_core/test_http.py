@@ -293,6 +293,23 @@ def test_non_retry_error_sees_redacted_messages_and_can_stop():
     assert len(seen) == 2 and all("OC=***" in text and key not in text for text in seen)
 
 
+@pytest.mark.parametrize("stop", [False, True])
+@responses_lib.activate
+def test_non_retry_error_sees_a_rate_limit_response(stop):
+    for _ in range(2):
+        responses_lib.add(responses_lib.GET, TEST_URL, body=b"limited", status=429)
+    seen = []
+
+    def check(error):
+        seen.append(error.response.content)
+        return stop
+
+    with pytest.raises(HTTPError if stop else RuntimeError):
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key="k",
+                     max_retries=1, backoff_base=0, non_retry_error=check)
+    assert seen == [b"limited"] * (1 if stop else 2) and len(responses_lib.calls) == len(seen)
+
+
 @pytest.mark.parametrize("non_retry", [(), (503,)])
 @responses_lib.activate
 def test_request_errors_hide_keys_in_logs_and_tracebacks(caplog, non_retry):
