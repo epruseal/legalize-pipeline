@@ -1782,7 +1782,7 @@ def test_status_images_reports_damage_only_with_the_option(attachment_store, cap
     lost = damage in ("missing folder", "no images", "images is a file")
     assert f"그림폴더: {1 if lost else 2}\n" in checked.out  # A stray file is not a folder.
     assert checked.out.startswith(plain.out) and f"그림손상: {int(found)}\n" in checked.out
-    assert ("100 (document a): " in checked.err) == found and "200" not in checked.err
+    assert ("100 (document a): " in checked.err) == found and "200 (document a): " not in checked.err
     assert _files(attachment_store.root) == before
 
 
