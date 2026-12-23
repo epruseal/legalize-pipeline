@@ -49,6 +49,7 @@ def test_stored_list_has_no_key_and_keeps_the_other_fields(ordinance_list):
     (f"/a.do?OC={KEY}%26a%40b&target=ordin", "/a.do?target=ordin"),
     ("/a.do?DOC=1&OCR=2&target=ordin&&OC", "/a.do?DOC=1&OCR=2&target=ordin&&OC"),
     ("/a.do?", "/a.do?"),
+    ("/a.do#section", "/a.do#section"),
     ("", ""),
     (None, None),
 ])
