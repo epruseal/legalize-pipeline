@@ -151,7 +151,9 @@ def run(
         entries = current_entries
     # The publication refuses a revision that is older than the document, so the missing revisions must
     # come first (#212). Remove the held ordinances after the fallback, or it would add other ordinances.
-    entries = [entry for entry in entries if str(entry.get("자치법규ID", "")) not in held]
+    # A row without a serial uses its ID as the key, and that key can be the serial of a held revision.
+    entries = [entry for entry in entries if str(entry.get("자치법규ID", "")) not in held
+               and (entry.get("자치법규일련번호") or not held)]
     # Filter rows before an ID fallback can share a key with a listed serial.
     entries = [entry for entry in entries if not _listed_missing_detail(entry)]
     unresolved = _unresolved_serials(entries, current_entries)

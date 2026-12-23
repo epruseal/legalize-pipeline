@@ -234,7 +234,7 @@ def update(
         result = search_laws(query="", page=page, display=100, date_from=since, date_to=today)
         all_laws.extend(law for law in result["laws"] if law.get("법령일련번호"))
         count.add(result["laws"], result["totalCnt"])
-        if page * 100 >= count.total or not result["laws"]:
+        if page * 100 >= count.total:
             break
         if page >= max_pages:
             raise RuntimeError(
@@ -246,7 +246,7 @@ def update(
         page += 1
     list_error = None
     if not count.complete:
-        # Publish the received laws first. The next runs search the same days again (#212).
+        # Publish the received laws first. The comparison or the next search of the last --days finds the others (#212).
         list_error = current_list.LawListError(f"The list of the date search is incomplete: {count}")
         logger.error("%s", list_error)
 

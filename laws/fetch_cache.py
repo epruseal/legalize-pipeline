@@ -55,7 +55,7 @@ def fetch_all_msts() -> tuple[list[dict], bool]:
         count.add(result["laws"], result["totalCnt"])
         logger.info(f"Search page {page}: {len(all_laws)}/{count.total}")
 
-        if page * 100 >= count.total or not result["laws"]:
+        if page * 100 >= count.total:
             break
         page += 1
 

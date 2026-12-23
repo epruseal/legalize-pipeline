@@ -134,6 +134,8 @@ def fetch_all_current(
         complete = count.complete and (count.total > 0 or bool(org or sborg or date_range))  # The full list is never empty.
         if not complete:
             logger.error("The ordinance list is incomplete: %s", count)
+            if require_complete:
+                raise RuntimeError(f"Incomplete ordinance inventory: {count}")
         return entries, complete
 
     first = fetch_page(1)
@@ -214,7 +216,7 @@ def fetch_history_for_entries(
                     history_entries.append(candidate)
             count.add(result["ordinances"], result["totalCnt"])
             logger.info("ordin history ID=%s page=%s: %s/%s", ordinance_id, page, count.received, count.total)
-            if page * display >= count.total or not result["ordinances"]:
+            if page * display >= count.total:
                 break
             page += 1
         if not count.complete:

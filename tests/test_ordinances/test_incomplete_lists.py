@@ -139,6 +139,37 @@ def test_held_ordinance_does_not_return_from_another_list(world, monkeypatch, pe
     assert serials() == []
 
 
+def test_id_of_an_ordinance_without_a_serial_does_not_publish_a_held_revision(world, monkeypatch):
+    """The ID of B equals the serial of a held revision, and the detail of that revision is in the cache."""
+    source, serials = world
+    source.add("30", "A", "가 조례", "20261011")
+    source.add("", "30", "나 조례", "20261010")
+    cache.put_detail("30", source.request("", {"MST": "30"}).content, historical=True)
+    monkeypatch.setattr(fetch_cache, "search_ordinances", lambda **kw: {
+        **source.search(**kw), **({"totalCnt": int(kw["query"] == "가 조례"), "ordinances": []} if kw.get("query") else {})})
+    with pytest.raises(SystemExit, match="missing=0, fetch_errors=0, list_errors=2"):
+        update.main()
+    assert serials() == []
+
+
+def test_empty_page_does_not_end_the_history(world, monkeypatch):
+    """The next page has a revision, so the current list does not replace the history."""
+    source, serials = world
+    source.add("30", "A", "가 조례", "20261011")
+    source.add("40", "B", "나 조례", "20261010")
+    source.unlisted.add("40")
+
+    def search(**kw):
+        result = source.search(**kw)
+        if kw.get("query") == "가 조례":
+            return {**result, "totalCnt": 101, "ordinances": source.rows[:1] if kw["page"] == 2 else []}
+        return result
+    monkeypatch.setattr(fetch_cache, "search_ordinances", search)
+    with pytest.raises(SystemExit, match="list_errors=1"):
+        update.main()
+    assert serials() == []
+
+
 def test_incomplete_date_search_publishes_the_received_ordinances(world, caplog):
     source, serials = world
     source.add("30", "A", "가 조례", "20261011")
