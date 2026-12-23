@@ -496,6 +496,35 @@ def test_successor_with_a_conflicting_id_is_not_a_control(batch):
     assert not cache.load_unresolved()
 
 
+def test_successor_that_failed_in_this_run_is_not_a_successor(batch, monkeypatch):
+    _, _, _, replies, _ = batch
+    # The later repeal recovers before the verification, so only the error record of this run blocks it.
+    later = entry("123457", date="20060322", kind="폐지")
+    replies.update({"ID:10": NO_RESULT_XML, "123457": detail(later)})
+    monkeypatch.setattr(source_errors, "published_serials", lambda repo: {"234567"})
+    history, current = [OLD, later, CONTROL], [CONTROL]
+    assert set(source_errors.verify({"123456": "a"}, history, current, None, lambda: None)) == {"123456"}
+    with pytest.raises(RuntimeError, match="No verified successor to ordinance 123456"):
+        source_errors.verify({"123456": "a", "123457": "b"}, history, current, None, lambda: None)
+
+
+def test_listed_failure_after_an_error_page_stays_an_error(batch, monkeypatch):
+    _, _, _, replies, _ = batch
+    replies["123456"] = response(b"", 500)
+    monkeypatch.setattr(fetch_cache.detail_failure_allowlist, "accepted_entry", lambda serial, exc: {"reason": "test"})
+    stats = fetch_cache.fetch_details([OLD], workers=1, unsettled=set()).snapshot_all()
+    assert (stats.get("known_failures", 0), stats["errors"]) == (1, 0)
+    stats = fetch_cache.fetch_details([OLD], workers=1, unsettled={"123456"}).snapshot_all()
+    assert (stats.get("known_failures", 0), stats["errors"]) == (0, 1)
+
+
+def test_unresolved_record_wins_over_an_old_absence_record(batch):
+    cache.add_no_result_serial("123456")
+    assert fetch_cache.missing_detail_entries([OLD]) == []
+    cache.save_unresolved({"123456": {"id": "10", "checked_at": "2026-12-23"}})
+    assert fetch_cache.missing_detail_entries([OLD]) == [OLD]
+
+
 @pytest.mark.parametrize("gone", [response(b"", 404), NO_RESULT_XML, response(b"", 500), b"<broken",
                                   [page("345678"), detail(entry("345678", "30"), "")]],
                          ids=["404", "no_result", "500", "malformed", "page_then_empty"])
