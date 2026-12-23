@@ -10,10 +10,11 @@ import re
 from dataclasses import dataclass, field
 
 from core.http import _redact_key
-from core.publication import document_fields, publication_state, published
+from core.publication import document_fields, publication_state
 from . import cache, detail_failure_allowlist
 from .api_client import (
-    NoResultError, fetch_law_history, get_law_detail, normalize_history_law_name, record_law_history, search_laws,
+    NoResultError, fetch_law_history, get_law_detail, normalize_history_law_name, record_law_history, require_law_id,
+    search_laws,
 )
 from .config import KR_DIR, LAW_API_KEY
 from .converter import revision_order
@@ -121,7 +122,12 @@ def _unpublished(rows: list[dict]) -> list[dict]:
     return [row for row in rows if ("laws", row["법령ID"], row["법령일련번호"]) not in records]
 
 
-def _published_heads(law_ids: set[str]) -> dict[str, tuple[tuple, str]]:
+def published_msts() -> set[str]:
+    """Return each MST in Git. A published version needs no detail to show that it is published."""
+    return {mst for corpus, _, mst in publication_state(KR_DIR.parent).records if corpus == "laws"}
+
+
+def published_heads(law_ids: set[str]) -> dict[str, tuple[tuple, str]]:
     """Return the order and the title of the published version for each of ``law_ids``."""
     from .import_laws import _clean_occupied_paths
 
@@ -155,7 +161,7 @@ def _read_detail(mst: str) -> dict | None:
     """Read the detail of a version. Return None when upstream never gives the version."""
     try:
         # The detail cache is an input of the cache backfill, so do not add a version that can be held.
-        detail = get_law_detail(mst, write_cache=False)
+        return require_law_id(get_law_detail(mst, write_cache=False))
     except NoResultError as exc:
         logger.warning("%s", exc)
         return None
@@ -164,12 +170,6 @@ def _read_detail(mst: str) -> dict | None:
             logger.warning("Known upstream detail failure for MST %s: %s", mst, exc)
             return None
         raise _Held(f"no detail for MST {mst}: {exc}") from exc
-    if detail["metadata"]["법령ID"]:
-        return detail
-    if "일치하는 법령이 없습니다" in detail["raw_xml"].decode("utf-8", "replace"):
-        logger.warning("Upstream has no detail for MST %s", mst)
-        return None
-    raise _Held(f"the detail of MST {mst} has no 법령ID")
 
 
 def _version_rows(row: dict, title: str) -> dict[str, tuple[str, dict]]:
@@ -215,9 +215,10 @@ def _select(result: Comparison, row: dict, head: tuple[tuple, str] | None) -> No
     versions = _version_rows(row, title)
     current_order = _order(current_detail, versions[current][1])
     selected = {}
+    in_git = published_msts() - {current}
     for mst, (list_name, entry) in versions.items():
         listed = entry["공포일자"]
-        if listed and not last[0] <= listed <= current_order[0] or published(KR_DIR.parent, "laws", law_id, mst):
+        if listed and not last[0] <= listed <= current_order[0] or mst in in_git:
             continue
         # A different law can have the same name. Only the detail has the 법령ID.
         detail = current_detail if mst == current else _read_detail(mst)
@@ -232,7 +233,7 @@ def _select(result: Comparison, row: dict, head: tuple[tuple, str] | None) -> No
 def compare(rows: list[dict]) -> Comparison:
     """Find the unpublished current laws and select the versions to publish."""
     result = Comparison(rows=_unpublished(rows))
-    heads = _published_heads({row["법령ID"] for row in result.rows}) if result.rows else {}
+    heads = published_heads({row["법령ID"] for row in result.rows}) if result.rows else {}
     for row in result.rows:
         try:
             _select(result, row, heads.get(row["법령ID"]))

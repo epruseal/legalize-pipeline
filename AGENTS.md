@@ -53,6 +53,7 @@ laws/                  # 법령 파이프라인 (python -m laws.update)
   rebuild.py           # Git 히스토리 재구성 (orphan branch)
   update.py            # 증분 업데이트 (최근 N일)
   current_list.py      # 현행 목록과 게시 이력 비교 (update가 사용)
+  holds.py             # 앞 판을 받지 못한 법령의 뒤 판 보류 (update가 사용)
   generate_metadata.py # metadata.json, stats.json 생성
   validate.py          # 유효성 검증 (frontmatter, Unicode, 파일 일치)
   attachments.py       # 첨부 원문 수집과 변환 명령 (python -m laws.attachments fetch|convert|status|prepare-new)
@@ -442,7 +443,7 @@ SEED_START=$(python -c 'import time; print(time.time())')
 python -m laws.update --days 14 --backfill-missing-from-cache
 ```
 
-2. 종료 코드 0과 `Update done: committed=..., errors=...` 로그를 모두 확인한다. 하나라도 없으면 baseline을 만들지 않고 원인을 고친 뒤 1번부터 다시 한다. `LAW_OC`가 없으면 수집하지 않고 종료 코드 1로 끝나며 이 로그가 없다.
+2. 종료 코드 0과 `Update done: committed=..., errors=..., held=...` 로그를 모두 확인한다. 하나라도 없으면 baseline을 만들지 않고 원인을 고친 뒤 1번부터 다시 한다. `LAW_OC`가 없으면 수집하지 않고 종료 코드 1로 끝나며 이 로그가 없다.
 3. 같은 셸에서 이번 실행이 기록한 실패만 골라 baseline을 쓴다. 캐시의 원장은 바꾸지 않는다. 실패가 없으면 원장 파일이 없어도 빈 baseline이 된다.
 
 ```bash

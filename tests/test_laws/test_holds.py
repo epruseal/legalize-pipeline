@@ -1,0 +1,304 @@
+"""One unavailable version or version list holds only its law (#215). Upstream is fake and the Git repository is real."""
+
+import json
+import logging
+import re
+import sys
+from datetime import date, timedelta
+
+import pytest
+
+from core.recovery import ledger_path
+from laws import cache, current_list, detail_failure_allowlist, failures, fetch_cache, update
+from tests.test_laws.test_current_list import DAMAGES, NO_LAW, RECENT, commits, list_in_cache, publish, repo, upstream  # noqa: F401
+
+LATER, LAST = ((date.today() - timedelta(days=days)).strftime("%Y%m%d") for days in (2, 1))
+COMPARE = pytest.mark.parametrize("compare", ["on", "off", "damaged"])
+
+
+@pytest.fixture
+def run(upstream, monkeypatch, caplog):  # noqa: F811
+    """Run the command. Return the error type, or None."""
+    caplog.set_level(logging.INFO)
+
+    def call(compare="on", *options):
+        upstream.damage = DAMAGES["short"] if compare == "damaged" else None
+        monkeypatch.setattr(sys, "argv", [
+            "laws.update", "--backfill-missing-from-cache", *(["--no-compare-current"] if compare == "off" else []), *options])
+        caplog.clear()
+        upstream.requests.clear()
+        try:
+            update.main()
+        except (update.IncompleteUpdate, current_list.CurrentListError) as exc:
+            return type(exc)
+    return call
+
+
+def held(caplog):
+    """Return the laws in the hold messages. Their number must equal the number in the last message."""
+    laws = set(re.findall(r"Hold (?:MST=\d+ )?law_id=(\d+) \([^)]+\): \S", caplog.text))
+    assert re.search(rf"Update done: committed=\d+, errors=\d+, held={len(laws)}$", caplog.text, re.M)
+    return laws
+
+
+@COMPARE
+@pytest.mark.parametrize("fault", ["request", "notice"])
+@pytest.mark.parametrize("old", ["100", None])
+def test_unavailable_version_holds_only_its_law(repo, upstream, caplog, run, compare, fault, old):  # noqa: F811
+    """The list of the search window gives version 200. The law has a published version or none."""
+    if old:
+        upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    upstream.add("600", "20240101", name="새법", identity="009999")
+    upstream.add("700", RECENT, name="새법", identity="009999", current=True)
+    for mst in filter(None, [old, "600"]):
+        publish(repo, upstream, mst)
+    first = commits(repo)
+    if fault == "request":
+        upstream.broken.add("200")
+    else:
+        upstream.answers["200"] = NO_LAW
+    damaged = current_list.CurrentListError if compare == "damaged" else None
+    for _ in range(2):
+        # A notice without a 법령ID keeps the exit code of 0 (#205).
+        assert run(compare) is (damaged or (update.IncompleteUpdate if fault == "request" else None))
+        assert commits(repo) == first + ["700"]
+        assert set(json.loads((repo / "metadata.json").read_text())) == {*filter(None, [old]), "700"}
+        assert held(caplog) == {"001234"} and "MST=300 law_id=001234 (민법)" in caplog.text
+        assert ("Unpublished versions without a detail: MST 200" in caplog.text) == (fault == "request")
+        assert re.search(r"Hold MST=300 .*MST 200", caplog.text)
+        assert cache.get_detail("300") is None and cache.get_detail("700")
+    upstream.broken.clear(), upstream.answers.clear()
+    assert run(compare) is damaged
+    assert commits(repo) == first + ["700", "200", "300"]
+    assert not held(caplog) and not ledger_path(repo).exists()
+
+
+@COMPARE
+def test_failure_before_the_published_version_does_not_hold(repo, upstream, caplog, run, compare):  # noqa: F811
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "200")
+    upstream.broken.add("100")
+    assert run(compare) is (current_list.CurrentListError if compare == "damaged" else update.IncompleteUpdate)
+    assert commits(repo) == ["200", "300"] and not held(caplog)
+    assert cache.get_detail("300")
+
+
+@COMPARE
+def test_version_that_is_not_in_force_waits(repo, upstream, caplog, run, compare):  # noqa: F811
+    """The comparison ends at the current version, so it does not see the failure of 200."""
+    upstream.add("100", RECENT, current=True)
+    upstream.add("200", LATER)
+    upstream.add("300", LAST)
+    publish(repo, upstream, "100")
+    upstream.broken.add("200")
+    damaged = current_list.CurrentListError if compare == "damaged" else None
+    assert run(compare) is damaged  # The search window gives 200, and such a failure keeps the exit code.
+    assert commits(repo) == ["100"] and held(caplog) == {"001234"}
+    upstream.broken.clear()
+    assert run(compare) is damaged
+    assert commits(repo) == ["100", "200", "300"]
+
+
+@COMPARE
+@pytest.mark.parametrize("case", ["undated", "other law"])
+def test_failure_of_an_unknown_order_or_law_holds(repo, upstream, caplog, run, compare, case):  # noqa: F811
+    """The version list has no 법령ID, so a failure can belong to each law with the same title."""
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601", identity="001234" if case == "undated" else "005678")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "100")
+    upstream.broken.add("200")
+    if case == "undated":
+        upstream.undated.add("200")
+    assert run(compare)
+    assert commits(repo) == ["100"] and held(caplog) == {"001234"}
+    upstream.broken.clear()
+    assert run(compare) is (current_list.CurrentListError if compare == "damaged" else None)
+    assert sorted(commits(repo)) == ["100", "200", "300"] and commits(repo).index("200") < commits(repo).index("300")
+    assert not ledger_path(repo).exists()
+
+
+@COMPARE
+@pytest.mark.parametrize("fault", ["request", "empty", "lost"])
+def test_unusable_version_list_holds_only_its_law(repo, upstream, monkeypatch, caplog, run, compare, fault):  # noqa: F811
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    upstream.add("600", "20240101", name="새법", identity="009999")
+    upstream.add("700", RECENT, name="새법", identity="009999", current=True)
+    publish(repo, upstream, "100")
+    publish(repo, upstream, "600")
+    original = upstream._history
+    if fault == "request":
+        monkeypatch.setattr(upstream, "_history", lambda name: original(name) if name != "민법" else 1 / 0)
+    elif fault == "empty":
+        upstream.empty_lists.add("민법")
+    else:
+        upstream.lost_rows.update({"200", "300"})
+    damaged = current_list.CurrentListError if compare == "damaged" else None
+    assert run(compare) is damaged
+    assert commits(repo) == ["100", "600", "700"] and held(caplog) == {"001234"}
+    assert cache.get_detail("300") is None
+    monkeypatch.setattr(upstream, "_history", original)
+    upstream.empty_lists.clear(), upstream.lost_rows.clear()
+    assert run(compare) is damaged
+    assert commits(repo) == ["100", "600", "700", "200", "300"] and not held(caplog)
+    assert not ledger_path(repo).exists()
+
+
+def test_cached_version_list_is_usable(repo, upstream, caplog, run):  # noqa: F811
+    """The cached list has the version of the search window, so it also has the versions before it."""
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "100")
+    list_in_cache(upstream, "200")
+    list_in_cache(upstream, "300")
+    upstream.empty_lists.add("민법")
+    assert run("off") is None
+    assert commits(repo) == ["100", "200", "300"] and not held(caplog)
+
+
+@COMPARE
+@pytest.mark.parametrize("case, published", [
+    ("no law", True), ("known", True), ("expired", False), ("other error", False)])
+def test_version_that_upstream_never_gives(repo, upstream, monkeypatch, caplog, run, compare, case, published):  # noqa: F811
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "100")
+    if case == "no law":
+        upstream.answers["200"] = "<Law>일치하는 법령이 없습니다.</Law>".encode()
+    else:
+        upstream.broken.add("200")
+        monkeypatch.setattr(detail_failure_allowlist, "load_allowlist", lambda: {"200": {
+            "expected_error": "HTTP 500" if case == "other error" else "upstream detail failure",
+            "expires_on": "2020-01-01" if case == "expired" else "2999-01-01"}})
+    damaged = current_list.CurrentListError if compare == "damaged" else None
+    assert run(compare) is (damaged if published else damaged or update.IncompleteUpdate)
+    assert set(failures.get_failed_msts()) == (set() if published else {"200"})
+    assert commits(repo) == (["100", "300"] if published else ["100"])
+    assert f"errors={int(not published)}, held={int(not published)}\n" in caplog.text
+
+
+def test_published_version_needs_no_detail(repo, upstream, run):  # noqa: F811
+    """A published version outside the search window is no candidate. One inside clears its failure record."""
+    for mst, day in [("100", "20240101"), ("200", RECENT), ("300", LATER)]:
+        upstream.add(mst, day, current=True)
+    publish(repo, upstream, "100")
+    publish(repo, upstream, "200")
+    for mst in ("100", "200"):
+        cache._detail_path(mst).unlink()
+        failures.mark_failed(mst=mst, reason="api_error", step="update", law_name="민법")
+    upstream.broken.add("100")
+    assert run() is None
+    assert commits(repo) == ["100", "200", "300"]
+    assert ("detail", "100") not in upstream.requests
+    assert set(failures.get_failed_msts()) == {"100"}
+
+
+@COMPARE
+@pytest.mark.parametrize("later", ["recovered", "no law"])
+def test_hold_continues_after_the_search_window(repo, upstream, monkeypatch, caplog, run, compare, later):  # noqa: F811
+    """The nightly cache refresh gets the detail of 300 but not that of 200. Then the search window ends."""
+    upstream.add("100", RECENT, current=True)
+    upstream.add("200", LATER)
+    upstream.add("300", LAST)
+    publish(repo, upstream, "100")
+    upstream.broken.add("200")
+    damaged = current_list.CurrentListError if compare == "damaged" else None
+    assert run(compare) is damaged
+    assert commits(repo) == ["100"] and held(caplog) == {"001234"}
+
+    upstream.damage = None
+    upstream.add("50", "20200101")  # The refresh also finds a version before the published one.
+    upstream.broken.add("50")
+    monkeypatch.setattr(sys, "argv", ["laws.fetch_cache", "--refresh-history", "--workers", "1"])
+    with pytest.raises(SystemExit):
+        fetch_cache.main()
+    assert cache.get_detail("300") and not cache.get_detail("200")
+
+    for _ in range(2):
+        assert run(compare, "--days", "0") is damaged
+        assert commits(repo) == ["100"] and held(caplog) == {"001234"}
+        assert ("detail", "50") not in upstream.requests
+    upstream.broken.discard("200")
+    if later == "no law":
+        upstream.answers["200"] = "<Law>일치하는 법령이 없습니다.</Law>".encode()
+    assert run(compare, "--days", "0") is damaged
+    assert commits(repo) == ["100", *(["200"] if later == "recovered" else []), "300"] and not held(caplog)
+    assert not ledger_path(repo).exists()
+
+
+@COMPARE
+@pytest.mark.parametrize("text, published", [("temporary message", False), ("일치하는 법령이 없습니다.", True)])
+def test_cached_answer_without_a_law(repo, upstream, caplog, run, compare, text, published):  # noqa: F811
+    """An older release wrote such an answer into the cache (#205)."""
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "100")
+    cache.put_detail("200", f"<Law>{text}</Law>".encode())
+    assert run(compare) is (current_list.CurrentListError if compare == "damaged" else None)
+    assert commits(repo) == (["100", "300"] if published else ["100"])
+    assert f"errors={int(not published)}, held={int(not published)}\n" in caplog.text
+
+
+def test_published_version_of_another_law_with_the_same_title(repo, upstream, run):  # noqa: F811
+    upstream.add("100", "20240101", identity="005678")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "100")
+    cache._detail_path("100").unlink()
+    upstream.broken.add("100")
+    assert run() is None
+    assert commits(repo) == ["100", "300"] and ("detail", "100") not in upstream.requests
+
+
+def test_failure_after_the_detail_keeps_the_exit_code(repo, upstream, monkeypatch, caplog, run):  # noqa: F811
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "100")
+    original = update.law_to_markdown
+    monkeypatch.setattr(update, "law_to_markdown", lambda detail: (
+        1 / 0 if detail["metadata"]["법령MST"] == "200" else original(detail)))
+    assert run("off") is None
+    assert commits(repo) == ["100"] and held(caplog) == {"001234"}
+
+
+def test_version_list_fails_only_for_the_search_window(repo, upstream, monkeypatch, caplog, run):  # noqa: F811
+    """The comparison reads a good list later, but the search window can have a newer version of the law."""
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "100")
+    original, calls = upstream._history, []
+    monkeypatch.setattr(upstream, "_history", lambda name: calls.append(name) or (original(name) if len(calls) > 1 else 1 / 0))
+    assert run() is None
+    assert commits(repo) == ["100"] and held(caplog) == {"001234"}
+    assert cache.get_detail("200") is None and cache.get_detail("300") is None
+    assert run() is None
+    assert commits(repo) == ["100", "200", "300"]
+
+
+def test_failed_search_publishes_nothing(repo, upstream, monkeypatch, run):  # noqa: F811
+    upstream.add("300", RECENT, current=True)
+    monkeypatch.setattr(update, "search_laws", lambda **kwargs: (_ for _ in ()).throw(RuntimeError("no search")))
+    with pytest.raises(RuntimeError, match="no search"):
+        run()
+    assert not (repo / "metadata.json").exists() and not (repo / "kr").exists()
+
+
+def test_dry_run_shows_the_hold(repo, upstream, caplog, run):  # noqa: F811
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "100")
+    upstream.broken.add("200")
+    assert run("off", "--dry-run") is update.IncompleteUpdate
+    assert commits(repo) == ["100"] and held(caplog) == {"001234"}
+    assert not failures.FAILED_FILE.exists() and cache.get_detail("300") is None

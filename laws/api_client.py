@@ -329,6 +329,16 @@ def get_cached_law_detail(mst_id: str | int) -> dict:
     return get_law_detail(mst_id, cache_only=True)
 
 
+def require_law_id(detail: dict) -> dict:
+    """Refuse a cached detail without a 법령ID as get_law_detail refuses a new one (#205)."""
+    if not detail["metadata"].get("법령ID", "").strip():
+        mst = detail["metadata"].get("법령MST", "")
+        if "일치하는 법령이 없습니다" in detail.get("raw_xml", b"").decode("utf-8", "replace"):
+            raise NoResultError(f"Upstream has no detail for MST {mst}")
+        raise MissingLawIdError(f"The detail of MST {mst} has no 법령ID")
+    return detail
+
+
 def get_law_detail(
     mst_id: str | int,
     *,

@@ -58,7 +58,7 @@ def _run_update(search_stub, max_pages=50, **kwargs):
 
     with (
         patch.object(update_mod, "search_laws", search_stub),
-        patch.object(update_mod, "get_law_history", return_value=[]),
+        patch.object(update_mod, "get_law_history", lambda name, **kwargs: [{"법령일련번호": name.removeprefix("법"), "공포일자": "20240101"}]),
         patch.object(update_mod, "get_law_detail", _stub_detail),
         patch.object(update_mod, "get_last_update", return_value=None),
         patch.object(update_mod, "get_processed_msts", return_value=set()),

@@ -72,6 +72,7 @@ class MissingHistoryMst:
     promulgation_number: str
     history_file: str
     detail_status: str
+    law_id: str = ""  # from a valid detail
 
 
 @dataclass(frozen=True)
@@ -391,6 +392,7 @@ def _missing_record(
         or (detail.promulgation_number if detail else ""),
         history_file=history.history_file,
         detail_status=detail_status,
+        law_id=detail.law_id if detail else "",
     )
 
 
