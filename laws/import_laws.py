@@ -19,6 +19,7 @@ import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.recovery import RecoveryPending, RecoveryStateError, defer_revision, pending, require_resolved
+from core.git_engine import require_own_repository
 from core.publication import PublicationReadError
 from . import cache
 from .api_client import get_cached_law_detail, get_law_detail, get_law_history, search_laws
@@ -1046,6 +1047,8 @@ def main():
                         help="Path to newline-delimited law name list for --search-api")
     add_rendering_argument(parser)
     args = parser.parse_args()
+    if not args.dry_run:
+        require_own_repository(KR_DIR.parent)
     pending(KR_DIR.parent)
     apply_rendering_argument(args)
 

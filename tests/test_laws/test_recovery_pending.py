@@ -115,6 +115,10 @@ def test_pending_empty_repository_does_not_write_metadata(tmp_path, monkeypatch,
     monkeypatch.setattr(sys, "argv", ["laws.import_laws", "--from-cache"] + (["--dry-run"] if state == "dry" else []))
     if state == "dry":
         import_laws.main()
+    elif state == "missing":
+        with pytest.raises(ValueError, match="not the top of its own Git repository"):
+            import_laws.main()
+        assert not repo.exists()
     else:
         with pytest.raises(recovery.RecoveryPending):
             import_laws.main()

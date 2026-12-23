@@ -23,7 +23,7 @@ from .converter import (
     plan_current_law_paths,
 )
 from .git_engine import _run_git
-from core.git_engine import historical_commit_env
+from core.git_engine import historical_commit_env, require_own_repository
 from .import_laws import build_commit_msg
 
 logger = logging.getLogger(__name__)
@@ -249,6 +249,8 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+    if not args.dry_run:
+        require_own_repository(LAW_REPO)
     # Pre-load entries before creating orphan branch
     entries = load_and_sort_entries()
     if not entries:
