@@ -188,7 +188,7 @@ compiler 빌드를 처음 인수하는 실행에서는 게시된 과거 판 전�
 
 ## 자동 첨부 준비
 
-`admrules.update --prepare-attachments`는 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 전체 증분 게시에서는 이미 게시한 과거 판을 빼고 준비합니다. 첨부의 확정된 실패는 상태를 적고 게시하며, 일시 오류와 손상된 캐시는 import와 게시를 차단합니다(루트 `README.md`의 자동 첨부 준비 절). 묶음 원문의 링크 없는 파일은 게시를 막지 않습니다. 끝날 때의 요약에 `without a link`로 따로 셉니다. 원 게시 충돌과 ID 재발급의 원천 증거 검증은 `수집실패`와 링크 없는 첨부를 계속 거부합니다. 기존 worktree 검증, fast-forward 및 `RebuildRequired`는 유지합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
+`admrules.update --prepare-attachments`는 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 전체 증분 게시에서는 이미 게시한 과거 판을 빼고 준비합니다. 첨부의 확정된 실패는 상태를 적고 게시하며, 일시 오류와 손상된 캐시는 import와 게시를 차단합니다(루트 `README.md`의 자동 첨부 준비 절). 묶음 원문의 링크 없는 파일은 게시를 막지 않습니다. 끝날 때의 요약에 `without a link`로 따로 셉니다. 현행 문서를 원천에 맞춰 정정할 때(원 게시 충돌과 ID 재발급 포함)의 원천 증거 검증은 `수집실패`와 링크 없는 첨부를 계속 거부합니다. 그래서 첨부를 켜면, 확정 실패한 첨부가 있는 현행 문서를 정정해야 하는 날에는 그 실행 전체가 `RebuildRequired`로 멈춥니다(#189). 기존 worktree 검증, fast-forward 및 `RebuildRequired`는 유지합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
 
 실패 재시도에는 `--retry-failed-attachments`를 명시합니다. 변환기와 timeout, 모의 시험 명령 및 미완료 운영 전환 절차는 루트 `README.md`의 자동 첨부 준비 절을 따릅니다.
 
