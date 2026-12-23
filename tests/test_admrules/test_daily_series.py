@@ -95,6 +95,9 @@ CASES = {
         {1: dict(a=A, b=rev(day=1, effective=4, state="past")), 2: dict(a=rev(state="hidden"), b=rev(day=1, effective=4, state="past")),
          4: dict(a=PAST, b=rev(day=1, effective=4))}, [(1, "b", True, dict(a=PATH)), (4, "", True, dict(b=PATH))]),
     "시행 전 폐지가 취소되고 빠짐": ({1: dict(a=A, r=repealed(1, effective=3)), 3: dict(a=PAST)}, [(1, "r", True, dict(a=PATH)), (3, "", True, {})]),
+    "폐지 행이 목록에서 없어짐": (
+        {1: dict(a=A, r=repealed(1, effective=3)), 2: dict(a=A, r=rev(day=1, effective=3, state="hidden", repeal=True)),
+         4: dict(a=PAST, r=rev(day=1, effective=3, state="hidden", repeal=True))}, [(1, "r", True, dict(a=PATH)), (4, "", True, {})]),
     "본문 없는 시행 전 제정": ({0: {}, 1: dict(b=rev(day=1, effective=3, state="past", body=False)), 3: dict(b=rev(day=1, effective=3, body=False))},
                      [(1, "b", True, {}), (3, "", True, dict(b=PATH))]),
     "같은 경로의 두 규칙이 돌아옴": (
@@ -128,6 +131,50 @@ CASES = {
     "아이디를 옮긴 개정": ({1: dict(a=rev("C", state="past"), b=rev("C", day=1))}, [(1, "b", True, dict(b=PATH))]),
     "옛 형식 과거 판": ({0: dict(a=PAST, b=rev())}, []),
     "폐지로 잘못 게시한 판": ({}, []),
+}
+# The details that each case requests: "2:ab" is the first run of day 2, and "2':a" is its second run.
+# A second run asks again only about a list and a detail that do not agree, a newer revision, or a missing detail.
+REQUESTS = {
+    "개정": "1:b",
+    "즉시 폐지": "1:r",
+    "시행 전 폐지": "1:r 3:r",
+    "시행 전 폐지의 시행일에 목록만 늦음": "1:r 2:ar 2':ar",
+    "시행 전 폐지와 하루 빠짐": "1:ar 2:a 3:r",
+    "시행 전 개정": "1:b 3:b",
+    "시행 전 제정": "1:b 3:b",
+    "시행 전 제정의 폐지": "1:b 2:r",
+    "이름을 바꾼 새 판": "1:b 2:c",
+    "시행 전 개정 뒤 목록에서 빠짐": "1:b 2:a 2':a 3:a 3':a 4:b",
+    "시행 전 폐지가 취소되고 빠짐": "1:r 3:ar",
+    "폐지 행이 목록에서 없어짐": "1:r 4:ar",
+    "본문 없는 시행 전 제정": "1:b 3:b",
+    "기관을 옮긴 새 판": "1:b 2:c",
+    "첨부를 바꾼 새 판": "1:b",
+    "앞 판으로 되돌아감": "1:b 3:ab 3':ab 4:ab 4':ab 5:ab 5':ab",
+    "새 판이 없어짐": "1:b 3:ab 3':ab 4:ab 4':ab 5:ab 5':ab",
+    "같은 날 같은 이름의 새 규칙": "1:ac",
+    "아이디를 옮긴 개정": "1:ab",
+    "상태 정정 뒤 시행 전 폐지": "1:a 1':a 2:ar 2':a 3:a 3':a 4:r",
+    "상태 N으로 바뀜": "1:a 1':a 2:a 2':a 3:a",
+    "아이디 정정 뒤 시행 전 개정": "1:a 2:b 4:b",
+    "아이디 변경과 되돌림": "1:a 3:a",
+    "아이디가 셋째로 바뀜": "1:a 3:a",
+    "아이디 변경 뒤 개정": "1:a 2:b",
+    "아이디 변경 뒤 폐지": "1:a 2:r",
+    "목록에서 빠진 뒤 시행 전 개정": "1:a 1':a 2:ab 2':a 3:a 3':a 4:b",
+    "같은 경로의 두 규칙이 돌아옴": "1:a 1':a 2:ac 2':a 3:ac 3':ac 4:ac",
+    "목록에서만 빠짐": "1:a 1':a",
+    "무결과로 두 번 빠짐": "1:a 1':a 2:a 3:a 3':a 4:a",
+    "상태 N으로 빠짐": "1:a 2:a",
+    "빠진 뒤 새 판": "1:a 1':a 2:b",
+    "빠진 뒤 고친 판": "1:a 1':a 2:a",
+    "돌아올 경로가 찼음": "1:a 1':a 2:ac 2':a 3:a",
+    "이름 정정": "1:a 2:b",
+    "이름 정정과 되돌림": "1:a 3:a",
+    "이름 정정 뒤 시행 전 개정": "1:a 2:b 3:c 4:b 5:c",
+    "기관 정정": "2:a",
+    "첨부 정정": "2:a",
+    "옛 형식 과거 판": "2:a",
 }
 RECEIVED = {1: ["상태 N으로 바뀜", "상태 정정 뒤 시행 전 폐지"], 2: ["기관 정정", "첨부 정정", "옛 형식 과거 판"]}  # The cache lost these details, so the update asks again.
 
@@ -268,7 +315,7 @@ def test_each_source_change_is_published_once(tmp_path, monkeypatch, caplog):
     expected.update((title, {}) for title in CASES if world.plans[title][0] == {})
     expected["옛 형식 과거 판"] = dict(b=PATH)
     originals = {key: set(value) for key, value in publication.publication_state(world.repo).originals.items()}
-    scans, read = [], publication._publications
+    scans, read, asked = [], publication._publications, {}
     monkeypatch.setattr(publication, "_publications", lambda *args: scans.append(args) or read(*args))
     for world.day in range(6):
         changes = {title: change for title, (_, items) in CASES.items() for change in items if change[0] == world.day}
@@ -301,10 +348,10 @@ def test_each_source_change_is_published_once(tmp_path, monkeypatch, caplog):
             requests = {serial: world.calls.count(serial) for serial in world.calls}
             present = {serial for _, _, serial, _ in world.revisions()}
             assert all(count == (1 if serial in present else 2) for serial, count in requests.items())
-            if turn == 2:  # Only a rule with a list and a detail that do not agree, or with a newer revision, is confirmed again.
-                unclear = {title for title, _, _, item in world.revisions() if item.state in ("stale", "hidden")} | {
-                    "앞 판으로 되돌아감", "새 판이 없어짐"}
-                assert requests.keys() & present <= {world.serials[title, key] for title in unclear for key in "abcr"}
+            for serial in requests:
+                title, key = next(name for name, value in world.serials.items() if value == serial)
+                asked.setdefault(title, {}).setdefault(str(world.day) + "'" * (turn - 1), []).append(key)
+    assert {title: " ".join(f"{run}:{''.join(sorted(keys))}" for run, keys in runs.items()) for title, runs in asked.items()} == REQUESTS
     state = publication.publication_state(world.repo).originals
     assert {key: value for key, value in state.items() if key in originals} == originals
     assert all(len(value) == 1 for key, value in state.items() if key not in originals)
