@@ -270,7 +270,13 @@ A lost body stops the update if the published document previously contained text
 The update reports the additional published-body detail checks as `snapshot_refetched`.
 The daily update tests new revisions in a detached worktree and fast-forwards only if the resulting files match the verified selection.
 For a revision without a source conflict, the update can restore the selection when its rendered bytes match an original publication and the stored snapshot.
-The candidate retains the same identity set and rejects another identity at the selected path.
+The candidate rejects another identity at the selected path. Its identity set must agree with the selection, with two exceptions for a published repeal (#181):
+
+- The repeal is not yet in force, and the selection still has the rule. The update publishes the repeal and keeps the rule in the current tree.
+- The repeal is in force, and the selection does not have the rule. The update removes the rule from the current tree.
+
+In both cases the repeal must be later than the document, and the effective date comes from its cached detail. An unknown date stops the update.
+The daily update finds a new repeal only in its issue date window (`--days`, 14 by default). After a longer interruption, use a window that contains the last successful update.
 The update reports `rebuild required` for unverified removals, changed publication bytes, or a missing stored selection.
 Validate and compare a fresh compiler output before replacing the published repository.
 Partial workflow probes cannot push and do not apply the global selection.

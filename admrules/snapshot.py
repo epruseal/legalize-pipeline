@@ -463,6 +463,27 @@ def _original_blob(repo: Path, oid: bytes) -> bytes:
     return result.stdout
 
 
+def _published_repeal_explains(identity: str, document: dict | None, selected: str | None,
+                               repeals: dict[str, str], observed_on: date) -> bool:
+    """Tell whether a published repeal is the reason that the tree and the selection differ on one rule (#181).
+
+    A repeal in force can end a rule that the tree still has. A repeal that is not yet in force can have
+    removed a rule that is still current.
+    """
+    from .import_admrules import _document_key, metadata_from_raw
+
+    if document is None:
+        document = _selected_detail(identity, selected)[1]
+    details = [metadata_from_raw(raw) for serial in repeals if (raw := cache.get_validated_detail(serial))]
+    if not details or len(details) != len(repeals):
+        return False
+    newest = max(details, key=lambda metadata: _document_key(metadata)[1])
+    effective = _source_date(newest, "시행일자")
+    return (admrule_identity(newest) == identity and is_repeal_revision(newest) and effective is not None
+            and _document_key(document)[1] < _document_key(newest)[1]
+            and (effective > observed_on if selected else effective <= observed_on))
+
+
 def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     """Project only exact original publications into the verified current tree."""
     from core.publication import publication_state
@@ -480,9 +501,13 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
             raise RebuildRequired("Administrative rule rebuild required: current selection is not stored")
     documents = list(_current_documents(repo))
     owners = {path: identity for identity, path, _ in documents}
-    if {identity for identity, _, _ in documents} != set(snapshot["rules"]):
-        raise RebuildRequired("Administrative rule rebuild required: current identity set differs")
     state = publication_state(repo)
+    revisions = {identity: fields for identity, _, fields in documents}
+    observed_on = date.fromisoformat(snapshot["observed_on"])
+    for identity in revisions.keys() ^ snapshot["rules"].keys():
+        if not _published_repeal_explains(identity, revisions.get(identity), snapshot["rules"].get(identity),
+                                          state.repeals.get(identity, {}), observed_on):
+            raise RebuildRequired(f"Administrative rule rebuild required: current identity set differs: {identity}")
     reset_path_registry()
     verified_paths = reserve_publication_paths(repo, state.originals, selection=snapshot["rules"])
     required = set(snapshot.get("required_body_ids", []))
