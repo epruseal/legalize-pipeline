@@ -6,6 +6,8 @@ import subprocess
 import pytest
 from requests.exceptions import HTTPError
 
+from tests.git_fault import new_repo
+
 
 @pytest.mark.parametrize("mode", ["fail", "dry", "filter", "older"])
 def test_attachment_preparation_precedes_publication(tmp_path, monkeypatch, sample_law_detail, mode):
@@ -217,6 +219,9 @@ def test_empty_body_in_update_quarantines_existing_markdown(tmp_path, monkeypatc
     import laws.converter as conv
     import laws.checkpoint as checkpoint_mod
     import laws.cache as law_cache
+
+    # The search for a repository starts at the law file and must not go above the folder of the test (#207).
+    new_repo(tmp_path)
 
     # Point workspace roots
     kr_dir = tmp_path / "kr"
