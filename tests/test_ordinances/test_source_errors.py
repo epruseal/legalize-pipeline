@@ -434,6 +434,8 @@ NO_RESULT_XML = "<Law>일치하는 자치법규가 없습니다.</Law>".encode()
     [response(page(), 500), response(b"", 404), response(b"", 404)],
     [response(page(), 500), NO_RESULT_XML, NO_RESULT_XML],
     [response(page(), 404), response(b"", 404)],
+    [response(page(), 429), response(b"", 404), response(b"", 404)],
+    [response(page(), 429), NO_RESULT_XML, NO_RESULT_XML],
 ])
 def test_absence_after_an_error_page_is_never_recorded(batch, monkeypatch, replies_in_run):
     run, _, _, replies, calls = batch
@@ -449,7 +451,8 @@ def test_absence_after_an_error_page_is_never_recorded(batch, monkeypatch, repli
     assert cache.get_detail("123456", historical=True) == detail(OLD)
 
 
-@pytest.mark.parametrize("first", [page(), response(page(), 500)], ids=["page_200", "page_500"])
+@pytest.mark.parametrize("first", [page(), response(page(), 500), response(page(), 429)],
+                         ids=["page_200", "page_500", "page_429"])
 @pytest.mark.parametrize("wrong", [dict(OLD, 공포일자="20260101"), dict(OLD, 제개정구분명="폐지")], ids=["day", "repeal"])
 def test_original_right_after_an_error_page_must_match_the_listing(batch, first, wrong):
     """The first fetch has no record of the revision, so only this request saw the error page."""
@@ -526,8 +529,11 @@ def test_unresolved_record_wins_over_an_old_absence_record(batch):
 
 
 @pytest.mark.parametrize("gone", [response(b"", 404), NO_RESULT_XML, response(b"", 500), b"<broken",
+                                  b'<?xml version="1.0" encoding="x-invalid"?><LawService/>',
+                                  b'<?xml version="1.0" encoding="x-invalid"?><html/>',
                                   [page("345678"), detail(entry("345678", "30"), "")]],
-                         ids=["404", "no_result", "500", "malformed", "page_then_empty"])
+                         ids=["404", "no_result", "500", "malformed", "unknown_encoding", "unknown_encoding_html",
+                              "page_then_empty"])
 def test_bad_first_control_does_not_block_the_next_one(batch, gone):
     run, history, _, replies, calls = batch
     history.insert(0, entry("345678", "30"))
@@ -536,6 +542,22 @@ def test_bad_first_control_does_not_block_the_next_one(batch, gone):
     run()
     assert "345678" in calls and "234567" in calls
     assert set(cache.load_unresolved()) == {"123456"} and not cache.load_no_result_serials()
+
+
+@pytest.mark.parametrize("body", [
+    "<LawService><result>실패 synthetic-secret</result><msg>/lawService.do?OC=synthetic-secret</msg></LawService>",
+    detail(entry("345678", "/lawService.do?OC=synthetic-secret")).decode(),
+    detail(entry("/lawService.do?OC=synthetic-secret", "30")).decode(),
+], ids=["failure", "id", "serial"])
+def test_source_text_with_the_key_is_not_logged(batch, monkeypatch, caplog, body):
+    run, history, _, replies, _ = batch
+    monkeypatch.setattr(api_client, "LAW_API_KEY", "synthetic-secret")
+    history.insert(0, entry("345678", "30"))
+    cache.put_detail("345678", detail(history[0]), historical=True)
+    replies["345678"] = body.encode()
+    run()
+    assert "Cannot use ordinance MST=345678 as a control" in caplog.text
+    assert "OC=***" in caplog.text and "synthetic-secret" not in caplog.text
 
 
 def test_quota_stop_during_a_control_is_not_a_bad_control(batch, monkeypatch):
