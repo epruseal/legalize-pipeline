@@ -340,6 +340,21 @@ def test_retry_makes_the_document_a_target_again(env, command, capsys):
     assert env.done() == {"501", "601"}
 
 
+def test_new_ledger_finds_the_other_documents_of_an_interrupted_retry(env, capsys):
+    """The README tells the operator to make a new ledger after an interrupted retry."""
+    env.put("701", ["11"])
+    env.store.fetch_failed("11")
+    assert env.run("--all") == 0
+    assert env.module.main(["fetch", "--id", "501", "--retry-failed"]) == 0  # not converted yet
+    env.put("501", [])  # The correction removes the shared attachment.
+    assert env.run() == 0
+    assert env.converted == [] and listed(env, capsys) == []  # the known limit
+    assert env.run("--all") == 0
+    assert listed(env, capsys) == ["701"]
+    assert env.run() == 0
+    assert env.converted == ["11"] and listed(env, capsys) == []
+
+
 def test_command_is_only_for_the_daily_corpora():
     from ordinances import attachments as ordinances
     with pytest.raises(SystemExit):
