@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 
 from core.attachments import MAX_NO_RESPONSE, AttachmentCacheError, AttachmentPending, Fetcher, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
-from .api_client import NoResultError, get_law_detail, get_law_history, search_laws
+from .api_client import MissingLawIdError, NoResultError, get_law_detail, get_law_history, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
 from . import current_list, detail_failure_allowlist
 from .checkpoint import get_last_update, get_processed_msts, mark_processed, set_last_update
@@ -511,6 +511,8 @@ def update(
                 failures.append(Failure(law, law_id, f"MST {mst} failed: {e}"))
                 if comparison:
                     comparison.reasons.setdefault(mst, failures[-1].reason)
+                if isinstance(e, MissingLawIdError):
+                    discovered.discard(mst)  # An answer without a 법령ID keeps the exit code of 0 (#205).
             if dry_run:
                 logger.warning("Dry-run update failed for MST %s", mst)
                 continue
@@ -536,7 +538,8 @@ def update(
 
     if comparison and not dry_run:
         current_list.report_unpublished(comparison)
-    # The other failures keep the exit code of 0. To fail on all of them, use `errors or failures or held` (#215).
+    # The other failures keep the exit code of 0. To fail on all of them, use `errors or failures or held`
+    # and remove the `discard` above (#215).
     lost = [failure.row["법령일련번호"] for failure in failures if failure.row.get("법령일련번호") in discovered]
     if lost:
         logger.error("Unpublished versions without a detail: MST %s", ", ".join(lost))

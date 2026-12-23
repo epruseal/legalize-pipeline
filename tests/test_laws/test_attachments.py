@@ -199,7 +199,7 @@ def test_damaged_cache_stops_update(tmp_path, monkeypatch, attachment_store, no_
     monkeypatch.setattr(update_mod, "KR_DIR", kr_dir)
     monkeypatch.setattr(update_mod, "LAW_API_KEY", "test-key")
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / ".cache")
-    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [])
+    monkeypatch.setattr(update_mod, "get_law_history", lambda name, refresh=False: [{"법령일련번호": "31", "공포일자": "20240101"}])
     monkeypatch.setattr(update_mod, "search_laws", lambda **kw: {
         "laws": [{"법령일련번호": "31", "법령명한글": "손상법", "공포일자": "20240101",
                   "제개정구분명": "일부개정", "공포번호": "1"}], "totalCnt": 1})

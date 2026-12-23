@@ -61,11 +61,12 @@ def test_unavailable_version_holds_only_its_law(repo, upstream, caplog, run, com
         upstream.answers["200"] = NO_LAW
     damaged = current_list.CurrentListError if compare == "damaged" else None
     for _ in range(2):
-        assert run(compare) is (damaged or update.IncompleteUpdate)
+        # A notice without a 법령ID keeps the exit code of 0 (#205).
+        assert run(compare) is (damaged or (update.IncompleteUpdate if fault == "request" else None))
         assert commits(repo) == first + ["700"]
         assert set(json.loads((repo / "metadata.json").read_text())) == {*filter(None, [old]), "700"}
         assert held(caplog) == {"001234"} and "MST=300 law_id=001234 (민법)" in caplog.text
-        assert "Unpublished versions without a detail: MST 200" in caplog.text
+        assert ("Unpublished versions without a detail: MST 200" in caplog.text) == (fault == "request")
         assert cache.get_detail("300") is None
     upstream.broken.clear(), upstream.answers.clear()
     assert run(compare) is damaged

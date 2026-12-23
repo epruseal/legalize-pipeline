@@ -360,8 +360,7 @@ def test_answer_without_a_law_is_requested_again(repo, upstream, monkeypatch, pr
     upstream.add("700", RECENT, name="새법", identity="009999", current=True)
     upstream.answers["200"] = NO_LAW
     publish(repo, upstream, "100")
-    with pytest.raises(update_mod.IncompleteUpdate):
-        run(**options)
+    assert run(**options) == 1
     assert commits(repo) == ["100", "700"] and cache.get_detail("200") is None
     upstream.answers.clear()
     assert run(**options) == 2
