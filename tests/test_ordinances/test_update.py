@@ -34,6 +34,7 @@ def test_preparation_excludes_deferred_and_no_result(tmp_path, monkeypatch, fail
         events.append(("prepare", ids))
         if fail:
             raise AttachmentCacheError("failed")
+        return {}
 
     monkeypatch.setattr(update, "prepare_attachments", prepare)
     monkeypatch.setattr(update, "import_from_cache", lambda *args, **kwargs: events.append(("import", kwargs["serials"])) or {"errors": 0})
@@ -490,7 +491,7 @@ def test_update_excludes_listed_missing_details_before_preparation(listed_update
 
     repo, _, calls = listed_update
     prepared = []
-    monkeypatch.setattr(update, "prepare_attachments", lambda corpus, ids, options: prepared.extend(ids))
+    monkeypatch.setattr(update, "prepare_attachments", lambda corpus, ids, options: prepared.extend(ids) or {})
     stats = update.run(repo=repo, commit=commit, attachment_preparation=PreparationOptions())
     assert calls == prepared == []
     assert stats["errors"] == stats["fetch_errors"] == stats["skipped"] == 0

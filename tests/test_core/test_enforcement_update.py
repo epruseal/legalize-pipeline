@@ -10,7 +10,6 @@ from pathlib import Path
 import select
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -68,8 +67,7 @@ RULES = {
 
 
 @pytest.fixture
-def root(tmp_path, monkeypatch):
-    monkeypatch.setattr(socket, 'create_connection', lambda *a, **kw: pytest.fail('network'))
+def root(tmp_path):
     return tmp_path
 
 

@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
-from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, prepare_attachments
+from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from core.git_engine import require_own_repository
 from core.github_actions import report_partial_fetch
@@ -289,7 +289,7 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         # A published past revision is not rendered again.
         selected = [serial for serial in import_serials if unpublished is None or serial in unpublished]
         selected = list(dict.fromkeys(selected + (list(selection["rules"].values()) if full_run else [])))
-        prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
+        attachment_failures = prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
         if run is not None:
             run.forget_rendering()
     if full_run and commit:
@@ -315,6 +315,8 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
     if recovery_count:
         stats["recovery_pending"] = recovery_count
     logger.info("admrule update done: %s", stats)
+    if attachment_preparation is not None:
+        log_attachment_failures(ATTACHMENT_CORPUS, attachment_failures)
     return stats
 
 

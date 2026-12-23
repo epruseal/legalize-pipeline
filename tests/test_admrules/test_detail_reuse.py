@@ -139,7 +139,7 @@ def test_attachment_preparation_renders_again(settled, monkeypatch):
 def test_update_forgets_the_rendering_after_the_preparation(settled, monkeypatch):
     calls = []
     monkeypatch.setattr(update, "configure_preparation_rendering", lambda: None)
-    monkeypatch.setattr(update, "prepare_attachments", lambda *args: calls.append("prepare"))
+    monkeypatch.setattr(update, "prepare_attachments", lambda *args: calls.append("prepare") or Counter())
     monkeypatch.setattr(source_run.SourceRun, "forget_rendering", lambda self: calls.append("forget"))
     update.run(repo=settled.repo, commit=True, attachment_preparation=object())
     assert calls == ["prepare", "forget"]
