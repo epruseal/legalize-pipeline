@@ -1,5 +1,4 @@
 import json
-from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -27,7 +26,7 @@ def test_limits(tmp_path, monkeypatch, ledger, wire, left, amount, retry, ids, c
     cache.put_detail('3', detail('3'))
     calls, replies = wire
     replies.extend(([429] if retry else []) + [detail('1'),detail('2')])
-    collected = source_run.SourceRun(SimpleNamespace(originals={}, records={}, repeals={}))
+    collected = source_run.SourceRun(None)
     token = source_run.active.set(collected)
     failure = None
     try:

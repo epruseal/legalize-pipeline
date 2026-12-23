@@ -131,24 +131,10 @@ def verify_attachments(raw: bytes, content: bytes) -> list:
 class SourceRun:
     def __init__(self, state, repo: Path | None = None):
         from .identity_reissue import find_reissued
-        from .same_edition import read_edition
 
-        self.originals = {key: frozenset(values) for key, values in state.originals.items() if len(values) > 1}
-        evidence = revision_evidence(state)
         # Serials with a reissued rule ID (#116). Keep only this summary, not the publication state.
-        self.reissued = {} if repo is None else find_reissued(repo, state, evidence)
-        self.targets = {}
+        self.reissued = {} if repo is None else find_reissued(repo, state, revision_evidence(state))
         self.restart()
-        for (identity, serial), entries in list(self.originals.items()):
-            if serial in self.reissued:
-                continue
-            if (not serial.isascii() or not serial.isdecimal()
-                    or evidence.get(serial) != {('admrules', identity)}):
-                raise RebuildRequired(f'Ambiguous source identity or kind: {identity}/{serial}')
-            if repo is None or read_edition(repo, entries) is None:
-                self.targets[serial] = identity
-            else:  # Later checks compare the cached detail with the publications of this edition (#117).
-                del self.originals[identity, serial]
 
     def restart(self) -> None:
         """Start one collection without the responses and the decisions of an earlier one."""
@@ -157,8 +143,10 @@ class SourceRun:
         self.observed = {}
         self.decisions = {}
         self.missing = set()
-        # The rule ID by serial. A reissued serial has None until capture() sets the source ID.
-        self.targets.update(dict.fromkeys(self.reissued))
+        # The selected revisions that this run corrects: the rule ID by serial, and the originals by key.
+        # A reissued serial has None until capture() sets the source ID.
+        self.targets = {}
+        self.originals = {}
 
     def capture(self, serial: str, raw: bytes) -> None:
         """Keep one response of this run. The active cache gets it when the run publishes."""
@@ -169,11 +157,9 @@ class SourceRun:
         self.directory.mkdir(parents=True, exist_ok=True)
         atomic_write_bytes(self.directory / f'{serial}.xml', raw)
         self.observed[serial] = (digest(raw), datetime.now(timezone.utc).isoformat())
-        if serial in self.targets:
-            self.verify_target(serial)
 
     def verify_target(self, serial: str) -> None:
-        """Reject a response that cannot settle its publications."""
+        """Reject a response that cannot correct a current document."""
         from .import_admrules import metadata_from_raw
 
         raw, identity = self.read(serial), self.targets[serial]
@@ -195,16 +181,48 @@ class SourceRun:
             raise RebuildRequired(f'Changed source XML: {serial}')
         return raw
 
-    def collect(self) -> None:
-        from .api_client import get_admrule_detail
+    def select_corrections(self, repo: Path, snapshot: dict) -> None:
+        """Find each published current revision that differs from its originals and from its current document.
 
-        missing = sorted(self.targets.keys() - self.observed.keys())
-        if missing:
-            check_budget(len(missing))
-        for serial in missing:
-            get_admrule_detail(serial, refresh=True)
-            if serial not in self.observed:
-                raise RebuildRequired(f'No live response for {serial}')
+        The response of this run corrects the current document. History does not change.
+        """
+        from core.publication import publication_state, read_blob
+        from .api_client import SourceChanged, get_admrule_detail
+        from .identity_reissue import edition
+        from .import_admrules import _current_documents
+
+        state = publication_state(repo)
+        evidence = revision_evidence(state)
+        documents = {identity: path for identity, path, _ in _current_documents(repo)}
+        for identity, serial in snapshot["rules"].items():
+            if serial not in evidence:
+                continue
+            content = xml_to_markdown(cache.get_validated_detail(serial)).encode()
+            if identity in documents and (repo / documents[identity]).read_bytes() == content:
+                continue
+            entries = state.originals.get((identity, serial))
+            if entries and len({path for path, _ in entries}) == 1 and content in [read_blob(repo, oid) for _, oid in entries]:
+                continue
+            published = {key: value for key, value in state.originals.items() if key[1] == serial}
+            if serial in self.reissued:
+                self.targets[serial] = None
+                self.originals.update((key, frozenset(value)) for key, value in published.items())
+                continue
+            if len(published) > 1:
+                raise RebuildRequired(f"Ambiguous source identity: {identity}/{serial}")
+            if not entries:
+                # The source changed only the rule ID (#123). Correct the document, and do not publish it again.
+                entries = next(iter(published.values()), set())
+                if edition(content) is None or {edition(read_blob(repo, oid)) for _, oid in entries} != {edition(content)}:
+                    raise RebuildRequired(f"Administrative rule rebuild required: published serial identity changed: {identity}/{serial}")
+            self.originals[identity, serial] = frozenset(entries)
+            self.targets[serial] = identity
+            logging.getLogger(__name__).warning("Correct the current document of admrule %s/%s from the source", identity, serial)
+        for serial in self.targets:
+            cached = cache.get_validated_detail(serial)
+            if get_admrule_detail(serial, refresh=True) != cached:
+                raise SourceChanged(f"Current admrule detail changed after the selection: {serial}")
+            self.verify_target(serial)
 
     def log_revised_history(self, repo: Path, selection: dict) -> None:
         """Name the published past revisions that this run received again with another body."""
@@ -220,22 +238,21 @@ class SourceRun:
             logging.getLogger(__name__).warning("The source changed published past revisions; the history stays: count=%s serials=%s",
                                                 len(changed), ",".join(changed[:50]))
 
-    def decide(self, repo=None, selection=None) -> None:
+    def decide(self, repo: Path, selection: dict) -> None:
+        """Set the path of each correction and keep its receipt."""
         from .import_admrules import _current_documents, metadata_from_raw
         from core.publication import publication_state
 
         registry = {}
-        if self.targets and repo is not None:
+        if self.targets:
             registry.update((path, identity) for identity, path, _ in _current_documents(repo))
             originals = publication_state(repo).originals
-            for identity, serial in selection.items():
-                entries = originals.get((identity, serial), set())
-                if entries and (identity, serial) not in self.originals:
-                    registry[next(iter(entries))[0].decode()] = identity
+            for key in selection.items():  # A selection can return to an earlier original path.
+                if key not in self.originals and originals.get(key):
+                    registry.setdefault(next(iter(originals[key]))[0].decode(), key[0])
         for serial, identity in sorted(self.targets.items()):
             raw = self.read(serial)
-            selected = selection is not None and selection.get(identity) == serial
-            path = get_admrule_path(metadata_from_raw(raw), registry=registry if selected else {})
+            path = get_admrule_path(metadata_from_raw(raw), registry=registry)
             content = xml_to_markdown(raw).encode()
             hashes = verify_attachments(raw, content)
             xml_hash, observed_at = self.observed[serial]
@@ -295,7 +312,7 @@ class SourceRun:
 def canonical_identity(serial: str) -> str | None:
     """Return the rule ID that this run's source detail gave to a reissued serial."""
     run = active.get()
-    return run.targets[serial] if run is not None and serial in run.reissued else None
+    return run.targets.get(serial) if run is not None and serial in run.reissued else None
 
 
 def resolved_path(key, entries, content: bytes | None = None) -> str | None:

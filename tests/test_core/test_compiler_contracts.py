@@ -135,7 +135,7 @@ def test_same_serial_repeal_cannot_delete_published_body(tmp_path, monkeypatch):
     assert {str(p.relative_to(repo)): p.read_bytes() for p in repo.rglob('본문.md')} == before
 
 
-def test_unchanged_selection_checks_original_without_import(tmp_path, monkeypatch):
+def test_corrected_document_stays_without_import(tmp_path, monkeypatch):
     from admrules import cache, snapshot, update
     from admrules.converter import xml_to_markdown
     raw = rule_xml()
@@ -153,8 +153,9 @@ def test_unchanged_selection_checks_original_without_import(tmp_path, monkeypatc
     assert snapshot._snapshot_changes(repo, current) == ([], {})
     head = git(repo, 'rev-parse', 'HEAD')
     body = path.read_bytes()
-    with pytest.raises(snapshot.RebuildRequired, match='original publication'):
-        update._publish_incremental(repo, [], current)
+    # The document equals the selection, so an unmarked correction does not need an original (#180).
+    stats = update._publish_incremental(repo, [], current)
+    assert stats['errors'] == stats['committed'] == stats['snapshot_committed'] == 0
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert path.read_bytes() == body
     assert not git(repo, 'status', '--porcelain')
@@ -432,12 +433,12 @@ def test_legacy_missing_id_keeps_verified_serial_fallback(tmp_path, monkeypatch,
         def snapshot(self):
             return 1, 0, 0
     monkeypatch.setattr(update, 'fetch_details', lambda *a, **kw: Counter())
-    monkeypatch.setattr(api_client, 'get_admrule_detail', lambda serial, **kw: cache.get_validated_detail(serial))
+    monkeypatch.setattr(api_client, '_request', lambda url, params: SimpleNamespace(content=cache.get_detail(params['ID'])))
     head = git(repo, 'rev-parse', 'HEAD')
     body = next(repo.rglob('본문.md')).read_bytes()
     if changed:
         cache.put_detail('123', raw.replace('제1조 목적'.encode(), '제1조 수정'.encode()))
-        with pytest.raises(snapshot.RebuildRequired):
+        with pytest.raises(snapshot.RebuildRequired, match='Invalid source detail'):
             update.run(repo=repo, commit=True)
     else:
         assert snapshot._snapshot_changes(repo, current) == ([], {})
@@ -448,7 +449,7 @@ def test_legacy_missing_id_keeps_verified_serial_fallback(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize('form', ['legacy', 'unmarked'])
-def test_legacy_message_publication_counts_as_original(tmp_path, monkeypatch, form):
+def test_legacy_or_unmarked_publication_is_not_published_again(tmp_path, monkeypatch, form):
     """A pre-1c6ae30 message has no identity line. The body identity completes it (#50)."""
     from admrules import api_client, cache, snapshot, update
     from admrules.import_admrules import import_from_cache
@@ -475,12 +476,8 @@ def test_legacy_message_publication_counts_as_original(tmp_path, monkeypatch, fo
     monkeypatch.setattr(api_client, 'get_admrule_detail', lambda serial, **kw: cache.get_validated_detail(serial))
     head = git(repo, 'rev-parse', 'HEAD')
     body = next(repo.rglob('본문.md')).read_bytes()
-    if form == 'legacy':
-        result = update.run(repo=repo, commit=True)
-        assert result['committed'] == result['errors'] == result['snapshot_committed'] == 0
-    else:
-        with pytest.raises(snapshot.RebuildRequired):
-            update.run(repo=repo, commit=True)
+    result = update.run(repo=repo, commit=True)
+    assert result['committed'] == result['errors'] == result['snapshot_committed'] == 0
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert next(repo.rglob('본문.md')).read_bytes() == body
 

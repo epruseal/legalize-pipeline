@@ -49,9 +49,6 @@ def _require_published_details(cache, evidence) -> set[str]:
         return set()
     absent = set(evidence) - set(cache.list_cached_serials())
     exempt = absent & absent_published_details.SOURCE_ABSENT_PUBLISHED_SERIALS
-    run = source_run.active.get()
-    if run:
-        exempt -= run.targets.keys()
     if exempt:
         logger.warning("published admrule details absent from the source and the cache are exempt; count=%s", len(exempt))
     absent = sorted(absent - exempt)
@@ -169,9 +166,9 @@ def run(
 @retry_source_change
 def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial, first_handoff, *,
              _recheck=None):
-    active_run = source_run.active.get()
-    if active_run is not None:
-        active_run.restart()  # A retry must not mix the responses of two source versions.
+    run = source_run.active.get()
+    if run is not None:
+        run.restart()  # A retry must not mix the responses of two source versions.
     date_range = _date_range(days)
     logger.info("searching administrative rules in date range %s", date_range)
     entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit, date_range=date_range)
@@ -200,8 +197,6 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         # Recover absent published details before the snapshot rechecks earlier selections.
         from core.publication import publication_state, revision_evidence
         from . import cache
-        run = source_run.active.get()
-        run.collect()
         _require_published_details(cache, revision_evidence(publication_state(repo)))
     if full_run:
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
@@ -214,6 +209,7 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
     if full_run and commit:
         run.log_revised_history(repo, selection["rules"])
+        run.select_corrections(repo, selection)
         run.decide(repo, selection["rules"])
         import_stats = _publish_incremental(repo, import_serials, selection, expected=initial,
                                             compiler_mode=compiler_manifest is not None, first_handoff=first_handoff)

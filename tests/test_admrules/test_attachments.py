@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -158,17 +159,19 @@ def test_snapshot_same_mode_does_not_refetch(published):
     assert subprocess.check_output(["git", "-C", str(published.repo), "rev-parse", "HEAD"]) == head
 
 
-def test_snapshot_mode_switch_requires_rebuild(published):
-    with pytest.raises(snapshot.RebuildRequired, match="rebuild required"):
-        update.run(repo=published.repo, commit=True, workers=1)
-    assert len(published.calls) == 1
-
-
-def test_snapshot_state_change_after_publication_requires_rebuild(published):
-    published.store.convert_failed("77", "timeout")
-    with attachments.configured(published.store.root), pytest.raises(snapshot.RebuildRequired):
-        update.run(repo=published.repo, commit=True, workers=1)
-    assert len(published.calls) == 1
+@pytest.mark.parametrize("change", ["mode", "state"])
+def test_attachment_change_after_publication_corrects_the_current_document(published, change):
+    """Another rendering mode or attachment state changes only the current tree (#180)."""
+    if change == "state":
+        published.store.convert_failed("77", "timeout")
+    root = published.store.root if change == "state" else None
+    for corrected in (1, 0):
+        with attachments.configured(root) if root else nullcontext():
+            result = update.run(repo=published.repo, commit=True, workers=1)
+            body = next(published.repo.rglob("본문.md")).read_text(encoding="utf-8")
+            assert body == xml_to_markdown(XML.encode())
+        assert (result["committed"], result["snapshot_committed"]) == (0, corrected)
+        assert "수수료 표" not in body and len(published.calls) == 1
 
 
 @pytest.mark.parametrize("flag,refetched", [(["--attachments"], 0), ([], 1)])

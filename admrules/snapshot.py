@@ -47,6 +47,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     previous = load_current_snapshot()
     rules = {}
     selected_dates = {}
+    changed_metadata = set()
     seen = set()
     excluded = []
     conflicts = []
@@ -98,6 +99,9 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             metadata = metadata_from_raw(raw)
             if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
                 raise SourceChanged(f"Current admrule identity mismatch: {identity}/{serial}")
+        if any(entry.get(key) and str(entry[key]).strip() != metadata[key].strip()
+               for key in ("행정규칙명", "발령번호", "발령일자", "시행일자")):
+            changed_metadata.add(identity)
         rules[identity] = serial
         selected_dates[identity] = _source_date(metadata, "발령일자")
 
@@ -237,7 +241,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     refreshed = 0
     if repo is not None:
         checked = later.keys() | {entry["id"] for entry in supplemental}
-        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, checked)
+        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, checked, changed_metadata)
     for identity, serial in rules.items():
         raw, metadata = _selected_detail(identity, serial)
         if metadata.get("현행여부") == "N":
@@ -345,7 +349,7 @@ def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], s
 
 
 def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], required: set[str],
-                             workers: int, checked: Set[str]) -> int:
+                             workers: int, checked: Set[str], changed_metadata: Set[str]) -> int:
     from .api_client import get_admrule_detail
     from .validate import _frontmatter_and_body
 
@@ -359,7 +363,7 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
                 raise RuntimeError(f"Invalid published admrule: {identity}")
             if metadata.get("본문출처") in {"api-text", "parsed-from-hwp", "attachment-only"}:
                 required.add(identity)
-        if identity not in checked and previous != xml_to_markdown(raw):
+        if identity not in checked and (identity in changed_metadata or previous != xml_to_markdown(raw)):
             changed.append((identity, serial))
 
     def refresh(item):
@@ -490,7 +494,6 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     """Project only exact original publications into the verified current tree."""
     from core.publication import publication_state
     from .import_admrules import _current_documents, reserve_publication_paths, publication_path
-    from .same_edition import read_edition
 
     removals, writes = _snapshot_changes(repo, snapshot)
     if removals or writes:
@@ -506,6 +509,8 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     state = publication_state(repo)
     revisions = {identity: fields for identity, _, fields in documents}
     observed_on = date.fromisoformat(snapshot["observed_on"])
+    from .source_run import active, resolved_path
+    run = active.get()
     for identity in revisions.keys() ^ snapshot["rules"].keys():
         if not _published_repeal_explains(identity, revisions.get(identity), snapshot["rules"].get(identity),
                                           state.repeals.get(identity, {}), observed_on):
@@ -520,25 +525,19 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
         path = publication_path(metadata, verified_paths)
         content = xml_to_markdown(raw).encode("utf-8")
         destinations[identity] = path
-        originals = state.originals.get((identity, serial), set())
-        from .source_run import resolved_path
+        originals = state.originals.get((identity, serial)) or (run.originals.get((identity, serial)) if run else None) or set()
         source_path = resolved_path((identity, serial), originals, content)
         if source_path is not None:
             if source_path != path:
                 raise RebuildRequired("Administrative rule source path changed")
             verified[path] = hashlib.sha256(content).digest()
             continue
-        blobs = {blob for _, blob in originals}
-        if len(blobs) > 1:
-            # More than one publication of one edition is not ambiguous (#117).
-            bodies = read_edition(repo, originals)
-        elif blobs:
-            bodies = [_original_blob(repo, next(iter(blobs)))]
-        else:
-            bodies = None
-        if bodies is None:
-            raise RebuildRequired("Administrative rule rebuild required: original publication is ambiguous or absent")
-        if content not in bodies or not any(old_path.decode() == path for old_path, _ in originals):
+        if (repo / path).exists() and owners.get(path) == identity and (repo / path).read_bytes() == content:
+            verified[path] = hashlib.sha256(content).digest()  # An earlier run published or corrected this document.
+            continue
+        if not originals:
+            raise RebuildRequired("Administrative rule rebuild required: original publication is absent")
+        if content not in [_original_blob(repo, blob) for _, blob in originals]:
             raise RebuildRequired("Administrative rule rebuild required: selected body differs from its original publication")
         # Keep a digest per selected body, not the body. The selection holds every current rule.
         verified[path] = hashlib.sha256(content).digest()
@@ -560,33 +559,49 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     return stats
 
 
-def reconcile_current_snapshot(repo: Path, *, commit: bool = False, snapshot: dict | None = None,
-                               changes: tuple[list[str], dict[str, str]] | None = None) -> dict[str, int]:
-    """Materialize the verified current tree during a full rebuild."""
-    from core.config import BOT_AUTHOR
-    from core.git_engine import _LITERAL_PATHS, historical_commit_env
-
-    snapshot = load_current_snapshot() if snapshot is None else snapshot
-    stats = {"snapshot_written": 0, "snapshot_deleted": 0, "snapshot_committed": 0}
-    if snapshot is None:
-        return stats
-    removals, writes = _snapshot_changes(repo, snapshot) if changes is None else changes
+def _write_current_tree(repo: Path, removals: list[str], writes: dict[str, str]) -> None:
     for path in removals:
         (repo / path).unlink()
     for path, markdown in writes.items():
         target = repo / path
         target.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(target, markdown)
+
+
+def commit_current_tree(repo: Path, removals: list[str], writes: dict[str, str], observed_on: str) -> bool:
+    """Change the current tree in one commit without a revision marker. It is not a publication or a repeal."""
+    from core.config import BOT_AUTHOR
+    from core.git_engine import _LITERAL_PATHS, historical_commit_env
+    from core.publication import remember_commit, source_tip
+
+    paths = sorted(set(removals) | writes.keys())
+    if not paths:
+        return False
+    _write_current_tree(repo, removals, writes)
+    previous = source_tip(repo)
+    pathspec = b"".join(os.fsencode(path) + b"\0" for path in paths)
+    git = ["git", "-C", str(repo)]
+    options = ["--pathspec-from-file=-", "--pathspec-file-nul"]
+    subprocess.run([*git, "add", "-A", *options], input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS})
+    env = historical_commit_env(observed_on, author=BOT_AUTHOR)
+    subprocess.run([*git, "commit", "-q", "--only", "-m", "build(admrules): 현행 트리 생성", *options],
+                   input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS, **env})
+    remember_commit(repo, previous, paths)  # Without this, the next check reads the complete history again.
+    return True
+
+
+def reconcile_current_snapshot(repo: Path, *, commit: bool = False, snapshot: dict | None = None,
+                               changes: tuple[list[str], dict[str, str]] | None = None) -> dict[str, int]:
+    """Materialize the verified current tree."""
+    snapshot = load_current_snapshot() if snapshot is None else snapshot
+    stats = {"snapshot_written": 0, "snapshot_deleted": 0, "snapshot_committed": 0}
+    if snapshot is None:
+        return stats
+    removals, writes = _snapshot_changes(repo, snapshot) if changes is None else changes
     stats["snapshot_written"] = len(writes)
     stats["snapshot_deleted"] = len(removals)
-    if commit and (removals or writes):
-        paths = sorted(set(removals) | writes.keys())
-        pathspec = b"".join(os.fsencode(path) + b"\0" for path in paths)
-        git = ["git", "-C", str(repo)]
-        options = ["--pathspec-from-file=-", "--pathspec-file-nul"]
-        subprocess.run([*git, "add", "-A", *options], input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS})
-        env = historical_commit_env(snapshot["observed_on"], author=BOT_AUTHOR)
-        subprocess.run([*git, "commit", "--only", "-m", "build(admrules): 현행 트리 생성", *options],
-                       input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS, **env})
-        stats["snapshot_committed"] = 1
+    if commit:
+        stats["snapshot_committed"] = int(commit_current_tree(repo, removals, writes, snapshot["observed_on"]))
+    else:
+        _write_current_tree(repo, removals, writes)
     return stats

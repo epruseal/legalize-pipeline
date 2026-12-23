@@ -52,8 +52,17 @@ def conflict(tmp_path, monkeypatch):
     return case
 
 
+def correction(case, response):
+    """Return a run that corrects the current document of the fixture with ``response``."""
+    run = source_run.SourceRun(publication.publication_state(case.repo))
+    run.capture('1', response)
+    run.targets['1'] = '123'
+    return run
+
+
 @pytest.mark.parametrize('choice', ['first', 'second', 'response'])
-def test_refresh_after_restart(conflict, choice):
+def test_correction_stays_after_restart(conflict, choice):
+    """The source corrects the current document once. The next run does not request or change it again."""
     case = conflict
     case.response = getattr(case, choice)
     initial = git(case.repo, 'rev-parse', 'HEAD')
@@ -67,10 +76,10 @@ def test_refresh_after_restart(conflict, choice):
     publication._SESSION_RECORDS.clear()
     assert len(publication.publication_state(case.repo).originals['123', '1']) == 2
     assert update.run(repo=case.repo, commit=True)['snapshot_committed'] == 0
-    assert case.calls == ['1', '1'] and quota_budget.used_today() == 2
+    assert case.calls == ['1'] and quota_budget.used_today() == 1
     assert git(case.repo, 'rev-parse', 'HEAD') == head
     assert source_run.active.get() is None
-    assert len(list((cache.CACHE_DIR / 'source-evidence').glob('*/1.json'))) == 2
+    assert len(list((cache.CACHE_DIR / 'source-evidence').glob('*/1.json'))) == (choice != 'second')
 
 
 @pytest.mark.parametrize('bad', [detail('2'), detail('1').replace(b'123', b'456'), b'<Law/>',
@@ -82,17 +91,29 @@ def test_wrong_source_preserves_history_and_cache(conflict, bad):
         update.run(repo=conflict.repo, commit=True)
     assert cache.get_detail('1') == conflict.first
     assert git(conflict.repo, 'rev-parse', 'HEAD') == head
-    assert conflict.calls == ['1']
+    assert set(conflict.calls) == {'1'}
 
 
-def test_nonselected_revision_has_receipt_not_commit(conflict):
+@pytest.mark.parametrize('received', [False, True])
+def test_past_revision_does_not_stop_the_update(conflict, caplog, received):
+    """History keeps a published past revision. Only the log names a response that differs from it (#180)."""
     conflict.current = '2'
     cache.put_detail('2', detail('2', issue='20240201', name='둘째 규정'))
     import_from_cache(conflict.repo, serials=['2'], commit=True)
     conflict.response = detail('1', name='옛 규정', status='N')
+    if received:
+        (cache.CACHE_DIR / '1.xml').unlink()  # The update requests an absent published detail (#29).
     head = git(conflict.repo, 'rev-parse', 'HEAD')
     assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
     assert git(conflict.repo, 'rev-parse', 'HEAD') == head
+    assert conflict.calls == ['1'] * received
+    assert cache.get_detail('1') == (conflict.response if received else conflict.first)
+    assert ('changed published past revisions; the history stays: count=1 serials=1' in caplog.text) == received
+    assert not list((cache.CACHE_DIR / 'source-evidence').glob('*/1.*'))
+
+
+def test_receipt_rejects_changed_evidence(conflict):
+    assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
     receipt = next((cache.CACHE_DIR / 'source-evidence').glob('*/1.json'))
     expected = source_run.digest(receipt.read_bytes())
     assert source_run.replay(receipt.parent, '1', expected)[0] == conflict.response
@@ -108,7 +129,7 @@ def test_exemption_cannot_replace_source(conflict, monkeypatch):
     conflict.response = b'<Law/>'
     with pytest.raises(RuntimeError):
         update.run(repo=conflict.repo, commit=True)
-    assert conflict.calls == ['1'] and not (cache.CACHE_DIR / '1.xml').exists()
+    assert not (cache.CACHE_DIR / '1.xml').exists()
 
 
 def test_last_attempt_is_shared(conflict, monkeypatch):
@@ -140,15 +161,12 @@ def test_detail_worker_charges_once_and_reuses_live_response(conflict):
 
 
 def test_refuse_mixed_runs_or_changed_bytes(conflict):
-    state = publication.publication_state(conflict.repo)
-    first = source_run.SourceRun(state)
-    first.capture('1', conflict.first)
+    first = correction(conflict, conflict.first)
     with pytest.raises(RebuildRequired, match='Conflicting'):
         first.capture('1', conflict.second)
-    first.decide()
-    other = source_run.SourceRun(state)
-    other.capture('1', conflict.second)
-    other.decide()
+    first.decide(conflict.repo, {'123': '1'})
+    other = correction(conflict, conflict.second)
+    other.decide(conflict.repo, {'123': '1'})
     expected = first.decisions['123', '1'][1]
     with pytest.raises(RebuildRequired):
         source_run.replay(other.directory, '1', expected)
@@ -159,12 +177,11 @@ def test_refuse_mixed_runs_or_changed_bytes(conflict):
 
 
 def test_missing_attachment_evidence(conflict, monkeypatch):
-    run = source_run.SourceRun(publication.publication_state(conflict.repo))
-    run.capture('1', conflict.first)
+    run = correction(conflict, conflict.first)
     monkeypatch.setattr(source_run, 'effective_rendering', lambda: True)
     monkeypatch.setattr(source_run, 'document_fields', lambda *a, **k: {'첨부파일': [{'원문상태': '미수집'}]})
     with pytest.raises(RebuildRequired, match='attachment'):
-        run.decide()
+        run.decide(conflict.repo, {'123': '1'})
 
 
 def test_same_path_two_blobs(conflict):
@@ -230,7 +247,6 @@ def test_source_path_uses_suffix_for_other_owner(conflict, monkeypatch):
 
 def test_partial_detail_write_rolls_back(conflict, monkeypatch):
     run = source_run.SourceRun(publication.publication_state(conflict.repo))
-    run.targets['2'] = '123'
     run.capture('1', conflict.response)
     run.capture('2', detail('2'))
     real = cache.put_detail

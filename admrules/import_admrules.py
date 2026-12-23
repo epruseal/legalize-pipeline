@@ -170,24 +170,30 @@ def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | 
     from .converter import reserve_path
     owners = {}
     identities = {}
-    for identity, path, _ in _current_documents(repo):
+    documents = list(_current_documents(repo))
+    for identity, path, _ in documents:
         if identity in identities and identities[identity] != path:
             raise RebuildRequired("Administrative rule rebuild required: ambiguous current identity path")
         identities[identity] = path
         owners[path] = identity
     from .source_run import canonical_identity, resolved_path
     paths = {}
+    held = {identity: (path, str(fields.get("행정규칙일련번호") or "")) for identity, path, fields in documents}
+    decided = set()
     for key, entries in originals.items():
         if canonical_identity(key[1]) not in (None, key[0]):
             continue  # A previous ID of a reissued serial (#116) owns no path.
         source_path = resolved_path(key, entries)
         if source_path is not None:
             paths[key] = source_path
+            decided.add(key)
             continue
         candidates = {path.decode() for path, _ in entries}
-        if len(candidates) != 1:
-            raise RebuildRequired("Administrative rule rebuild required: ambiguous original publication path")
-        paths[key] = next(iter(candidates))
+        if len(candidates) == 1:  # A past revision with two paths owns none.
+            paths[key] = next(iter(candidates))
+    for identity, (path, serial) in held.items():
+        if (identity, serial) not in decided:
+            paths[identity, serial] = path  # The current document keeps its path, also after a correction.
     for path, identity in owners.items():
         if selection is None or identity not in selection:
             reserve_path(path, identity)

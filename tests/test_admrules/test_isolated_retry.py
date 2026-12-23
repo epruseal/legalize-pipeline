@@ -151,8 +151,8 @@ def test_retry(tmp_path, monkeypatch, live):
         assert calls[:2] == ['list-2', 'list-1']
         after = state()
         if phase == 'fail':
-            # One recheck of the empty detail, and one new collection.
-            assert calls == ['list-2', 'list-1', '1', '1'] * 2 and after == before
+            # One recheck of the empty detail, and one new collection that requests this detail first.
+            assert calls == ['list-2', 'list-1', '2', '1', '1', 'list-2', 'list-1', '1', '1'] and after == before
         else:
             assert len(pids) == 2 and '2' in calls and calls.count('1') == 1
             expected[phase] = dict(reserved=AMOUNT, settled=len(calls))

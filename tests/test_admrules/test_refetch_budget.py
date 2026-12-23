@@ -22,7 +22,7 @@ def batch(tmp_path, monkeypatch):
     monkeypatch.setattr(absent_published_details, 'SOURCE_ABSENT_PUBLISHED_SERIALS', {'3', '4'})
     reservation = SimpleNamespace(owner=os.getpid(), lock=Lock(), failed=False, amount=5, used=3)
     monkeypatch.setitem(sys.modules, 'core.quota_run', SimpleNamespace(current_run=lambda: reservation))
-    token = source_run.active.set(SimpleNamespace(targets={'4': 'id'}, observed={'5': b'cached'}, missing=set()))
+    token = source_run.active.set(SimpleNamespace(observed={'5': b'cached'}, missing=set()))
     calls = []
 
     def recover(serials):
@@ -44,14 +44,14 @@ def test_actual_batch_uses_both_limits_without_charge(batch, daily, reserved):
     run.used = run.amount - reserved
     budget.record_requests(7 - daily, corpus='other')
     before = budget.STATE_FILE.read_bytes(), run.used
-    evidence = ['5', '4', '3', '2', '2', '1']
+    evidence = ['6', '5', '4', '3', '2', '2', '1']
     if min(daily, reserved) < 2:
         with pytest.raises(RuntimeError, match='count=2'):
             update._require_published_details(cache, evidence)
         assert calls == []
     else:
-        assert update._require_published_details(cache, evidence) == {'3'}
-        assert calls == ['2', '4']
+        assert update._require_published_details(cache, evidence) == {'3', '4'}
+        assert calls == ['2', '6']
     assert (budget.STATE_FILE.read_bytes(), run.used) == before
 
 

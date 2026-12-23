@@ -9,6 +9,7 @@ import pytest
 from admrules import cache, fetch_cache, snapshot, update
 from admrules.converter import is_repeal_revision
 from admrules.import_admrules import import_from_cache
+from core.publication import publication_state
 from admrules.validate import validate_current_snapshot, validate_frontmatter
 
 
@@ -677,7 +678,7 @@ def test_daily_refetch_failure_preserves_published_tree_and_selection(tmp_path, 
     assert (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).read_bytes() == selection
 
 
-def test_live_same_serial_correction_requires_rebuild(tmp_path, monkeypatch):
+def test_live_same_serial_correction_changes_only_the_current_document(tmp_path, monkeypatch):
     from admrules import api_client
     from types import SimpleNamespace
     monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
@@ -692,13 +693,13 @@ def test_live_same_serial_correction_requires_rebuild(tmp_path, monkeypatch):
     monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: [source_row('1')] if kw.get('history') is False else [])
     calls = []
     monkeypatch.setattr(api_client, '_request', lambda url, params: calls.append(params) or SimpleNamespace(content=fresh))
-    with pytest.raises(snapshot.RebuildRequired, match="rebuild required"):
-        update.run(repo=repo, commit=True)
-    assert '본문 1' in next(repo.rglob('본문.md')).read_text()
-    repo = tmp_path / "rebuilt"
-    rebuild_repo(repo, monkeypatch)
+    originals = {key: set(value) for key, value in publication_state(repo).originals.items()}
+    first = update.run(repo=repo, commit=True)
+    assert first['committed'] == 0 and first['snapshot_committed'] == 1
     assert '정정 본문' in next(repo.rglob('본문.md')).read_text()
+    assert publication_state(repo).originals == originals
     second = update.run(repo=repo, commit=True)
+    assert second['snapshot_committed'] == 0
     assert second['committed'] == 0
     assert second['snapshot_refetched'] == 0 and len(calls) == 1
 
@@ -764,10 +765,7 @@ def test_live_attachment_only_rule_preserves_original_file_links(tmp_path, monke
     cache.put_detail('1', fresh)
     monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: [source_row('1')] if kw.get('history') is False else [])
     monkeypatch.setattr(api_client, '_request', lambda url, params: SimpleNamespace(content=fresh))
-    with pytest.raises(snapshot.RebuildRequired, match="rebuild required"):
-        update.run(repo=repo, workers=1, commit=True)
-    repo = tmp_path / "rebuilt"
-    rebuild_repo(repo, monkeypatch)
+    assert update.run(repo=repo, workers=1, commit=True)['snapshot_committed'] == 1
     path = next(repo.rglob('본문.md'))
     text = path.read_text()
     assert "본문출처: 'attachment-only'" in text and 'parsing-failed' not in text
@@ -905,10 +903,12 @@ def test_withdrawn_later_revision_does_not_override_current_list(tmp_path, monke
     monkeypatch.setattr(update, "listed_history", lambda serials, issued: [])
 
     if entrypoint == "update":
-        with pytest.raises(snapshot.RebuildRequired):
-            update.run(repo=repo, workers=1, commit=True)
-        assert snapshot.load_current_snapshot()["rules"] == {"123": withdrawn}  # A stopped run keeps the snapshot.
-        snapshot.write_current_snapshot(rows, history_entries=[], repo=repo)
+        # The earlier revision is current again, and the source now gives it the status N.
+        stats = update.run(repo=repo, workers=1, commit=True)
+        assert (stats["committed"], stats["snapshot_committed"]) == (0, 1)
+        assert f"본문 {listed}" in next(repo.rglob("본문.md")).read_text()
+        assert git(repo, "rev-parse", "HEAD^") == base
+        base = git(repo, "rev-parse", "HEAD")
     else:
         fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
         assert (cache.CACHE_DIR / "retired" / f"{withdrawn}.xml").read_bytes() == issued
