@@ -9,6 +9,7 @@ import shutil
 import stat
 import sys
 import textwrap
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -870,9 +871,11 @@ TEXT_TYPE, HTML_TYPE = "txt/plain;;charset=UTF-8", "text/html;;charset=UTF-8"
 
 
 @pytest.mark.parametrize("name,content_type,body", [
-    (".htm", HTML_TYPE, b"<html>\r\n<head><title>&lt;\xba\xb0\xc7\xa5</title></head><body>1</body></html>"),
-    (".html", HTML_TYPE, b"<!--StartFragment--><p>1</p>"),
+    (".htm", HTML_TYPE, b"<html>\r\n<head><title>&lt;\xba\xb0\xc7\xa5</title></head><body>1</body></html>\r\n"),
+    (".html", HTML_TYPE, b"\r\n<!--StartFragment--><p>1</p>\r\n"),
     (".HTML", HTML_TYPE, b"<script>var a;</script><p>1</p><script>var b;</script>"),
+    (".html", HTML_TYPE, b"<html><script>var a;</script><body><img src=1></body></html>"),
+    (".htm", HTML_TYPE, b"<html></html>"),
     (".htm", HTML_TYPE, "별표 1".encode("cp949")),
     (".txt", TEXT_TYPE, "<별지 제1호 서식><삭제 2008.03.17>".encode("cp949")),
     (".txt", "text/plain", "[별지 제1호서식]".encode()),
@@ -888,7 +891,11 @@ def test_text_original_is_kept(tmp_path, name, content_type, body):
 @pytest.mark.parametrize("body", [
     SOURCE_ERROR,
     b"\xef\xbb\xbf" + SOURCE_ERROR,
-    b"<SCRIPT>alert('1')</SCRIPT >\n<script>history.go(-1)</script>",
+    b"\r\n\xef\xbb\xbf" + SOURCE_ERROR,
+    b"<SCRIPT>alert('1')</SCRIPT>\n<script>history.go(-1)</script>\n<script></SCRIPT >",
+    # The detail address of the source sends this shape.
+    b'<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head>\n<title>Error</title><!-- 1 -->'
+    b'<meta charset="utf-8"><script type="text/javascript">\nalert("1");\n</script></head><body></body></html>',
 ])
 @pytest.mark.parametrize("name,content_type", [(".txt", TEXT_TYPE), (".html", HTML_TYPE), (".hwp", "application/hwp")])
 def test_script_page_is_not_an_original(tmp_path, name, content_type, body):
@@ -896,16 +903,32 @@ def test_script_page_is_not_an_original(tmp_path, name, content_type, body):
     assert meta["reason"] == "html_error"
 
 
-@pytest.mark.parametrize("headers", [
-    {},
-    {"Content-Disposition": "inline; filename=page.html"},
-    _named(".hwp", HTML_TYPE),
-    _named(".txt.hwp", HTML_TYPE),
+def test_script_page_check_is_linear():
+    """A pattern that starts again at each open tag needs minutes for this body."""
+    start = time.process_time()
+    assert not att._is_script_page(b"<script>" * 500_000)
+    assert time.process_time() - start < 5
+
+
+@pytest.mark.parametrize("disposition,kept", [
+    ('attachment; filename="a.html"', True),
+    ("ATTACHMENT;filename=a.txt", True),
+    ('attachment; filename="a;b.htm"; size=8', True),
+    ("attachment; filename*=UTF-8''%EB%B3%84%ED%91%9C.html", True),
+    (None, False),
+    ("attachment", False),
+    ('inline; filename="a.html"', False),
+    ('attachment; name="a.html"', False),
+    ('attachment; filename="a.hwp"; name="a.html"', False),
+    ('attachment; filename="a.html.hwp"', False),
+    ('attachment; filename="html"', False),
 ])
 @pytest.mark.parametrize("body,reason", [(b"<html>maintenance</html>", "html_error"), (b"maintenance", "text_error")])
-def test_text_without_the_name_of_a_text_original_is_an_error(tmp_path, headers, body, reason):
-    meta, _ = _fetch_failure(tmp_path, FakeResponse(200, body, {**headers, "Content-Type": "text/html"}))
-    assert meta["reason"] == reason
+def test_text_is_kept_only_with_the_name_of_a_text_attachment(tmp_path, disposition, kept, body, reason):
+    headers = {"Content-Type": "text/html"} | ({"Content-Disposition": disposition} if disposition else {})
+    fetcher, _, _ = _fetcher(FakeResponse(200, body, headers))
+    assert att.fetch_key(fetcher, tmp_path, "9") == ("fetched" if kept else "failed")
+    assert kept or att.read_meta(att.key_dir(tmp_path, "9"), "9")["reason"] == reason
 
 
 def test_fetch_unknown_binary_is_kept(tmp_path):
@@ -915,8 +938,9 @@ def test_fetch_unknown_binary_is_kept(tmp_path):
 
 
 def test_known_format_html_like_text_type_is_kept(tmp_path):
-    fetcher, _, _ = _fetcher(FakeResponse(200, PDF, {"Content-Type": "text/html"}))
+    fetcher, _, _ = _fetcher(FakeResponse(200, PDF, _named(".txt", "text/html")))
     assert att.fetch_key(fetcher, tmp_path, "9") == "fetched"
+    assert att.read_meta(att.key_dir(tmp_path, "9"), "9")["format"] == "pdf"
 
 
 def test_fetch_skip_and_refetch_rules(tmp_path, monkeypatch, attachment_store):

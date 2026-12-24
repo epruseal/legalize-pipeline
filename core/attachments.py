@@ -29,6 +29,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -60,8 +61,10 @@ _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _HEADING_RE = re.compile(r"^(#{1,6})([ \t]|$)")
 _FENCE_RE = re.compile(r"^ {0,3}(```|~~~)")
-_TEXT_NAME_RE = re.compile(r'\s*attachment\s*;.*\.(html?|txt)"?\s*', re.IGNORECASE)
-_SCRIPT_RE = re.compile(rb"<script\b[^>]*>.*?</script\s*>", re.IGNORECASE | re.DOTALL)
+# One part of an HTML page that shows no document content.
+_EMPTY_PART_RE = re.compile(
+    rb"\s+|\xef\xbb\xbf|(?P<script><script\b[^>]*>.*?</script\s*>)|<title\b[^>]*>.*?</title\s*>|<!--.*?-->"
+    rb"|<(?:!doctype|meta|/?(?:html|head|body))\b[^>]*>", re.IGNORECASE | re.DOTALL)
 
 
 class AttachmentCacheError(RuntimeError):
@@ -481,15 +484,24 @@ def _looks_like_html(content: bytes) -> bool:
     return content.startswith(b"<")
 
 
-def _is_text_original(content: bytes, headers) -> bool:
-    """Tell whether an unknown body is an HTML or text original (#187).
+def _is_script_page(content: bytes) -> bool:
+    """Tell whether the body is a page that has a script and no document content.
 
-    The source sends the file name of the original in Content-Disposition. When it cannot give the original, it can
-    send the same name, HTTP 200 and a page with only a script.
+    The source sends such a page with HTTP 200, and with the file name of the original, when it cannot give the
+    original (#187). The scan stops at the first document content.
     """
-    if not _TEXT_NAME_RE.fullmatch(headers.get("Content-Disposition") or ""):
-        return False
-    return _SCRIPT_RE.sub(b"", content).strip(b"\xef\xbb\xbf \t\n\r\x0c") != b""
+    end, script = 0, False
+    while part := _EMPTY_PART_RE.match(content, end):
+        end, script = part.end(), script or part["script"] is not None
+    return script and end == len(content)
+
+
+def _has_text_name(headers) -> bool:
+    """Tell whether the source names the body as an HTML or text attachment."""
+    header = Message()
+    header["Content-Disposition"] = headers.get("Content-Disposition") or ""
+    name = header.get_filename("").strip().lower()
+    return header.get_content_disposition() == "attachment" and name.endswith((".htm", ".html", ".txt"))
 
 
 @dataclass
@@ -671,7 +683,9 @@ def _judge_body(content: bytes, headers, attempts: int) -> FetchResult:
         if (length.strip().lstrip("0") or "0") != str(len(content)):
             return failed("truncated")
     detected = detect_format(content)
-    if detected == "unknown" and not _is_text_original(content, headers):
+    if detected == "unknown" and _is_script_page(content):
+        return failed("html_error")
+    if detected == "unknown" and not _has_text_name(headers):
         if _looks_like_html(content):
             return failed("html_error")
         content_type = (headers.get("Content-Type") or "").strip().lower()
