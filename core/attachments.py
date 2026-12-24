@@ -65,7 +65,8 @@ _FENCE_RE = re.compile(r"^ {0,3}(```|~~~)")
 _EMPTY_PART_RE = re.compile(
     rb"\s+|\xef\xbb\xbf|(?P<script><script\b[^>]*>.*?</script\s*>)|<title\b[^>]*>.*?</title\s*>|<!--.*?-->"
     rb"|<(?:!doctype|meta|/?(?:html|head|body))\b[^>]*>", re.IGNORECASE | re.DOTALL)
-# An original with one of these names can start with "<". With a different name, such as .hwp, only error pages did (#234).
+# An original with one of these names can start with "<". With a name such as .hwp, the source sent error pages and
+# encrypted files (#234).
 _HTML_NAMES = (".htm", ".html", ".txt", ".bak")
 # The source kept these pages of other servers as the originals, with the names of the originals (#234).
 _NOTICES = tuple(text.encode(charset) for charset in ("utf-8", "cp949")

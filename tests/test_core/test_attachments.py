@@ -885,6 +885,7 @@ TEXT_TYPE, HTML_TYPE = "txt/plain;;charset=UTF-8", "text/html;;charset=UTF-8"
     (".mht", HTML_TYPE, b"From: <1>\r\nMIME-Version: 1.0\r\n"),
     (".wmf", "application/json", b"\xd7\xcd\xc6\x9a\x00\x00"),
     (".27", HTML_TYPE, b"1"),
+    ("", HTML_TYPE, "[별표] 웹 보안 정책 위반".encode("cp949")),
 ])
 def test_text_original_is_kept(tmp_path, name, content_type, body):
     fetcher, _, _ = _fetcher(FakeResponse(200, body, _named(name, content_type)))
@@ -917,9 +918,9 @@ def test_script_page_is_not_an_original(tmp_path, name, content_type, body):
     ("요청하신 페이지는 웹 보안 정책 위반에 따라 차단 조치 되었습니다.", "utf-8"),
     ("웹 보안 정책 위반", "cp949"),
 ])
-@pytest.mark.parametrize("name", [".hwp", ".html", ".txt"])
+@pytest.mark.parametrize("name", [".hwp", ".htm", ".html", ".txt", ".bak"])
 def test_notice_page_is_not_an_original(tmp_path, name, notice, charset):
-    body = b"\r\n\r\n<html><head><title>1</title></head><body><p>" + notice.encode(charset) + b"</p></body></html>"
+    body = b"\r\n\r\n<html><head><title>1</title></head><body>" + b"<p>1</p>" * 999 + b"<p>" + notice.encode(charset) + b"</p></body></html>"
     meta, _ = _fetch_failure(tmp_path, FakeResponse(200, body, _named(name, HTML_TYPE)))
     assert meta["reason"] == "html_error"
 
