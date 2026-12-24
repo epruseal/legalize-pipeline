@@ -364,3 +364,31 @@ def test_failed_save_is_not_an_incomplete_update(repo, upstream, monkeypatch, ru
     monkeypatch.setattr(*((generate_metadata, "save_if_published") if lost == "metadata" else (update, "save_held")), fail)
     with pytest.raises(OSError, match="disk full"):
         run()
+
+
+@pytest.mark.parametrize("options", [[], ["--dry-run"]])
+@pytest.mark.parametrize("fault", ["empty body", "published"])
+def test_failure_without_a_hold_fails_the_run(repo, upstream, monkeypatch, caplog, run, options, fault):  # noqa: F811
+    """A dry run counts the same failures as the real run."""
+    upstream.add("100", "20240101")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "100")
+    if fault == "published":
+        publish(repo, upstream, "300")
+        cache._detail_path("300").unlink()
+        upstream.broken.add("300")
+    else:
+        monkeypatch.setattr(update, "law_to_markdown", lambda detail: (_ for _ in ()).throw(ValueError("empty_body")))
+    before = commits(repo)
+    assert run("on", *options) is update.IncompleteUpdate
+    assert "errors=1, held=0\n" in caplog.text and commits(repo) == before
+    assert (repo / "metadata.json").exists() == (not options)
+
+
+def test_incomplete_update_of_an_empty_repository(repo, upstream, run):  # noqa: F811
+    """There is no commit, so the run saves no metadata.json and must not exit with 3."""
+    upstream.add("300", RECENT, current=True)
+    upstream.broken.add("300")
+    with pytest.raises(update.IncompleteUpdate):
+        run()
+    assert not (repo / "metadata.json").exists()

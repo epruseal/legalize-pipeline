@@ -514,6 +514,7 @@ def update(
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
+            errors += 1
             if dry_run:
                 logger.warning("Dry-run validation failed for MST %s", mst)
                 continue
@@ -530,7 +531,6 @@ def update(
             else:
                 mark_failed(mst=str(mst), reason="empty_body", detail=str(e),
                             step="update", law_name=name)
-            errors += 1
         except Exception as e:  # all other failures (P3)
             # Upstream never gives these versions, so they must not hold the newer versions.
             if isinstance(e, NoResultError) or detail_failure_allowlist.accepted_entry(mst, e) is not None:
@@ -540,6 +540,7 @@ def update(
                 failures.append(Failure(law, law_id, f"MST {mst} failed: {e}"))
                 if comparison:
                     comparison.reasons.setdefault(mst, failures[-1].reason)
+            errors += 1
             if dry_run:
                 logger.warning("Dry-run update failed for MST %s", mst)
                 continue
@@ -549,7 +550,6 @@ def update(
             log_failure("update", str(mst), name, e)
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
                         step="update", law_name=name)
-            errors += 1
         finally:
             # Skipped candidates leave through continue, so the progress line is here.
             if i % 50 == 0:
@@ -575,8 +575,7 @@ def update(
     if list_error is not None:
         raise list_error
     if errors or failures or held:
-        raise IncompleteUpdate(f"laws: errors={errors}, failures={len(failures)}, held={len(held)}. "
-                               "The run published the other laws. The next run tries again.")
+        raise IncompleteUpdate(f"laws: errors={errors}, failures={len(failures)}, held={len(held)}. The next run tries again.")
     return committed
 
 
@@ -673,7 +672,8 @@ def main():
         if not args.dry_run:
             from .generate_metadata import save_if_published
             save_if_published(KR_DIR.parent)
-        if isinstance(exc, IncompleteUpdate):
+        # Without a commit there is no metadata.json and nothing to push.
+        if isinstance(exc, IncompleteUpdate) and (args.dry_run or source_tip(KR_DIR.parent)):
             logger.error("%s", exc)
             raise SystemExit(INCOMPLETE_EXIT_CODE) from exc
         raise
