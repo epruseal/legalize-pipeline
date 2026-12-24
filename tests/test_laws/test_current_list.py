@@ -152,6 +152,12 @@ def run(**kwargs):
     return update_mod.update(backfill_missing_from_cache=True, compare_current=True, **kwargs)
 
 
+def run_incomplete(**kwargs):
+    """Run an update that publishes the other laws and then fails (#215)."""
+    with pytest.raises(update_mod.IncompleteUpdate):
+        run(**kwargs)
+
+
 def files(root):
     return {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
@@ -232,12 +238,7 @@ def test_unavailable_version_holds_the_law(repo, upstream, caplog, fault, day):
         upstream.lost_rows.add("300")
 
     caplog.set_level(logging.INFO)
-    if fault == "middle_detail" and day == RECENT:
-        # The version list of the search window also gives 200, and the run fails at its end (#215).
-        with pytest.raises(update_mod.IncompleteUpdate):
-            run()
-    else:
-        assert run() == 1
+    run_incomplete()
     assert commits(repo) == ["100", "700"]
     assert "Unpublished current law MST=300" in caplog.text
     assert not ledger_path(repo).exists()
@@ -257,7 +258,7 @@ def test_held_version_of_the_search_window_stays_out_of_the_cache(repo, upstream
     publish(repo, upstream, "100")
     publish(repo, upstream, "700")
     upstream.broken.add("200")
-    assert run() == 1
+    run_incomplete()
     assert commits(repo) == ["100", "700", "710"]
     assert cache.get_detail("710") == upstream.detail("710")
     # Later the window has ended and the current list is damaged, so nothing holds the law.
@@ -284,7 +285,7 @@ def test_publication_failure_holds_newer_versions(repo, upstream, monkeypatch, d
     original = update_mod.get_law_detail
     monkeypatch.setattr(update_mod, "get_law_detail", lambda mst, **kwargs: (
         (_ for _ in ()).throw(RuntimeError("late failure")) if mst == "200" else original(mst, **kwargs)))
-    assert run() == 0
+    run_incomplete()
     assert commits(repo) == ["100"]
     if days[0] != RECENT:
         # On the next day the list is damaged. The cache backfill must not publish the current version alone.
@@ -342,7 +343,7 @@ def test_version_that_upstream_does_not_have(repo, upstream, caplog, answer, exp
     upstream.add("300", "20250101", current=True)
     upstream.answers["200"] = answer.encode()
     publish(repo, upstream, "100")
-    assert run() == len(expected) - 1
+    run() if len(expected) == 2 else run_incomplete()
     assert commits(repo) == expected
     assert "MST 200" in caplog.text
 
@@ -360,7 +361,7 @@ def test_answer_without_a_law_is_requested_again(repo, upstream, monkeypatch, pr
     upstream.add("700", RECENT, name="새법", identity="009999", current=True)
     upstream.answers["200"] = NO_LAW
     publish(repo, upstream, "100")
-    assert run(**options) == 1
+    run_incomplete(**options)
     assert commits(repo) == ["100", "700"] and cache.get_detail("200") is None
     upstream.answers.clear()
     assert run(**options) == 2
@@ -379,7 +380,7 @@ def test_answer_without_a_law_on_a_day_with_a_hold(repo, upstream):
     publish(repo, upstream, "700")
     upstream.broken.add("200")
     upstream.answers["710"] = NO_LAW
-    assert run() == 0
+    run_incomplete()
     assert cache.get_detail("710") is None
 
 
@@ -404,7 +405,7 @@ def test_empty_body_does_not_hold(repo, upstream, monkeypatch):
     original = update_mod.law_to_markdown
     monkeypatch.setattr(update_mod, "law_to_markdown", lambda detail: (
         (_ for _ in ()).throw(ValueError("empty_body")) if detail["metadata"]["법령MST"] == "200" else original(detail)))
-    assert run() == 1
+    run_incomplete()
     assert commits(repo) == ["100", "300"]
 
 
@@ -423,7 +424,8 @@ def test_cached_list_of_the_law(repo, upstream, state):
         assert commits(repo) == ["100", "200", "700", "300"]
     else:
         cache.history_path_for("민법").write_text(state, encoding="utf-8")
-        assert update_mod.update(compare_current=True) == 1
+        with pytest.raises(update_mod.IncompleteUpdate, match="held=1"):
+            update_mod.update(compare_current=True)
         assert commits(repo) == ["100", "700"]
 
 
@@ -436,7 +438,7 @@ def test_different_identity_in_the_detail_holds_the_law(repo, upstream, caplog):
     publish(repo, upstream, "100")
     api_client.get_law_detail("300")
     list_in_cache(upstream, "300")
-    assert run() == 0
+    run_incomplete()
     assert commits(repo) == ["100"]
     assert "Unpublished current law MST=300 law_id=777777 민법: the detail of MST 300 has 법령ID 001234" in caplog.text
     upstream.listed_ids.clear()
@@ -507,7 +509,7 @@ def test_renamed_version_clears_its_failure(repo, upstream, monkeypatch):
     original = update_mod.get_law_detail
     monkeypatch.setattr(update_mod, "get_law_detail", lambda mst, **kwargs: (
         (_ for _ in ()).throw(RuntimeError("late failure")) if mst == "200" else original(mst, **kwargs)))
-    assert run() == 0
+    run_incomplete()
     assert set(failures.get_failed_msts()) == {"200"}
     monkeypatch.setattr(update_mod, "get_law_detail", original)
     assert run() == 2

@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 
 from core.attachments import MAX_NO_RESPONSE, AttachmentCacheError, AttachmentPending, Fetcher, PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
-from .api_client import MissingLawIdError, NoResultError, get_law_detail, get_law_history, require_law_id, search_laws
+from .api_client import NoResultError, get_law_detail, get_law_history, require_law_id, search_laws
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
 from . import current_list, detail_failure_allowlist
 from .checkpoint import get_last_update, get_processed_msts, mark_processed, set_last_update
@@ -43,8 +43,11 @@ from core.publication import PublicationReadError, document_fields, publication_
 logger = logging.getLogger(__name__)
 
 
+INCOMPLETE_EXIT_CODE = 3  # daily-laws-update.yml pushes the commits of such a run, and then fails (#215).
+
+
 class IncompleteUpdate(RuntimeError):
-    """The run published the other laws, but some versions are unavailable."""
+    """The run published the other laws, but a version or a version list failed, or a law is held."""
 
 
 def _markdown_law_id(md_file) -> str:
@@ -274,7 +277,6 @@ def update(
     # daily updates can permanently miss historical entries discovered late.
     published_msts = current_list.published_msts()
     failures: list[Failure] = []
-    discovered: set[str] = set()  # unpublished MSTs outside the search window
     if augment_history:
         searched = {law["법령일련번호"]: law.get("법령명한글", "") for law in all_laws}
         seen_msts = set(searched)
@@ -329,7 +331,6 @@ def update(
                 })
                 seen_msts.add(mst)
                 if backfill_missing:
-                    discovered.add(mst)
                     backfilled += 1
                 else:
                     added += 1
@@ -416,7 +417,6 @@ def update(
             # uncommitted files behind when commit_law's defensive dedup skips.
             detail = get_law_detail(mst, write_cache=False) if dry_run or held or failures else get_law_detail(mst)
             meta = require_law_id(detail)["metadata"]
-            discovered.discard(mst)  # A failure after this point keeps the exit code of 0.
             from .import_laws import _published_or_exact, finalize_revision, require_clean_documents
             law_type = meta.get("법령구분", "")
 
@@ -514,6 +514,7 @@ def update(
             # A damaged attachment cache stops the build. Do not record or quarantine it.
             raise
         except ValueError as e:  # empty body (P1)
+            errors += 1
             if dry_run:
                 logger.warning("Dry-run validation failed for MST %s", mst)
                 continue
@@ -530,7 +531,6 @@ def update(
             else:
                 mark_failed(mst=str(mst), reason="empty_body", detail=str(e),
                             step="update", law_name=name)
-            errors += 1
         except Exception as e:  # all other failures (P3)
             # Upstream never gives these versions, so they must not hold the newer versions.
             if isinstance(e, NoResultError) or detail_failure_allowlist.accepted_entry(mst, e) is not None:
@@ -540,8 +540,7 @@ def update(
                 failures.append(Failure(law, law_id, f"MST {mst} failed: {e}"))
                 if comparison:
                     comparison.reasons.setdefault(mst, failures[-1].reason)
-                if isinstance(e, MissingLawIdError):
-                    discovered.discard(mst)  # An answer without a 법령ID keeps the exit code of 0 (#205).
+            errors += 1
             if dry_run:
                 logger.warning("Dry-run update failed for MST %s", mst)
                 continue
@@ -551,7 +550,6 @@ def update(
             log_failure("update", str(mst), name, e)
             mark_failed(mst=str(mst), reason=classify(e), detail=str(e),
                         step="update", law_name=name)
-            errors += 1
         finally:
             # Skipped candidates leave through continue, so the progress line is here.
             if i % 50 == 0:
@@ -567,19 +565,17 @@ def update(
 
     if comparison and not dry_run:
         current_list.report_unpublished(comparison)
-    # The other failures keep the exit code of 0. To fail on all of them, use `errors or failures or held`
-    # and remove the two `discard` lines above (#215).
-    lost = [failure.row["법령일련번호"] for failure in failures if failure.row.get("법령일련번호") in discovered]
-    if lost:
-        logger.error("Unpublished versions without a detail: MST %s", ", ".join(lost))
+    failed_msts = [failure.row["법령일련번호"] for failure in failures if failure.row.get("법령일련번호")]
+    if failed_msts:
+        logger.error("Unpublished versions with a failure: MST %s", ", ".join(failed_msts))
     logger.info(f"Update done: committed={committed}, errors={errors}, held={len(held)}")
     if not dry_run:
         save_held(held_msts)
         require_resolved(KR_DIR.parent, committed=committed)
     if list_error is not None:
         raise list_error
-    if lost:
-        raise IncompleteUpdate(f"laws: {len(lost)} unpublished versions have no detail. The next run tries again.")
+    if errors or failures or held:
+        raise IncompleteUpdate(f"laws: errors={errors}, failures={len(failures)}, held={len(held)}. The next run tries again.")
     return committed
 
 
@@ -672,10 +668,14 @@ def main():
         )
     except PublicationReadError:
         raise
-    except (RecoveryPending, current_list.LawListError, IncompleteUpdate):
+    except (RecoveryPending, current_list.LawListError, IncompleteUpdate) as exc:
         if not args.dry_run:
             from .generate_metadata import save_if_published
             save_if_published(KR_DIR.parent)
+        # Without a commit there is no metadata.json and nothing to push.
+        if isinstance(exc, IncompleteUpdate) and (args.dry_run or source_tip(KR_DIR.parent)):
+            logger.error("%s", exc)
+            raise SystemExit(INCOMPLETE_EXIT_CODE) from exc
         raise
     except (PathCollision, PublicationWriteError):
         if not args.dry_run and source_tip(KR_DIR.parent) != initial_tip:

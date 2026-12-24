@@ -46,14 +46,16 @@ def _stub_search(page_responses: dict):
 
 def _run_update(search_stub, max_pages=50, **kwargs):
     """Call update.update() with all side-effect stubs patched in."""
-    def _stub_detail(mst):
+    def _stub_detail(mst, **kwargs):
         return {
             "metadata": {
                 "법령구분": "법률",
                 "법령명한글": f"법{mst}",
                 "법령ID": str(mst),
                 "공포일자": "20240101",
-            }
+            },
+            "articles": [{"조문번호": "1", "조문제목": "목적", "조문내용": "제1조(목적) 이 법은 시험이다.", "항": []}],
+            "addenda": [],
         }
 
     with (

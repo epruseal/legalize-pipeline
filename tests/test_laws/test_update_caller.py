@@ -19,7 +19,7 @@ def test_attachment_preparation_precedes_publication(tmp_path, monkeypatch, samp
     monkeypatch.setattr(mod, "KR_DIR", tmp_path / "kr")
     monkeypatch.setattr(mod, "get_last_update", lambda: None)
     monkeypatch.setattr(mod, "search_laws", lambda **kwargs: {"laws": [{"법령일련번호": "253527"}], "totalCnt": 1})
-    monkeypatch.setattr(mod, "get_law_detail", lambda mst: sample_law_detail)
+    monkeypatch.setattr(mod, "get_law_detail", lambda mst, **kwargs: sample_law_detail)
     monkeypatch.setattr(mod, "_commit_exists_for_mst", lambda mst: False)
     monkeypatch.setattr(mod, "_find_existing_path_for_law_id", lambda *args: "kr/old.md" if mode == "older" else None)
     if mode == "older":
@@ -286,8 +286,8 @@ def test_empty_body_in_update_quarantines_existing_markdown(tmp_path, monkeypatc
     # Stub reset_path_registry
     monkeypatch.setattr(update_mod, "reset_path_registry", lambda: None)
 
-
-    update_mod.update(days=1, dry_run=False)
+    with pytest.raises(update_mod.IncompleteUpdate, match="errors=1"):
+        update_mod.update(days=1, dry_run=False)
 
     # Stale file should exist
     stale_path = law_dir / ".법률.md.stale"
@@ -395,7 +395,8 @@ def test_update_records_http_error_then_clears_it_after_successful_retry(
     monkeypatch.setattr(update_mod, "_commit_exists_for_mst", lambda mst: False)
     monkeypatch.setattr(update_mod, "commit_law", lambda *args, **kwargs: True)
 
-    assert update_mod.update(days=1, dry_run=False) == 0
+    with pytest.raises(update_mod.IncompleteUpdate):
+        update_mod.update(days=1, dry_run=False)
     assert failures.get_failed_msts()["123"]["reason"] == "api_error"
 
     monkeypatch.setattr(update_mod, "get_law_detail", lambda mst: detail)
