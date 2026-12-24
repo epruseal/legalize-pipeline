@@ -6,10 +6,12 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import sha1, sha256
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
+
+import yaml
 
 from core import attachments as files
 from core import quota_budget as budget
@@ -140,9 +142,53 @@ def checked_metadata(raw: bytes) -> dict:
     return metadata
 
 
+def blob_id(content: bytes) -> bytes:
+    """Return the Git blob ID of ``content``. Two bodies with the same ID are the same bytes."""
+    return sha1(b'blob %d\0' % len(content) + content, usedforsecurity=False).hexdigest().encode()
+
+
+class Detail:
+    """What an update needs from one detail. After the first rendering, it keeps neither the XML nor the body."""
+
+    def __init__(self, serial: str, raw: bytes):
+        from .import_admrules import metadata_from_raw
+
+        self.serial = serial
+        self.metadata = metadata_from_raw(raw)
+        self.has_content = has_current_content(raw)
+        self._xml = digest(raw)
+        self._raw = raw
+        self._blob = None
+
+    def render(self) -> bytes:
+        """Render the body. A second rendering reads the XML again, and must give the same body."""
+        raw, self._raw = self._raw, None
+        if raw is None:
+            raw = cache.get_validated_detail(self.serial)
+            if raw is None or digest(raw) != self._xml:
+                raise RebuildRequired(f'Changed source XML: {self.serial}')
+        content = xml_to_markdown(raw).encode()
+        if self._blob not in (None, blob_id(content)):
+            raise RebuildRequired(f'Changed source rendering: {self.serial}')
+        self._blob = blob_id(content)
+        return content
+
+    @property
+    def blob(self) -> bytes:
+        """The blob ID of the rendered body."""
+        if self._blob is None:
+            self.render()
+        return self._blob
+
+    def forget_rendering(self) -> None:
+        self._blob = None
+
+
 class SourceRun:
     def __init__(self, state, repo: Path | None = None):
         from .identity_reissue import find_reissued
+
+        self.fields = {}  # The front matter by blob ID. The ID names the bytes, so an entry never becomes stale.
 
         # Serials with a reissued rule ID (#116). Keep only this summary, not the publication state.
         self.reissued = {} if repo is None else find_reissued(repo, state, revision_evidence(state))
@@ -161,7 +207,45 @@ class SourceRun:
         # A reissued serial has None until capture() sets the source ID.
         self.targets = {}
         self.originals = {}
-        self.kept = {}  # The path and digest of each selected document that is already right, by key.
+        self.details = {}  # The Detail of each serial that this collection has read. See remember().
+        self.kept = {}  # The path and blob ID of each selected document that is already right, by key.
+
+    def remember(self, serial: str, raw: bytes) -> None:
+        """Read one detail for all the later steps, so that none of them reads the file again (#201)."""
+        detail = Detail(serial, raw)
+        try:
+            rendered = detail.render()
+            self._keep_fields(detail.blob, rendered)
+        except Exception:
+            # Not each step needs the rendered body. A step that needs it renders again and reports the error.
+            detail.forget_rendering()
+        self.details[serial] = detail
+
+    def detail(self, serial: str) -> Detail | None:
+        if serial not in self.details and (raw := cache.get_validated_detail(serial)) is not None:
+            self.remember(serial, raw)
+        return self.details.get(serial)
+
+    def forget_rendering(self) -> None:
+        """Render each detail again on its next use. The attachment cache is an input of the renderer."""
+        for detail in self.details.values():
+            detail.forget_rendering()
+
+    def _keep_fields(self, blob: bytes, content: bytes) -> None:
+        from .import_admrules import document_front_matter
+
+        # Do not fill the shared parse cache. The attachment list is the only large field, and no step reads it here.
+        self.fields[blob] = document_front_matter(content, yaml.safe_load)
+        self.fields[blob].pop('첨부파일', None)
+
+    def documents(self, repo: Path):
+        """Give the path and the front matter of each document in HEAD. A known blob needs no read."""
+        from core.publication import publication_state, read_blob
+
+        for path, blob in list(publication_state(repo).paths.items()):
+            if blob not in self.fields:
+                self._keep_fields(blob, read_blob(repo, blob))
+            yield path.decode(), self.fields[blob]
 
     def capture(self, serial: str, raw: bytes) -> None:
         """Keep one response of this run. The active cache gets it when the run publishes."""
@@ -172,6 +256,7 @@ class SourceRun:
         self.directory.mkdir(parents=True, exist_ok=True)
         atomic_write_bytes(self.directory / f'{serial}.xml', raw)
         self.observed[serial] = (digest(raw), datetime.now(timezone.utc).isoformat())
+        self.details.pop(serial, None)
 
     def verify_target(self, serial: str) -> None:
         """Reject a response that cannot correct a current document."""
@@ -208,13 +293,13 @@ class SourceRun:
         for identity, serial in snapshot["rules"].items():
             if serial not in evidence:
                 continue
-            content = xml_to_markdown(cache.get_validated_detail(serial)).encode()
-            if identity in documents and (repo / documents[identity]).read_bytes() == content:
+            blob = self.detail(serial).blob
+            if identity in documents and state.paths.get(documents[identity].encode()) == blob:
                 # The import can replace it with a revision or a repeal that is not in force yet.
-                self.kept[identity, serial] = (documents[identity], digest(content))
+                self.kept[identity, serial] = (documents[identity], blob)
                 continue
             entries = state.originals.get((identity, serial))
-            if entries and len({path for path, _ in entries}) == 1 and content in [read_blob(repo, oid) for _, oid in entries]:
+            if entries and len({path for path, _ in entries}) == 1 and blob in [blob_id(read_blob(repo, oid)) for _, oid in entries]:
                 continue
             published = {key: value for key, value in state.originals.items() if key[1] == serial}
             if serial in self.reissued:
@@ -226,6 +311,7 @@ class SourceRun:
             if not entries:
                 # The source changed only the rule ID (#123). Correct the document, and do not publish it again.
                 entries = next(iter(published.values()), set())
+                content = self.detail(serial).render()
                 if edition(content) is None or {edition(read_blob(repo, oid)) for _, oid in entries} != {edition(content)}:
                     raise RebuildRequired(f"Administrative rule rebuild required: published serial identity changed: {identity}/{serial}")
             self.originals[identity, serial] = frozenset(entries)
@@ -250,7 +336,7 @@ class SourceRun:
             if serial in self.observed:
                 originals.setdefault(serial, set()).update(oid for _, oid in entries)
         changed = sorted(serial for serial in originals.keys() - set(selection.values())
-                         if xml_to_markdown(cache.get_validated_detail(serial)).encode() not in [read_blob(repo, oid) for oid in originals[serial]])
+                         if self.detail(serial).blob not in [blob_id(read_blob(repo, oid)) for oid in originals[serial]])
         if changed:
             logging.getLogger(__name__).warning("The source changed published past revisions; the history stays: count=%s serials=%s",
                                                 len(changed), ",".join(changed[:50]))
@@ -326,13 +412,56 @@ class SourceRun:
                 (self.directory / f'{serial}.xml').unlink()  # The active cache has it now.
 
 
+def read_detail(serial: str) -> Detail | None:
+    """Return the detail that this run has read, or read it now."""
+    run = active.get()
+    if run is not None:
+        return run.detail(serial)
+    raw = cache.get_validated_detail(serial)
+    return None if raw is None else Detail(serial, raw)
+
+
+def read_metadata(serial: str) -> dict:
+    """Return the metadata of a cached detail. Do not render or keep a detail that this run has not read."""
+    from .import_admrules import metadata_from_raw
+
+    run = active.get()
+    if run is not None and serial in run.details:
+        return run.details[serial].metadata
+    return metadata_from_raw(cache.get_validated_detail(serial))
+
+
+class CurrentDocuments:
+    """The current documents: those of HEAD in a run, because it publishes commits. Else the files of the work tree."""
+
+    def __init__(self, repo: Path):
+        from core.publication import publication_state
+
+        self.repo = repo
+        self.paths = publication_state(repo).paths if active.get() is not None else None
+
+    def text(self, path: str) -> str:
+        from core.publication import read_blob
+
+        if self.paths is None:
+            return (self.repo / path).read_text(encoding='utf-8')
+        return read_blob(self.repo, self.paths[path.encode()]).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+
+    def has(self, path: str | None, detail: Detail) -> bool:
+        """Tell whether the document at ``path`` is the rendered body of ``detail``. Always render a new detail."""
+        if self.paths is not None:
+            return detail.blob == (None if path is None else self.paths.get(path.encode()))
+        content = detail.render().decode('utf-8')
+        return path is not None and (self.repo / path).exists() and self.text(path) == content
+
+
 def canonical_identity(serial: str) -> str | None:
     """Return the rule ID that this run's source detail gave to a reissued serial."""
     run = active.get()
     return run.targets.get(serial) if run is not None and serial in run.reissued else None
 
 
-def resolved_path(key, entries, content: bytes | None = None) -> str | None:
+def resolved_path(key, entries, detail: Detail | None = None) -> str | None:
     run = active.get()
     # A reissued serial can have a decision and one original. The caller then compares the original bytes.
     if run is None or key not in run.decisions or key not in run.originals:
@@ -340,6 +469,6 @@ def resolved_path(key, entries, content: bytes | None = None) -> str | None:
     if run.originals[key] != entries:
         raise RebuildRequired(f'Changed publication evidence: {key}')
     path, expected = run.decisions[key]
-    if content is not None and replay(run.directory, key[1], expected)[1] != content:
+    if detail is not None and blob_id(replay(run.directory, key[1], expected)[1]) != detail.blob:
         raise RebuildRequired(f'Changed verified source bytes: {key}')
     return path

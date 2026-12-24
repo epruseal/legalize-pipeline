@@ -4,7 +4,7 @@ import argparse
 import logging
 import re
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
@@ -144,8 +144,12 @@ def _is_covered(state, path: str, identity: str) -> bool:
 
 
 def _frontmatter_from_markdown(path: Path) -> dict:
+    return document_front_matter(path.read_bytes())
+
+
+def document_front_matter(content: bytes, load: Callable = load_front_matter) -> dict:
     try:
-        text = path.read_text(encoding="utf-8")
+        text = content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError:
         return {}
     if not text.startswith("---\n"):
@@ -153,16 +157,19 @@ def _frontmatter_from_markdown(path: Path) -> dict:
     frontmatter, sep, _ = text[4:].partition("\n---")
     if not sep:
         return {}
-    data = load_front_matter(frontmatter) or {}
+    data = load(frontmatter) or {}
     return data if isinstance(data, dict) else {}
 
 
 def _current_documents(repo_dir: Path) -> Iterator[tuple[str, str, dict]]:
-    for path in repo_dir.rglob("본문.md"):
-        metadata = _frontmatter_from_markdown(path)
+    from .source_run import active
+    run = active.get()
+    documents = run.documents(repo_dir) if run is not None else (
+        (path.relative_to(repo_dir).as_posix(), _frontmatter_from_markdown(path)) for path in repo_dir.rglob("본문.md"))
+    for path, metadata in documents:
         identity = admrule_identity(metadata)
         if identity:
-            yield identity, path.relative_to(repo_dir).as_posix(), metadata
+            yield identity, path, metadata
 
 
 def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | None = None) -> dict[tuple[str, str], str]:

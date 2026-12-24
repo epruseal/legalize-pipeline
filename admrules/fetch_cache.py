@@ -20,7 +20,7 @@ from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, VALID_ADMRULE_TYPES
 from .detail_xml import parse_detail
 from .git_engine import committed_serials
 from .snapshot import _source_date
-from .source_run import check_daily_limit
+from .source_run import active, check_daily_limit
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +170,8 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
             root, _raw = parse_detail(cached, context=f"cached admrul detail ID={serial_no}")
             refresh = root.findtext(".//현행여부", "").strip().upper() == "N"
         if not refresh:
+            if run := active.get():
+                run.remember(serial_no, cached)  # Each later step of this run uses this one read.
             counter.inc("cached")
             return None
     try:

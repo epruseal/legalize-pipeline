@@ -1,6 +1,5 @@
 """Current API selection, separate from publication-ordered revision history."""
 
-import hashlib
 from contextvars import copy_context
 import json
 import logging
@@ -11,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from itertools import chain
 from pathlib import Path
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from core.atomic_io import atomic_write_text
@@ -18,7 +18,10 @@ from core.atomic_io import atomic_write_text
 from . import cache
 from .api_client import SourceChanged
 from .config import CONTENT_SOURCES
-from .converter import admrule_identity, format_date, get_admrule_path, has_current_content, is_repeal_revision, reset_path_registry, xml_to_markdown
+from .converter import admrule_identity, format_date, is_repeal_revision, reset_path_registry
+
+if TYPE_CHECKING:
+    from .source_run import Detail
 
 SNAPSHOT_NAME = "current_snapshot.json"
 # One page of the current list has 100 rows. The loss of one page must stop a daily update.
@@ -37,6 +40,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     """
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import _current_documents, metadata_from_raw
+    from .source_run import active, checked_metadata, read_detail, read_metadata
 
     observed_on = datetime.now(ZoneInfo("Asia/Seoul")).date()
     previous = load_current_snapshot()
@@ -85,10 +89,10 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         if _listed_repeal(entry):
             excluded.append({"id": identity, "serial": serial, "reason": "repeal"})
             continue
-        raw = cache.get_validated_detail(serial)
-        if not raw:
+        detail = read_detail(serial)
+        if detail is None:
             raise SourceChanged(f"Missing current admrule detail: {identity}/{serial}")
-        metadata = metadata_from_raw(raw)
+        metadata = detail.metadata
         if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
             raw = get_admrule_detail(serial, refresh=True)
             metadata = metadata_from_raw(raw)
@@ -119,10 +123,10 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             remember_issue_date(entry)
             later.setdefault(identity, set()).add(serial)
 
-    paths, unlisted = {}, {}
+    documents, unlisted = {}, {}
     if repo is not None:
         for identity, path, metadata in _current_documents(repo):
-            paths[identity] = path
+            documents[identity] = (path, metadata)
             consider_later(identity, metadata)
             if identity not in seen:
                 unlisted[identity] = metadata
@@ -130,7 +134,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     # A missing search row is not proof of repeal. Recheck candidate details.
     latest = {}
     if history_entries is None:
-        candidates = (metadata_from_raw(cache.get_validated_detail(serial)) for serial in cache.list_cached_serials())
+        candidates = (read_metadata(serial) for serial in cache.list_cached_serials())
     else:
         candidates = history_entries
         if previous:
@@ -140,12 +144,11 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
                        if serial != rules.get(identity)}
             recheck.update((entry["id"], entry["serial"]) for entry in previous.get("excluded", [])
                            if entry.get("reason") == "live_detail_no_result")
-            candidates = candidates + [{**metadata_from_raw(raw), "행정규칙ID": identity}
-                                       for identity, serial in sorted(recheck)
-                                       if (raw := cache.get_validated_detail(serial))]
+            candidates = candidates + [{**detail.metadata, "행정규칙ID": identity}
+                                       for identity, serial in sorted(recheck) if (detail := read_detail(serial))]
         else:
             listed = {entry.get("행정규칙일련번호") for entry in history_entries}
-            candidates = candidates + [metadata_from_raw(cache.get_validated_detail(serial))
+            candidates = candidates + [read_metadata(serial)
                                        for serial in cache.list_cached_serials() if serial not in listed]
     for entry in candidates:
         identity = admrule_identity(entry)
@@ -182,14 +185,13 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     # The current list omits these rules, and the cached detail does not explain it.
     absent = []
     for identity, (_, serial) in sorted(latest.items()):
-        raw = cache.get_validated_detail(serial)
-        if not raw:
+        detail = read_detail(serial)
+        if detail is None:
             continue
-        metadata = metadata_from_raw(raw)
+        metadata = detail.metadata
         if admrule_identity(metadata) == identity and (metadata.get("현행여부") != "Y" or is_repeal_revision(metadata)):
             continue
         absent.append((identity, serial))
-    from .source_run import active, checked_metadata
     run = active.get()
     if run:
         # The previous selection confirmed the absence of a supplemental rule, and of an excluded rule that it does not have.
@@ -264,12 +266,12 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     refreshed = 0
     if repo is not None:
         checked = later.keys() | {entry["id"] for entry in supplemental}
-        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, checked, changed_metadata)
+        refreshed = _refresh_changed_details(rules, repo, documents, required, workers, checked, changed_metadata)
     for identity, serial in rules.items():
-        raw, metadata = _selected_detail(identity, serial)
-        if metadata.get("현행여부") == "N":
+        detail = _selected_detail(identity, serial)
+        if detail.metadata.get("현행여부") == "N":
             conflicts.append({"id": identity, "serial": serial, "reason": "current_list_detail_disagreement"})
-        if has_current_content(raw):
+        if detail.has_content:
             required.add(identity)
         elif identity in required:
             raise RuntimeError(f"Current admrule body regression: {identity}/{serial}")
@@ -379,29 +381,30 @@ def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], s
     return current[0]
 
 
-def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], required: set[str],
+def _refresh_changed_details(rules: dict, repo: Path, documents: dict[str, tuple[str, dict]], required: set[str],
                              workers: int, checked: Set[str], changed_metadata: Set[str]) -> int:
     from .api_client import get_admrule_detail
+    from .source_run import CurrentDocuments
     from .validate import _frontmatter_and_body
 
     changed = []
+    current = CurrentDocuments(repo)
     for identity, serial in rules.items():
-        raw, _ = _selected_detail(identity, serial)
-        previous = (repo / paths[identity]).read_text(encoding="utf-8") if identity in paths else ""
-        if previous:
-            metadata, _, errors = _frontmatter_and_body(previous)
-            if errors:
-                raise RuntimeError(f"Invalid published admrule: {identity}")
-            if metadata.get("본문출처") in CONTENT_SOURCES:
-                required.add(identity)
-        if identity not in checked and (identity in changed_metadata or previous != xml_to_markdown(raw)):
+        detail = _selected_detail(identity, serial)
+        path, fields = documents.get(identity, (None, {}))
+        refreshed = identity in checked or identity in changed_metadata
+        same = not refreshed and current.has(path, detail)
+        if path is not None and not same and _frontmatter_and_body(current.text(path))[2]:
+            raise RuntimeError(f"Invalid published admrule: {identity}")
+        if fields.get("본문출처") in CONTENT_SOURCES:
+            required.add(identity)
+        if identity not in checked and not same:
             changed.append((identity, serial))
 
     def refresh(item):
         identity, serial = item
         get_admrule_detail(serial, refresh=True)
-        raw, _ = _selected_detail(identity, serial)
-        if identity in required and not has_current_content(raw):
+        if not _selected_detail(identity, serial).has_content and identity in required:
             raise RuntimeError(f"Current admrule body regression: {identity}/{serial}")
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -433,18 +436,18 @@ def load_current_snapshot() -> dict | None:
     return snapshot
 
 
-def _selected_detail(identity: str, serial: str, *, body_required: bool = False) -> tuple[bytes, dict]:
-    from .import_admrules import metadata_from_raw
+def _selected_detail(identity: str, serial: str, *, body_required: bool = False) -> "Detail":
+    from .source_run import read_detail
 
-    raw = cache.get_validated_detail(serial)
-    if not raw:
+    detail = read_detail(serial)
+    if detail is None:
         raise RuntimeError(f"Missing snapshot detail: {identity}/{serial}")
-    metadata = metadata_from_raw(raw)
+    metadata = detail.metadata
     if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
         raise SourceChanged(f"Snapshot identity mismatch: {identity}/{serial}")
-    if body_required and not has_current_content(raw):
+    if body_required and not detail.has_content:
         raise RuntimeError(f"Current admrule body regression: {identity}/{serial}")
-    return raw, metadata
+    return detail
 
 
 def validate_snapshot_inputs(*, require_snapshot: bool = False) -> None:
@@ -460,21 +463,21 @@ def validate_snapshot_inputs(*, require_snapshot: bool = False) -> None:
 def _snapshot_changes(repo: Path, snapshot: dict) -> tuple[list[str], dict[str, str]]:
     from .import_admrules import _current_documents, reserve_publication_paths, publication_path
     from core.publication import publication_state
+    from .source_run import CurrentDocuments
 
     reset_path_registry()
     verified_paths = reserve_publication_paths(repo, publication_state(repo).originals, selection=snapshot["rules"])
     desired = {}
+    writes = {}
+    current = CurrentDocuments(repo)
     required = set(snapshot.get("required_body_ids", []))
     for identity, serial in sorted(snapshot["rules"].items(), key=lambda item: item[1]):
-        raw, metadata = _selected_detail(identity, serial, body_required=identity in required)
-        desired[identity] = (publication_path(metadata, verified_paths), xml_to_markdown(raw))
-    removals = {path for identity, path, _ in _current_documents(repo)
-                if identity not in desired or path != desired[identity][0]}
-    writes = {}
-    for path, markdown in desired.values():
-        target = repo / path
-        if path in removals or not target.exists() or target.read_text(encoding="utf-8") != markdown:
-            writes[path] = markdown
+        detail = _selected_detail(identity, serial, body_required=identity in required)
+        desired[identity] = path = publication_path(detail.metadata, verified_paths)
+        # A document with the body of this rule has the ID of this rule, so ``removals`` cannot have its path.
+        if not current.has(path, detail):
+            writes[path] = detail.render().decode("utf-8")
+    removals = {path for identity, path, _ in _current_documents(repo) if desired.get(identity) != path}
     return sorted(removals), writes
 
 
@@ -502,9 +505,9 @@ def _original_blob(repo: Path, oid: bytes) -> bytes:
 
 def repeal_details(repeals: Iterable[str]) -> list[dict]:
     """Return the cached metadata of the published repeals that have a detail."""
-    from .import_admrules import metadata_from_raw
+    from .source_run import read_detail
 
-    return [metadata_from_raw(raw) for serial in repeals if (raw := cache.get_validated_detail(serial))]
+    return [detail.metadata for serial in repeals if (detail := read_detail(serial))]
 
 
 def ending_repeal(revision: dict, repeals: list[dict], observed_on: date) -> dict | None:
@@ -554,13 +557,14 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     state = publication_state(repo)
     revisions = {identity: fields for identity, _, fields in documents}
     observed_on = date.fromisoformat(snapshot["observed_on"])
-    from .source_run import active, resolved_path
+    from .source_run import CurrentDocuments, active, blob_id, resolved_path
     run = active.get()
+    current = CurrentDocuments(repo)
     expected_absent = run.leaving if run else set()
     returning, repealed = set(), set()
     for identity in snapshot["rules"].keys() - revisions.keys():
         # The rule comes back to the current selection, or its first revision is now in force.
-        revision = _selected_detail(identity, snapshot["rules"][identity])[1]
+        revision = _selected_detail(identity, snapshot["rules"][identity]).metadata
         (repealed if repeal_in_force(revision, state.repeals.get(identity, {}), observed_on) else returning).add(identity)
     if repealed:
         raise RebuildRequired("Administrative rule rebuild required: "
@@ -573,41 +577,37 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     verified = {}
     destinations = {}
     for identity, serial in sorted(snapshot["rules"].items(), key=lambda item: item[1]):
-        raw, metadata = _selected_detail(identity, serial, body_required=identity in required)
-        path = publication_path(metadata, verified_paths)
-        content = xml_to_markdown(raw).encode("utf-8")
+        detail = _selected_detail(identity, serial, body_required=identity in required)
+        path = publication_path(detail.metadata, verified_paths)
         destinations[identity] = path
         originals = state.originals.get((identity, serial)) or (run.originals.get((identity, serial)) if run else None) or set()
-        source_path = resolved_path((identity, serial), originals, content)
+        source_path = resolved_path((identity, serial), originals, detail)
         if source_path is not None:
             if source_path != path:
                 raise RebuildRequired("Administrative rule source path changed")
-            verified[path] = hashlib.sha256(content).digest()
+            verified[path] = detail.blob
             continue
-        if run and run.kept.get((identity, serial)) == (path, hashlib.sha256(content).hexdigest()) or (
-                (repo / path).exists() and owners.get(path) == identity and (repo / path).read_bytes() == content):
-            verified[path] = hashlib.sha256(content).digest()  # An earlier run published or corrected this document.
+        if run and run.kept.get((identity, serial)) == (path, detail.blob) or (
+                owners.get(path) == identity and current.has(path, detail)):
+            verified[path] = detail.blob  # An earlier run published or corrected this document.
             continue
         if not originals:
             raise RebuildRequired("Administrative rule rebuild required: original publication is absent")
-        if content not in [_original_blob(repo, blob) for _, blob in originals]:
+        if detail.blob not in [blob_id(_original_blob(repo, blob)) for _, blob in originals]:
             raise RebuildRequired("Administrative rule rebuild required: selected body differs from its original publication")
-        # Keep a digest per selected body, not the body. The selection holds every current rule.
-        verified[path] = hashlib.sha256(content).digest()
+        verified[path] = detail.blob
     for identity, path in destinations.items():
         owner = owners.get(path)
         if owner is not None and owner != identity and (
                 owner not in destinations or destinations[owner] == path):
             raise RebuildRequired("Administrative rule rebuild required: selected path has another owner")
-    if any(verified.get(path) != hashlib.sha256(content.encode("utf-8")).digest() for path, content in writes.items()):
+    if any(verified.get(path) != blob_id(content.encode("utf-8")) for path, content in writes.items()):
         raise RebuildRequired("Administrative rule rebuild required: selection changed during rendering")
     stats = reconcile_current_snapshot(repo, commit=True, snapshot=snapshot, changes=(removals, writes))
-    expected = verified
-    tree = subprocess.check_output(["git", "-C", str(repo), "ls-tree", "-r", "--name-only", "-z", "HEAD"])
-    paths = [os.fsdecode(path) for path in tree.split(b"\0") if path.endswith("/본문.md".encode())]
-    actual = {path: hashlib.sha256(subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:" + path])).digest()
-              for path in paths}
-    if actual != expected:
+    tree = subprocess.check_output(["git", "-C", str(repo), "ls-tree", "-r", "-z", "HEAD"])
+    # Each record is "<mode> <type> <object>", then a tab and the path.
+    records = [record.partition(b"\t") for record in tree.split(b"\0") if record.endswith("/본문.md".encode())]
+    if {os.fsdecode(path): entry.split()[2] for entry, _, path in records} != verified:
         raise RebuildRequired("Administrative rule rebuild required: candidate differs from verified publication bytes")
     return stats
 
