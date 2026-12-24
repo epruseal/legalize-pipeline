@@ -295,7 +295,6 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
             run.forget_rendering()
     if full_run and commit:
         run.find_reregistered(repo, [*import_serials, *selection["rules"].values()])
-        import_serials = [serial for serial in import_serials if serial not in run.reregistered]
         run.removals, run.leaving = _confirm_leaving(repo, selection["rules"], import_serials, selection["observed_on"])
         run.log_revised_history(repo, selection["rules"])
         run.select_corrections(repo, selection)

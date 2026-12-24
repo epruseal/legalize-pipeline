@@ -164,6 +164,22 @@ CASES = {
         {0: dict(a=PAST, c=rev(day=0)), 1: dict(a=PAST, b=rev(day=0)), 2: dict(a=PAST, b=rev(day=0, state="past")), 4: dict(a=PAST, b=rev(day=0))},
         [(1, "", True, dict(b=PATH)), (2, "", True, {}), (4, "", True, dict(b=PATH))]),
     "더 큰 일련번호로 다시 등록": ({0: dict(b=rev(day=0)), 1: dict(c=rev(day=0))}, [(1, "c", False, dict(c=PATH))]),
+    "다른 아이디로 다시 등록": ({0: dict(a=PAST, c=rev(day=0)), 1: dict(a=PAST, b=rev("C", day=0), c=rev(day=0, state="past"))},
+                      [(1, "b", True, dict(b=PATH))]),
+    "다시 등록한 뒤 고치고 목록에서만 빠짐": (
+        {0: dict(a=PAST, c=rev(day=0)), 1: dict(a=PAST, b=rev(day=0)), 2: dict(a=PAST, b=rev(day=0, state="hidden", file="둘")),
+         3: dict(a=PAST, b=rev(day=0, file="둘"))}, [(1, "", True, dict(b=PATH)), (2, "", True, dict(b=PATH))]),
+    "다시 등록이 아닌 폐지": ({0: dict(a=PAST, c=rev(day=0)), 1: dict(a=PAST, b=repealed(0), c=rev(day=0, state="past"))},
+                     [(1, "b", True, {})]),
+    "다시 등록한 날 같은 이름의 규칙이 폐지됨": (
+        {0: dict(a=rev("C")), 1: dict(a=rev("C"), c=rev(day=1)), 2: dict(a=rev("C", state="past"), b=rev(day=1), r=repealed(2, "C"))},
+        [(1, "c", False, dict(a=PATH, c=PATH + "_제1호")), (2, "r", True, dict(b=PATH + "_제1호"))]),
+    "다시 등록해 돌아온 날 그 이름의 새 규칙": (
+        {0: dict(a=PAST, c=rev(day=0)), 1: dict(a=PAST), 2: dict(a=PAST, b=rev(day=0), r=rev("C", day=2))},
+        [(1, "", True, {}), (2, "r", True, dict(b=PATH, r=PATH + "_제1호"))]),
+    "기관을 옮겨 다시 등록한 날 그 이름의 새 규칙": (
+        {0: dict(a=PAST, c=rev(day=0)), 1: dict(a=PAST, b=rev(day=0, org="금융위원회"), r=rev("C", day=1, org="금융위원회"))},
+        [(1, "r", True, dict(b=MOVED, r=MOVED + "_제1호"))]),
     "옛 형식 과거 판": ({0: dict(a=PAST, b=rev())}, []),
     "폐지로 잘못 게시한 판": ({}, []),
 }
@@ -220,6 +236,12 @@ REQUESTS = {
     "다시 등록한 뒤 되돌림": "1:b 2:c",
     "다시 등록한 규칙이 빠졌다가 돌아옴": "1:b 2:b 4:b",
     "더 큰 일련번호로 다시 등록": "1:c",
+    "다른 아이디로 다시 등록": "1:bc",
+    "다시 등록한 뒤 고치고 목록에서만 빠짐": "1:b 2:b 2':b",
+    "다시 등록이 아닌 폐지": "1:bc",
+    "다시 등록한 날 같은 이름의 규칙이 폐지됨": "1:c 2:br",
+    "다시 등록해 돌아온 날 그 이름의 새 규칙": "1:c 1':c 2:br",
+    "기관을 옮겨 다시 등록한 날 그 이름의 새 규칙": "1:br",
     "옛 형식 과거 판": "2:a",
 }
 RECEIVED = {1: ["상태 N으로 바뀜", "상태 정정 뒤 시행 전 폐지"], 2: ["기관 정정", "첨부 정정", "옛 형식 과거 판"]}  # The cache lost these details, so the update asks again.
@@ -404,6 +426,7 @@ def test_each_source_change_is_published_once(tmp_path, monkeypatch, caplog):
     assert {key: value for key, value in state.items() if key in originals} == originals
     assert all(len(value) == 1 for key, value in state.items() if key not in originals)
     # The update received this past revision again. It differs from the publication, and the run continued.
+    assert f"{world.serials['작은 일련번호로 다시 등록', 'b']} is a published issue with a smaller serial" in caplog.text
     assert re.search(rf"the history stays: count=\d+ serials=.*\b{world.serials['옛 형식 과거 판', 'a']}\b", caplog.text)
 
 
@@ -427,11 +450,13 @@ STOPS = {
 }
 
 
-@pytest.mark.parametrize("change", [dict(name="{} 새 이름"), dict(day=-1), dict(number=("제1호", "제2호")), dict(code=("1160100", "1160101"))])
-def test_a_smaller_serial_of_another_issue_stops(tmp_path, monkeypatch, change):
-    """The edition fields must all agree (#232)."""
+@pytest.mark.parametrize("first, change", [
+    ({}, dict(name="{} 새 이름")), ({}, dict(day=-1)), ({}, dict(number=("제1호", "제2호"))), ({}, dict(code=("1160100", "1160101"))),
+    (dict(b=repealed(0, "C")), {})])
+def test_a_smaller_serial_of_another_issue_stops(tmp_path, monkeypatch, first, change):
+    """The edition fields must all agree, and history must not give the serial to another rule (#232)."""
     old, new = change.pop("number", None) or change.pop("code", ("", ""))
-    world = World(tmp_path, monkeypatch, {"규정": {0: dict(a=PAST, c=rev(day=0)), 1: dict(a=PAST, b=rev(**{"day": 0, **change}))}, "기준": {}})
+    world = World(tmp_path, monkeypatch, {"규정": {0: dict(a=PAST, c=rev(day=0), **first), 1: dict(a=PAST, b=rev(**{"day": 0, **change}))}, "기준": {}})
     source, rows, serial = world.source, world.rows, world.serials["규정", "b"]
     world.publish_first_day()
     world.run()
@@ -440,7 +465,7 @@ def test_a_smaller_serial_of_another_issue_stops(tmp_path, monkeypatch, change):
         {**row, "발령번호": new} if row["행정규칙일련번호"] == serial and new.startswith("제") else row for row in rows(*args, **kwargs)])
     world.day = 1
     head = git(world.repo, "rev-parse", "HEAD")
-    with pytest.raises((RebuildRequired, SourceChanged), match="original publication is absent|revision conflict"):
+    with pytest.raises((RebuildRequired, SourceChanged), match="original publication is absent|revision conflict|published serial identity changed"):
         world.run()
     assert git(world.repo, "rev-parse", "HEAD") == head
 

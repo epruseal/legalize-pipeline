@@ -206,6 +206,8 @@ def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | 
     if run is not None:
         # The import can replace a document that this run keeps. A body that is an original again gets the original path.
         paths.update((key, path) for key, (path, _) in run.kept.items())
+        # A corrected document can have no original (#123, #232). A new revision must not take its path.
+        paths.update((key, path) for key, (path, _) in run.decisions.items())
     for path, identity in owners.items():
         if selection is None or identity not in selection:
             reserve_path(path, identity)

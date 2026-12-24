@@ -298,15 +298,17 @@ class SourceRun:
         """Find each revision without an original that is a published issue with a smaller serial (#232).
 
         The source registered the issue again. History already has it, and cannot take a smaller serial after it.
-        The rule ID and the edition fields must agree. A larger serial is a new revision.
+        The rule ID and the edition fields must agree. A larger serial is a new revision. A serial that history
+        gives to a repeal or to another rule ID is not such a revision.
         """
         from core.publication import publication_state, read_blob
         from .identity_reissue import edition
 
         state = publication_state(repo)
-        originals = {serial for _, serial in state.originals}
+        originals, evidence = {serial for _, serial in state.originals}, revision_evidence(state)
         candidates = [(serial, detail) for serial in dict.fromkeys(serials) if serial not in originals
-                      and (detail := self.detail(serial)) is not None and not is_repeal_revision(detail.metadata)]
+                      and (detail := self.detail(serial)) is not None and not is_repeal_revision(detail.metadata)
+                      and evidence.get(serial, set()) <= {("admrules", detail.metadata['행정규칙ID'])}]
         published = {detail.metadata['행정규칙ID']: {} for _, detail in candidates}
         for (identity, serial), entries in state.originals.items():
             if identity in published:
