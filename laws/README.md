@@ -17,7 +17,7 @@
 | `audit_cache_vs_repo.py` | 캐시와 결과 저장소의 본문 누락/경로 drift 감사 |
 | `update.py` | 증분 업데이트 (최근 N일) |
 | `current_list.py` | 현행 목록과 게시 이력 비교 (`update.py`가 사용) |
-| `holds.py` | 앞 판을 받지 못한 법령의 뒤 판 보류 (`update.py`와 `audit_history_vs_git.py`가 사용) |
+| `holds.py` | 앞 판을 받지 못한 법령의 뒤 판 보류 (`update.py`와 `audit_*` 두 점검이 사용) |
 | `rebuild.py` | Git 히스토리 재구성 (시간순 커밋) |
 | `generate_metadata.py` | metadata.json, stats.json 생성 |
 | `validate.py` | 유효성 검증 (frontmatter, Unicode, 정합성) |
@@ -155,7 +155,7 @@ python -m laws.update --no-compare-current
 - **로그:** 보류한 판마다 `Hold MST=... law_id=...` 줄에 제목과 이유를 적습니다. 비교가 보류한 법령은 `Hold law_id=...` 줄에 적습니다. 끝의 `Update done:` 줄에 보류한 법령 수(`held`)가 있습니다. 종료 코드가 0이어도 이 수를 확인합니다.
 - **종료 코드:** 검색 기간 밖에서 찾은 미게시 판의 상세를 받지 못하면 나머지를 게시하고 metadata를 저장한 뒤 비영 종료합니다. 받지 못한 MST는 `Unpublished versions without a detail` 줄에 있습니다. 복구 대기나 목록 오류도 있으면 그 오류로 종료합니다. 첨부 대기가 있으면 첨부 대기로 종료하고 metadata, 위의 `Unpublished versions` 줄과 `Update done:` 줄을 남기지 않습니다. 검색 기간 안의 판이나 연혁 목록을 받지 못했거나, 응답에 법령ID가 없는 것(#205)만으로는 비영 종료하지 않습니다.
 - **검색 기간이 지난 뒤:** 뒤 판의 상세가 캐시에 있으면 캐시 보충(`--backfill-missing-from-cache`)이 그 앞의 미게시 판과 함께 매일 다시 시도합니다. 앞 판을 받을 때까지 보류도 이어집니다. 상세가 캐시에 없고 시행 전인 판은 시행되어 현행 목록에 나온 뒤에야 비교가 다시 찾습니다.
-- **정기 워크플로의 push(#226):** 보류한 판은 상세와 연혁이 캐시에 있어도 `laws.audit_history_vs_git --fail-on-any-valid-missing`의 실패로 세지 않습니다. update가 보류한 판의 MST와 이유를 `.held_msts.json`에 적고, 점검은 이 파일에 있는 미게시 판을 뺀 나머지만 실패로 셉니다. 뺀 판은 수(`held`)와 MST, 이유를 출력합니다. update는 시작할 때 이 파일을 지우고 마지막에 새로 쓰므로, 도중에 멈춘 실행 뒤에는 뺄 판이 없습니다. 파일이 없거나 깨졌을 때도 같습니다. `--dry-run`은 이 파일을 바꾸지 않습니다. `--backfill-missing-from-cache` 없이 돌린 update는 비교가 보류한 법령의 판을 다 적지 못할 수 있고, 적히지 않은 판은 점검이 실패로 셉니다. `missing_in_git_with_valid_detail`과 `--fail-on-long-term-missing`은 보류한 판도 셉니다. 위의 비영 종료가 있는 날에는 워크플로가 이 점검 전에 멈추고 push하지 않습니다.
+- **정기 워크플로의 push(#226):** 보류한 판은 상세와 연혁이 캐시에 있어도 `laws.audit_history_vs_git --fail-on-any-valid-missing`의 실패로 세지 않습니다. update가 보류한 판의 MST와 이유를 `.held_msts.json`에 적고, 점검은 이 파일에 있는 미게시 판을 뺀 나머지만 실패로 셉니다. 뺀 판은 수(`held`)와 MST, 이유를 출력합니다. 앞 단계의 `laws.audit_cache_vs_repo`도 이 파일에 있는 미게시 판이 캐시에 없는 것으로 보고 비교하며, 뺀 판을 똑같이 출력합니다. 그래서 게시한 적이 없는 법령이나 제목이 바뀐 법령을 보류해도 이 점검이 실패하지 않습니다. update는 시작할 때 이 파일을 지우고 마지막에 새로 쓰므로, 도중에 멈춘 실행 뒤에는 뺄 판이 없습니다. 파일이 없거나 깨졌을 때도 같습니다. 저장소, 컴파일러, 첨부 선택을 확인하는 단계에 걸려 수집을 시작하지 못한 실행은 앞 실행의 파일을 그대로 둡니다. `--dry-run`은 이 파일을 바꾸지 않습니다. `--backfill-missing-from-cache` 없이 돌린 update는 비교가 보류한 법령의 판을 다 적지 못할 수 있고, 적히지 않은 판은 점검이 실패로 셉니다. 출력의 `missing_in_git_with_valid_detail=` 줄과 `--fail-on-long-term-missing`은 보류한 판도 세고, 끝의 `audit failed:`에 나오는 수는 보류한 판을 뺀 것입니다. 위의 비영 종료가 있는 날에는 워크플로가 이 점검 전에 멈추고 push하지 않습니다.
 - **한계:** 옛 제목의 목록에만 있는 판이 실패하고 뒤 판의 제목이 바뀌었으면, 비교가 없거나 두 판이 모두 시행 전일 때 뒤 판을 막지 못합니다.
 
 ### Git 히스토리 재구성

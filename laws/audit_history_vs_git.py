@@ -478,7 +478,7 @@ def audit(
         long_term_missing=long_term_missing,
         recent_days=recent_days,
         cutoff_date=cutoff.strftime("%Y%m%d"),
-        held={record.mst: str(held[record.mst]) for record in missing_with_detail if record.mst in held},
+        held={record.mst: held[record.mst] for record in missing_with_detail if record.mst in held},
     )
 
 

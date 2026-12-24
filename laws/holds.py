@@ -23,12 +23,13 @@ def save_held(msts: dict[str, str]) -> None:
 
 
 def load_held(cache_dir: Path) -> dict[str, str]:
-    """Return the held MSTs. Without a usable file no version is held, so that the audit fails (#226)."""
+    """Return the held MSTs with the reasons. A missing or damaged file gives none, so that the audit fails (#226)."""
     try:
         held = json.loads((cache_dir / HELD_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return held if isinstance(held, dict) else {}
+    usable = isinstance(held, dict) and all(isinstance(reason, str) and reason for reason in held.values())
+    return held if usable else {}
 
 
 def row_order(row: dict) -> tuple | None:
