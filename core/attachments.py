@@ -65,6 +65,11 @@ _FENCE_RE = re.compile(r"^ {0,3}(```|~~~)")
 _EMPTY_PART_RE = re.compile(
     rb"\s+|\xef\xbb\xbf|(?P<script><script\b[^>]*>.*?</script\s*>)|<title\b[^>]*>.*?</title\s*>|<!--.*?-->"
     rb"|<(?:!doctype|meta|/?(?:html|head|body))\b[^>]*>", re.IGNORECASE | re.DOTALL)
+# An original with one of these names can start with "<". With a different name, such as .hwp, only error pages did (#234).
+_HTML_NAMES = (".htm", ".html", ".txt", ".bak")
+# The source kept these pages of other servers as the originals, with the names of the originals (#234).
+_NOTICES = tuple(text.encode(charset) for charset in ("utf-8", "cp949")
+                 for text in ("요청하신 페이지를 찾을 수 없습니다", "웹 보안 정책 위반"))
 
 
 class AttachmentCacheError(RuntimeError):
@@ -496,12 +501,11 @@ def _is_script_page(content: bytes) -> bool:
     return script and end == len(content)
 
 
-def _has_text_name(headers) -> bool:
-    """Tell whether the source names the body as an HTML or text attachment."""
+def _attachment_name(headers) -> str:
+    """Return the file name in lower case if the source sends the body as an attachment, or an empty string."""
     header = Message()
     header["Content-Disposition"] = headers.get("Content-Disposition") or ""
-    name = header.get_filename("").strip().lower()
-    return header.get_content_disposition() == "attachment" and name.endswith((".htm", ".html", ".txt"))
+    return header.get_filename("").strip().lower() if header.get_content_disposition() == "attachment" else ""
 
 
 @dataclass
@@ -683,13 +687,13 @@ def _judge_body(content: bytes, headers, attempts: int) -> FetchResult:
         if (length.strip().lstrip("0") or "0") != str(len(content)):
             return failed("truncated")
     detected = detect_format(content)
-    if detected == "unknown" and _is_script_page(content):
-        return failed("html_error")
-    if detected == "unknown" and not _has_text_name(headers):
-        if _looks_like_html(content):
+    if detected == "unknown":
+        name = _attachment_name(headers)
+        if _is_script_page(content) or _looks_like_html(content) and (
+                not name.endswith(_HTML_NAMES) or any(notice in content for notice in _NOTICES)):
             return failed("html_error")
         content_type = (headers.get("Content-Type") or "").strip().lower()
-        if content_type.startswith("text/") or content_type.startswith("application/json"):
+        if not name and content_type.startswith(("text/", "application/json")):
             return failed("text_error")
     return FetchResult("ok", attempts, content=content, format=detected, http_status=200)
 

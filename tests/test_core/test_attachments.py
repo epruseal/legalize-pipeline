@@ -879,6 +879,12 @@ TEXT_TYPE, HTML_TYPE = "txt/plain;;charset=UTF-8", "text/html;;charset=UTF-8"
     (".htm", HTML_TYPE, "별표 1".encode("cp949")),
     (".txt", TEXT_TYPE, "<별지 제1호 서식><삭제 2008.03.17>".encode("cp949")),
     (".txt", "text/plain", "[별지 제1호서식]".encode()),
+    (".bak", HTML_TYPE, "<html><body>문화산업과</body></html>".encode("cp949")),
+    (".tif", HTML_TYPE, b"II*\x00\x08\x00\x00\x00"),
+    (".rtf", HTML_TYPE, b"{\\rtf1\\ansi\\ansicpg949 1}"),
+    (".mht", HTML_TYPE, b"From: <1>\r\nMIME-Version: 1.0\r\n"),
+    (".wmf", "application/json", b"\xd7\xcd\xc6\x9a\x00\x00"),
+    (".27", HTML_TYPE, b"1"),
 ])
 def test_text_original_is_kept(tmp_path, name, content_type, body):
     fetcher, _, _ = _fetcher(FakeResponse(200, body, _named(name, content_type)))
@@ -904,6 +910,20 @@ def test_script_page_is_not_an_original(tmp_path, name, content_type, body):
     assert meta["reason"] == "html_error"
 
 
+# The source keeps such pages of other servers as the originals, with the names of the originals (#234).
+@pytest.mark.parametrize("notice,charset", [
+    ("요청하신 페이지를 찾을 수 없습니다. 찾으시려는 페이지", "cp949"),
+    ("요청하신 페이지를 찾을 수 없습니다.", "utf-8"),
+    ("요청하신 페이지는 웹 보안 정책 위반에 따라 차단 조치 되었습니다.", "utf-8"),
+    ("웹 보안 정책 위반", "cp949"),
+])
+@pytest.mark.parametrize("name", [".hwp", ".html", ".txt"])
+def test_notice_page_is_not_an_original(tmp_path, name, notice, charset):
+    body = b"\r\n\r\n<html><head><title>1</title></head><body><p>" + notice.encode(charset) + b"</p></body></html>"
+    meta, _ = _fetch_failure(tmp_path, FakeResponse(200, body, _named(name, HTML_TYPE)))
+    assert meta["reason"] == "html_error"
+
+
 def test_script_page_check_is_linear():
     """A pattern that starts again at each open tag needs minutes for this body."""
     start = time.process_time()
@@ -922,16 +942,21 @@ def test_script_page_check_is_linear():
     ("attachment", False),
     ('inline; filename="a.html"', False),
     ('attachment; name="a.html"', False),
-    ('attachment; filename="a.hwp"; name="a.html"', False),
-    ('attachment; filename="a.html.hwp"', False),
-    ('attachment; filename="html"', False),
+    ('attachment; filename=""', False),
 ])
 @pytest.mark.parametrize("body,reason", [(b"<html>maintenance</html>", "html_error"), (b"maintenance", "text_error")])
-def test_text_is_kept_only_with_the_name_of_a_text_attachment(tmp_path, disposition, kept, body, reason):
+def test_text_is_kept_only_with_the_name_of_an_attachment(tmp_path, disposition, kept, body, reason):
     headers = {"Content-Type": "text/html"} | ({"Content-Disposition": disposition} if disposition else {})
     fetcher, _, _ = _fetcher(FakeResponse(200, body, headers))
     assert att.fetch_key(fetcher, tmp_path, "9") == ("fetched" if kept else "failed")
     assert kept or att.read_meta(att.key_dir(tmp_path, "9"), "9")["reason"] == reason
+
+
+@pytest.mark.parametrize("name", ["a.hwp", "a.html.hwp", "html", 'a.hwp"; name="a.html', "a.tif", "a.rtf", "a.xls"])
+def test_html_is_kept_only_with_the_name_of_a_text_attachment(tmp_path, name):
+    headers = {"Content-Disposition": f'attachment; filename="{name}"', "Content-Type": HTML_TYPE}
+    meta, _ = _fetch_failure(tmp_path, FakeResponse(200, b"<html>1</html>", headers))
+    assert meta["reason"] == "html_error"
 
 
 def test_fetch_unknown_binary_is_kept(tmp_path):
@@ -940,8 +965,9 @@ def test_fetch_unknown_binary_is_kept(tmp_path):
     assert att.read_meta(att.key_dir(tmp_path, "9"), "9")["format"] == "unknown"
 
 
-def test_known_format_html_like_text_type_is_kept(tmp_path):
-    fetcher, _, _ = _fetcher(FakeResponse(200, PDF, _named(".txt", "text/html")))
+@pytest.mark.parametrize("headers", [_named(".txt", "text/html"), {"Content-Type": "text/html"}])
+def test_known_format_html_like_text_type_is_kept(tmp_path, headers):
+    fetcher, _, _ = _fetcher(FakeResponse(200, PDF, headers))
     assert att.fetch_key(fetcher, tmp_path, "9") == "fetched"
     assert att.read_meta(att.key_dir(tmp_path, "9"), "9")["format"] == "pdf"
 
