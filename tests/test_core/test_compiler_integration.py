@@ -135,7 +135,8 @@ def test_real_laws_empty_cache_failure_and_repair(environment, monkeypatch):
         return original_mark(*args, **kwargs)
     monkeypatch.setattr(failures, 'mark_failed', record_attempt)
     for attempt in range(2):
-        assert update.update(augment_history=False, compiler_manifest=manifest, compiler_attachments='off') == 0
+        with pytest.raises(update.IncompleteUpdate, match='errors=1, failures=0, held=0'):
+            update.update(augment_history=False, compiler_manifest=manifest, compiler_attachments='off')
         assert git(repo, 'rev-parse', 'HEAD') == original
         assert (repo / 'kr' / '검증법' / '법률.md').read_bytes() == body
         assert not git(repo, 'status', '--porcelain')
