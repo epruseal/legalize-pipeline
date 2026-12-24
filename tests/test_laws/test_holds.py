@@ -167,6 +167,31 @@ def test_cached_version_list_is_usable(repo, upstream, caplog, run):  # noqa: F8
 
 
 @COMPARE
+@pytest.mark.parametrize("saved_page", [False, True])
+def test_old_version_of_the_trademark_act(repo, upstream, monkeypatch, caplog, run, compare, saved_page):  # noqa: F811
+    """An amendment lists MST 67867 again. Only its saved error page makes the run fail (#64, #205)."""
+    class Today(date):
+        @classmethod
+        def today(cls):
+            return cls(2027, 1, 15)
+
+    monkeypatch.setattr(detail_failure_allowlist, "date", Today)
+    detail_failure_allowlist.load_allowlist.cache_clear()
+    upstream.add("67867", "19340326")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "200")
+    if saved_page:
+        cache.put_detail("67867", b"<html><head/></html>")
+    else:
+        upstream.broken.add("67867")
+        monkeypatch.setitem(detail_failure_allowlist.load_allowlist()["67867"], "expected_error", "upstream detail failure")
+    damaged = current_list.CurrentListError if compare == "damaged" else None
+    assert run(compare) is (damaged or (update.IncompleteUpdate if saved_page else None))
+    assert commits(repo) == ["200", "300"] and not held(caplog)
+
+
+@COMPARE
 @pytest.mark.parametrize("case, published", [
     ("no law", True), ("known", True), ("expired", False), ("other error", False)])
 def test_version_that_upstream_never_gives(repo, upstream, monkeypatch, caplog, run, compare, case, published):  # noqa: F811
