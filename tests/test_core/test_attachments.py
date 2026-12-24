@@ -837,7 +837,7 @@ def test_fetch_redirect_without_location_is_final_status(tmp_path):
 
 
 def test_fetch_empty_body(tmp_path):
-    meta, _ = _fetch_failure(tmp_path, FakeResponse(200, b""))
+    meta, _ = _fetch_failure(tmp_path, FakeResponse(200, b"", _named(".txt", TEXT_TYPE)))
     assert (meta["reason"], meta["http_status"]) == ("empty_body", 200)
 
 
@@ -892,6 +892,7 @@ def test_text_original_is_kept(tmp_path, name, content_type, body):
     SOURCE_ERROR,
     b"\xef\xbb\xbf" + SOURCE_ERROR,
     b"\r\n\xef\xbb\xbf" + SOURCE_ERROR,
+    b"\n<!-- 1 -->\n" + SOURCE_ERROR + b"\n<!-- 2 -->\n\n",
     b"<SCRIPT>alert('1')</SCRIPT>\n<script>history.go(-1)</script>\n<script></SCRIPT >",
     # The detail address of the source sends this shape.
     b'<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head>\n<title>Error</title><!-- 1 -->'
@@ -912,7 +913,9 @@ def test_script_page_check_is_linear():
 
 @pytest.mark.parametrize("disposition,kept", [
     ('attachment; filename="a.html"', True),
-    ("ATTACHMENT;filename=a.txt", True),
+    ("ATTACHMENT;filename=a.TXT", True),
+    ('attachment; filename="a.HTM"', True),
+    ('attachment; filename="' + "별표 갂뀅.html".encode("cp949").decode("latin-1") + '"', True),  # Raw CP949 bytes.
     ('attachment; filename="a;b.htm"; size=8', True),
     ("attachment; filename*=UTF-8''%EB%B3%84%ED%91%9C.html", True),
     (None, False),
