@@ -310,8 +310,9 @@ class SourceRun:
     def restore_held(self, repo: Path, cause: Hold | None = None) -> bool:
         """Put each unclear rule back to its published document, or stop the update (#190).
 
-        Return whether this changed the held rules. A later answer can connect another rule to a hold. A hold has all rule IDs and serials that the lists, the details and the documents connect. Each answer about
+        A hold has all rule IDs and serials that the lists, the details and the documents connect. Each answer about
         them must be valid by itself, and a cached detail must still give each published document.
+        Return whether this changed the held rules, because a later answer can connect another rule to a hold.
         """
         from core.publication import publication_state, read_blob
         from .import_admrules import _current_documents
