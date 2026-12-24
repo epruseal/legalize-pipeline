@@ -168,7 +168,9 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     del state
     from . import cache
     # History keeps each published revision. Import only the others (#180).
-    serials = [serial for serial in dict.fromkeys([*serials, *selection["rules"].values()]) if serial not in evidence]
+    run = source_run.active.get()
+    known = evidence.keys() | (run.reregistered.keys() if run else set())
+    serials = [serial for serial in dict.fromkeys([*serials, *selection["rules"].values()]) if serial not in known]
     exempt = _require_published_details(cache, evidence)
     if first_handoff:
         verify_history(repo, originals, evidence, selected=set(selection["rules"].values()), exempt=exempt)
@@ -179,7 +181,6 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
         from core.publication import hand_over_state
         try:
             hand_over_state(repo, candidate)
-            run = source_run.active.get()
             if run and run.removals:
                 # Remove them before the import, so that a new document can take a free path (#123).
                 commit_current_tree(candidate, run.removals, {}, selection["observed_on"])
@@ -293,6 +294,7 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         if run is not None:
             run.forget_rendering()
     if full_run and commit:
+        run.find_reregistered(repo, [*import_serials, *selection["rules"].values()])
         run.removals, run.leaving = _confirm_leaving(repo, selection["rules"], import_serials, selection["observed_on"])
         run.log_revised_history(repo, selection["rules"])
         run.select_corrections(repo, selection)

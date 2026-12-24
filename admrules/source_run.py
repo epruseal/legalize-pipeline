@@ -215,6 +215,7 @@ class SourceRun:
         self.originals = {}
         self.details = {}  # The Detail of each serial that this collection has read. See remember().
         self.kept = {}  # The path and blob ID of each selected document that is already right, by key.
+        self.reregistered = {}  # The originals of the same issue, by smaller serial. See find_reregistered().
 
     @staticmethod
     def _unpublished() -> Path:
@@ -293,6 +294,36 @@ class SourceRun:
             raise RebuildRequired(f'Changed source XML: {serial}')
         return raw
 
+    def find_reregistered(self, repo: Path, serials) -> None:
+        """Find each revision without an original that is a published issue with a smaller serial (#232).
+
+        The source registered the issue again. History already has it, and cannot take a smaller serial after it.
+        The rule ID and the edition fields must agree. A larger serial is a new revision. A serial that history
+        gives to a repeal or to another rule ID is not such a revision.
+        """
+        from core.publication import publication_state, read_blob
+        from .identity_reissue import edition
+
+        state = publication_state(repo)
+        originals, evidence = {serial for _, serial in state.originals}, revision_evidence(state)
+        candidates = [(serial, detail) for serial in dict.fromkeys(serials) if serial not in originals
+                      and (detail := self.detail(serial)) is not None and not is_repeal_revision(detail.metadata)
+                      and evidence.get(serial, set()) <= {("admrules", detail.metadata['행정규칙ID'])}]
+        published = {detail.metadata['행정규칙ID']: {} for _, detail in candidates}
+        for (identity, serial), entries in state.originals.items():
+            if identity in published:
+                published[identity][serial] = entries
+        for serial, detail in candidates:
+            identity = detail.metadata['행정규칙ID']
+            larger = [entry for other, entries in published[identity].items()
+                      if other.isdecimal() and int(other) > int(serial) for entry in entries]
+            if not larger or (issue := edition(detail.render())) is None:
+                continue
+            if same := frozenset(entry for entry in larger if edition(read_blob(repo, entry[1])) == issue):
+                self.reregistered[serial] = same
+                logging.getLogger(__name__).warning("Admrule %s/%s is a published issue with a smaller serial; the history stays",
+                                                    identity, serial)
+
     def select_corrections(self, repo: Path, snapshot: dict) -> None:
         """Find each published current revision that differs from its originals and from its current document.
 
@@ -307,7 +338,7 @@ class SourceRun:
         evidence = revision_evidence(state)
         documents = {identity: path for identity, path, _ in _current_documents(repo)}
         for identity, serial in snapshot["rules"].items():
-            if serial not in evidence:
+            if serial not in evidence and serial not in self.reregistered:
                 continue
             blob = self.detail(serial).blob
             if identity in documents and state.paths.get(documents[identity].encode()) == blob:
@@ -324,7 +355,9 @@ class SourceRun:
                 continue
             if len(published) > 1:
                 raise RebuildRequired(f"Ambiguous source identity: {identity}/{serial}")
-            if not entries:
+            if serial in self.reregistered:
+                entries = self.reregistered[serial]
+            elif not entries:
                 # The source changed only the rule ID (#123). Correct the document, and do not publish it again.
                 entries = next(iter(published.values()), set())
                 content = self.detail(serial).render()
