@@ -208,6 +208,7 @@ class SourceRun:
         self.directory = unpublished / uuid4().hex
         self.observed = {}
         self.missing = set()
+        self.withdrawn = set()  # Held revisions that have no detail and that no history list has.
         self.details = {}  # The Detail of each serial that this collection has read. See remember().
         self.rows = []  # The rows of the lists.
         self.unclear = []  # The rules without a decision: their IDs, the serials of the answers, and the reason.
@@ -390,8 +391,53 @@ class SourceRun:
             held.append(dict(ids=sorted(item['ids']), rules=item['rules'], name=item['name'], reason=item['reason'],
                              unpublished=item['unpublished'], since=since))
         released = [old | {'unpublished': rest} for old in before if (rest := {
-            serial: issued for serial, issued in old['unpublished'].items() if serial not in self.held_serials | self.missing})]
+            serial: issued for serial, issued in old['unpublished'].items() if serial not in self.held_serials | self.withdrawn})]
         return held, released
+
+    def published_documents(self, repo: Path) -> dict[str, tuple[str, bytes, str]]:
+        """Return the path, the blob ID and the serial of each document, by rule ID."""
+        from core.publication import publication_state
+        from .import_admrules import _current_documents
+
+        paths = publication_state(repo).paths
+        return {identity: (path, paths[path.encode()], str(fields.get('행정규칙일련번호') or ''))
+                for identity, path, fields in _current_documents(repo)}
+
+    def verify_candidate(self, documents: dict, published, candidate: Path) -> None:
+        """Compare the candidate with HEAD, and stop the update if it breaks a hold (#190).
+
+        Use only the list rows, the responses and the last snapshot, not the connections of restore_held(). Thus an
+        error in the decisions cannot delete the document of a held rule, or lose a revision that is not published.
+        """
+        from core.publication import publication_state
+        from .import_admrules import metadata_from_raw
+
+        record = cache.CACHE_DIR / 'current_snapshot.json'  # Until the publication, this is the last one.
+        last = json.loads(record.read_text(encoding='utf-8')) if record.exists() else {}
+        waiting = {serial for item in [*last.get('held', []), *last.get('released', [])] for serial in item['unpublished']}
+        if not self.holds and not waiting:
+            return
+        named = {}  # The rule IDs that the lists and the responses give for each serial.
+        for row in self.rows:
+            named.setdefault(row['행정규칙일련번호'], set()).add(admrule_identity(row))
+        for path in self.directory.glob('*.xml'):
+            named.setdefault(path.name.partition('.')[0], set()).add(admrule_identity(metadata_from_raw(path.read_bytes())))
+        ids, serials = self.held_ids, self.held_serials
+        after, evidence, wrong = self.published_documents(candidate), revision_evidence(publication_state(candidate)), []
+        for identity, document in documents.items():
+            if identity in ids or document[2] in serials:
+                if after.get(identity) != document:
+                    wrong.append(f'changed document {identity}/{document[2]}')
+            elif identity not in after and any(serial in serials or owners & ids for serial, owners in named.items()
+                                               if serial == document[2] or identity in owners):
+                wrong.append(f'deleted document {identity}/{document[2]}')
+        for serial in evidence.keys() - published:
+            if serial in serials or ids & (named.get(serial, set()) | {identity for _, identity in evidence[serial]}):
+                wrong.append(f'published revision {serial}')
+        kept = {serial for item in self.holds for serial in item['unpublished']}
+        wrong += [f'lost revision {serial}' for serial in waiting - evidence.keys() - kept - self.withdrawn]
+        if wrong:
+            raise RebuildRequired(f'The candidate breaks a hold of administrative rules: {sorted(wrong)}')
 
     def verify_target(self, serial: str) -> None:
         """Reject a response that cannot correct a current document."""

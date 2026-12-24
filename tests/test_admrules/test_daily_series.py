@@ -911,6 +911,42 @@ def test_a_stopped_publication_loses_no_unpublished_revision(tmp_path, monkeypat
     assert set(world.held()) == {"보류"} and world.run() == []
 
 
+@pytest.mark.parametrize("broken, reason", [
+    ("document", "changed document"), ("answer", "deleted document"), ("revision", "published revision"), ("record", "lost revision")])
+def test_a_wrong_decision_about_a_hold_does_not_reach_the_branch(tmp_path, monkeypatch, broken, reason):
+    """Break one decision at a time. Only the last check can then stop the publication."""
+    world = World(tmp_path, monkeypatch, {
+        "하나": {1: dict(a=A, b=rev(day=1)), 20: dict(a=PAST, b=rev(day=1, state="past"), c=rev(day=20))},
+        "둘": {0: dict(a=rev(state="stale")), 1: dict(a=rev(state="past", wrong="detail:하나") if broken == "answer" else A)}, "기준": {1: dict(a=PAST, b=rev(day=1))}})
+    world.publish_first_day()
+    world.run()
+    world.day = 1
+    leaving, publish, restore = update._confirm_leaving, update._publish_incremental, source_run.SourceRun.restore_held
+    with monkeypatch.context() as patch:
+        if broken == "document":
+            path = world.documents()[world.serials["하나", "a"]][0] + "/본문.md"
+            patch.setattr(update, "_confirm_leaving", lambda *args: ([*leaving(*args)[0], path], leaving(*args)[1]))
+            patch.setattr(snapshot, "reconcile_published_selection", lambda *args: dict(snapshot_deleted=0, snapshot_committed=0))
+            patch.setattr(update, "require_current_snapshot", lambda *args: None)
+        elif broken == "answer":
+            patch.setattr(source_run.SourceRun, "restore_held", lambda run, repo, cause=None: bool(cause) and restore(run, repo, cause))
+        elif broken == "revision":
+            cache.put_detail(world.serials["하나", "b"], world.source(world.serials["하나", "b"]))
+            patch.setattr(update, "_publish_incremental", lambda repo, serials, *args, **kwargs: publish(
+                repo, [*serials, world.serials["하나", "b"]], *args, **kwargs))
+        else:
+            world.run()
+            world.day = 20
+            patch.setattr(update, "_find_held", lambda *args: [])
+        before = git(world.repo, "rev-parse", "HEAD"), contents(cache.CACHE_DIR)
+        with pytest.raises(RebuildRequired, match=f"The candidate breaks a hold of administrative rules: .*{reason}"):
+            world.run()
+        assert (git(world.repo, "rev-parse", "HEAD"), contents(cache.CACHE_DIR)) == before
+    world.run()
+    assert {serial for serial, kinds in publication.revision_evidence(publication.publication_state(world.repo)).items()} >= {
+        world.serials["기준", "b"], *([world.serials["하나", "b"]] if broken == "record" else [])}
+
+
 def test_the_same_disagreement_again_stops_the_update(tmp_path, monkeypatch):
     """A hold must change the next decision. If it does not, the update must not repeat it."""
     world = World(tmp_path, monkeypatch, {"규정": {}, "기준": {}})

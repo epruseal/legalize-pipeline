@@ -168,6 +168,7 @@ def _find_held(run: source_run.SourceRun, published: Container[str], listed: set
                     if listed_history({serial}, {None}):  # The source can also have changed the issue date.
                         raise NoResultError(f"Missing live details still listed: {[serial]}", {serial: {issued}})
                     logger.warning("The source withdrew the held admrule revision %s", serial)
+                    run.withdrawn.add(serial)
                     continue
                 if (changed := _source_date({"발령일자": present}, "발령일자")) and changed != issued:
                     found = listed_history({serial}, {changed})
@@ -205,6 +206,7 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     from . import cache
     # History keeps each published revision. Import only the others (#180).
     run = source_run.active.get()
+    documents = run.published_documents(repo) if run else {}
     known = evidence.keys() | (run.reregistered.keys() if run else set())
     serials = [serial for serial in dict.fromkeys([*serials, *selection["rules"].values()]) if serial not in known]
     exempt = _require_published_details(cache, evidence)
@@ -235,6 +237,7 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
                     from core.compiler_handoff import require_repeal_sources
                     require_repeal_sources(candidate)
                 if run:
+                    run.verify_candidate(documents, evidence.keys(), candidate)
                     run.finalize()
                     with run.staged_details(repo):
                         publish(repo, expected, head)
