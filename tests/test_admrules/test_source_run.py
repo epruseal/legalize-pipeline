@@ -1,5 +1,6 @@
 """Exercise the incremental source policy with local Git and synthetic XML."""
 
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -58,6 +59,14 @@ def correction(case, response):
     run.capture('1', response)
     run.targets['1'] = '123'
     return run
+
+
+def evidence():
+    return cache.CACHE_DIR / 'source-evidence'
+
+
+def files(root):
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob('*') if path.is_file()}
 
 
 @pytest.mark.parametrize('choice', ['first', 'second', 'response'])
@@ -258,7 +267,7 @@ def test_partial_detail_write_rolls_back(conflict, monkeypatch):
 
     monkeypatch.setattr(cache, 'put_detail', write)
     with pytest.raises(OSError, match='disk full'):
-        with run.staged_details():
+        with run.staged_details(conflict.repo):
             pytest.fail('published incomplete cache')
     assert cache.get_detail('1') == conflict.first
     assert cache.get_detail('2') is None
@@ -316,8 +325,8 @@ def test_retry_requests_the_targets_again_and_drops_the_first_reading(conflict, 
     assert first != second and waits == []
     assert case.calls == ['1', '1'] and quota_budget.used_today() == 2
     # Only the second reading has a decision, and only it reaches the cache and the current tree.
-    assert not (first / '1.json').exists() and (second / '1.json').exists()
-    assert (first / '1.xml').read_bytes() == case.response.replace('다시 받은 규정'.encode(), '새 규정'.encode())
+    assert [path.parent.name for path in evidence().glob('*/1.json')] == [second.name]
+    assert not first.exists()
     assert cache.get_detail('1') == late
     assert [path.read_bytes() for path in case.repo.rglob('본문.md')] == [xml_to_markdown(late).encode()]
 
@@ -358,3 +367,112 @@ def test_missing_target_is_requested_again_after_a_pause(conflict, monkeypatch):
     assert waits == [30] and case.calls == ['1', '1', '1']
     assert quota_budget.used_today() == 3
     assert cache.get_detail('1') == good
+
+
+def test_only_receipts_and_the_newest_unpublished_folders_stay(conflict, monkeypatch):
+    """Runs that stop each day keep three folders. The next publication removes them, but not the receipts (#200)."""
+    assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
+    receipts = files(evidence())
+    assert {name.partition('/')[2] for name in receipts} == {'1.xml', '1.md', '1.json'}
+    folders = []
+
+    def stop(*args, **kwargs):
+        folders.append(source_run.active.get().directory)
+        raise RuntimeError('stopped')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(update, 'import_from_cache', stop)
+        for _ in range(5):
+            with pytest.raises(RuntimeError, match='stopped'):
+                update.run(repo=conflict.repo, commit=True)
+    assert set((evidence() / 'unpublished').iterdir()) == set(folders[-3:])
+    assert receipts.items() <= files(evidence()).items()
+    assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
+    assert files(evidence()) == receipts
+    assert not (evidence() / 'unpublished').exists()
+
+
+def test_folders_of_a_retry_and_of_a_failed_removal_are_removed_later(conflict, monkeypatch):
+    """The retries of one run count as folders. The next publication removes what one could not remove (#200)."""
+    monkeypatch.setattr(fetch_cache, 'sleep', lambda _: None)
+    unpublished = evidence() / 'unpublished'
+    with monkeypatch.context() as patch:
+        patch.setattr(update, 'fetch_all_current', lambda **kwargs: [source_row('1', 행정규칙ID='999')])
+        for _ in range(2):
+            with pytest.raises(api_client.SourceChanged, match='identity mismatch'):
+                update.run(repo=conflict.repo, commit=True)
+    assert len(conflict.calls) == 4 and len(list(unpublished.iterdir())) == 3
+    oldest = min(unpublished.iterdir(), key=lambda path: path.stat().st_mtime_ns)
+    oldest.chmod(0o555)  # Neither the limit nor the publication can empty this folder.
+    try:
+        assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
+        assert list(unpublished.iterdir()) == [oldest]
+    finally:
+        oldest.chmod(0o755)
+    receipts = {name: data for name, data in files(evidence()).items() if not name.startswith('unpublished/')}
+    assert len(receipts) == 3
+    assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
+    assert files(evidence()) == receipts and not unpublished.exists()
+
+
+@pytest.mark.parametrize('case', ['published', 'rejected', 'disk full', 'checkout incomplete', 'branch switched'])
+def test_receipts_stay_only_with_their_commits(conflict, monkeypatch, case):
+    """The folder has its place before the publication. It goes back only if the branch did not move (#200)."""
+    from admrules import publication as branch
+    from admrules.snapshot import SNAPSHOT_NAME
+
+    assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
+    earlier = files(evidence())
+    cache.put_detail('1', conflict.first)
+    (cache.CACHE_DIR / SNAPSHOT_NAME).write_bytes((cache.CACHE_DIR / SNAPSHOT_NAME).read_bytes() + b'\n')
+    conflict.response = detail('1', name='다른 규정')
+    before = files(cache.CACHE_DIR)
+    git(conflict.repo, 'branch', 'other')
+    head, publish, write, run, during = git(conflict.repo, 'rev-parse', 'HEAD'), branch.publish, source_run.atomic_write_bytes, subprocess.run, []
+
+    def observed_publish(*args):
+        during.extend(name for name in files(evidence()).keys() - earlier.keys() if name.endswith('1.json'))
+        if case == 'rejected':
+            raise RuntimeError('rejected')
+        publish(*args)
+
+    def full_disk(path, content):
+        if case == 'disk full' and path == cache.CACHE_DIR / SNAPSHOT_NAME:
+            raise OSError('disk full')
+        write(path, content)
+
+    def broken_checkout(command, *args, **kwargs):
+        if case == 'checkout incomplete' and 'read-tree' in command:
+            raise subprocess.CalledProcessError(1, command)
+        result = run(command, *args, **kwargs)
+        if case == 'branch switched' and 'update-ref' in command:
+            git(conflict.repo, 'symbolic-ref', 'HEAD', 'refs/heads/other')
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(branch, 'publish', observed_publish)
+        patch.setattr(source_run, 'atomic_write_bytes', full_disk)
+        patch.setattr(branch.subprocess, 'run', broken_checkout)
+        if case == 'published':
+            assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
+        else:
+            with pytest.raises((RuntimeError, OSError), match='rejected|disk full|checkout is incomplete'):
+                update.run(repo=conflict.repo, commit=True)
+    advanced = case in ('published', 'checkout incomplete', 'branch switched')
+    assert (git(conflict.repo, 'rev-parse', 'main') != head) == advanced
+    receipt, = (path for path in evidence().rglob('1.json') if path.relative_to(evidence()).as_posix() not in earlier)
+    assert receipt.parent.parent == (evidence() if advanced else evidence() / 'unpublished')
+    assert during == ([] if case == 'disk full' else [f'{receipt.parent.name}/1.json'])
+    expected = source_run.digest(receipt.read_bytes())
+    assert source_run.replay(receipt.parent, '1', expected)[0] == conflict.response
+    if case != 'published':
+        assert {name: data for name, data in files(cache.CACHE_DIR).items() if 'source-evidence' not in name} == {
+            name: data for name, data in before.items() if 'source-evidence' not in name}
+    if case in ('checkout incomplete', 'branch switched'):
+        git(conflict.repo, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        git(conflict.repo, 'reset', '-q', '--hard')
+    assert update.run(repo=conflict.repo, commit=True)['errors'] == 0
+    assert earlier.items() <= files(evidence()).items() and not (evidence() / 'unpublished').exists()
+    assert receipt.exists() == advanced
+    if advanced:
+        assert source_run.replay(receipt.parent, '1', expected)[0] == conflict.response

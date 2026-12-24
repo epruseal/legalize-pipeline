@@ -199,7 +199,7 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
                     require_repeal_sources(candidate)
                 if run:
                     run.finalize()
-                    with run.staged_details():
+                    with run.staged_details(repo):
                         publish(repo, expected, head)
                 else:
                     publish(repo, expected, head)
