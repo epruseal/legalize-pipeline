@@ -19,6 +19,7 @@ from admrules.fetch_cache import NoResultError
 from admrules.import_admrules import import_from_cache
 from admrules.snapshot import RebuildRequired
 from core import publication
+from core.recovery import pending
 from tests.test_admrules.test_snapshot import detail, git, init_repo, source_row
 
 FIRST = datetime(2026, 12, 14, 3, tzinfo=snapshot.ZoneInfo("Asia/Seoul"))
@@ -152,6 +153,17 @@ CASES = {
     "아이디 변경 뒤 폐지": ({1: dict(a=rev("C")), 2: dict(a=rev("C", state="past"), r=repealed(2, "C"))},
                     [(1, "", True, dict(a=PATH)), (2, "r", False, {})]),
     "아이디를 옮긴 개정": ({1: dict(a=rev("C", state="past"), b=rev("C", day=1))}, [(1, "b", True, dict(b=PATH))]),
+    # The source registers a published issue again with a smaller serial, amends it, and returns to the published serial (#232).
+    "작은 일련번호로 다시 등록": (
+        {0: dict(a=PAST, c=rev(day=0)), 1: dict(a=PAST, b=rev(day=0, file="둘")), 3: dict(a=PAST, b=rev(day=0, state="past"), r=rev(day=3))},
+        [(1, "", True, dict(b=PATH)), (3, "r", False, dict(r=PATH))]),
+    "다시 등록한 뒤 되돌림": (
+        {0: dict(a=PAST, c=rev(day=0)), 1: dict(a=PAST, b=rev(day=0)), 2: dict(a=PAST, b=rev(day=0, state="past"), c=rev(day=0))},
+        [(1, "", True, dict(b=PATH)), (2, "", True, dict(c=PATH))]),
+    "다시 등록한 규칙이 빠졌다가 돌아옴": (
+        {0: dict(a=PAST, c=rev(day=0)), 1: dict(a=PAST, b=rev(day=0)), 2: dict(a=PAST, b=rev(day=0, state="past")), 4: dict(a=PAST, b=rev(day=0))},
+        [(1, "", True, dict(b=PATH)), (2, "", True, {}), (4, "", True, dict(b=PATH))]),
+    "더 큰 일련번호로 다시 등록": ({0: dict(b=rev(day=0)), 1: dict(c=rev(day=0))}, [(1, "c", False, dict(c=PATH))]),
     "옛 형식 과거 판": ({0: dict(a=PAST, b=rev())}, []),
     "폐지로 잘못 게시한 판": ({}, []),
 }
@@ -204,6 +216,10 @@ REQUESTS = {
     "이름 정정 뒤 시행 전 개정": "1:a 2:b 3:c 4:b 5:c",
     "기관 정정": "2:a",
     "첨부 정정": "2:a",
+    "작은 일련번호로 다시 등록": "1:b 3:r",
+    "다시 등록한 뒤 되돌림": "1:b 2:c",
+    "다시 등록한 규칙이 빠졌다가 돌아옴": "1:b 2:b 4:b",
+    "더 큰 일련번호로 다시 등록": "1:c",
     "옛 형식 과거 판": "2:a",
 }
 RECEIVED = {1: ["상태 N으로 바뀜", "상태 정정 뒤 시행 전 폐지"], 2: ["기관 정정", "첨부 정정", "옛 형식 과거 판"]}  # The cache lost these details, so the update asks again.
@@ -289,6 +305,7 @@ class World:
         head = git(self.repo, "rev-parse", "HEAD")
         update.run(repo=self.repo, workers=1, commit=True)
         assert not git(self.repo, "status", "--porcelain")
+        assert not pending(self.repo)
         commits = []
         for commit in git(self.repo, "rev-list", "--reverse", f"{head}..HEAD").split():
             message = git(self.repo, "show", "-s", "--format=%B", commit)
@@ -343,8 +360,8 @@ def test_each_source_change_is_published_once(tmp_path, monkeypatch, caplog):
     cache.put_detail(serial, world.source(serial))
     assert import_from_cache(world.repo, serials=[serial], commit=True, skip_dedup=True)["committed"] == 1
 
-    expected = {title: {key: PATH.replace("{}", item.name) for key, item in world.plans[title][0].items()} for title in CASES}
-    expected["옛 형식 과거 판"] = dict(b=PATH)
+    expected = {title: {key: PATH.replace("{}", item.name) for key, item in world.plans[title][0].items() if item.state != "past"}
+                for title in CASES}
     originals = {key: set(value) for key, value in publication.publication_state(world.repo).originals.items()}
     scans, read, asked = [], publication._publications, {}
     monkeypatch.setattr(publication, "_publications", lambda *args: scans.append(args) or read(*args))
@@ -408,6 +425,24 @@ STOPS = {
                           dict(a=PAST, b=rev(day=1)), dict(b=PATH)),
     "무결과인데 연혁 목록에 있음": ({}, "Missing live details", dict(a=A), dict(a=PATH)),
 }
+
+
+@pytest.mark.parametrize("change", [dict(name="{} 새 이름"), dict(day=-1), dict(number=("제1호", "제2호")), dict(code=("1160100", "1160101"))])
+def test_a_smaller_serial_of_another_issue_stops(tmp_path, monkeypatch, change):
+    """The edition fields must all agree (#232)."""
+    old, new = change.pop("number", None) or change.pop("code", ("", ""))
+    world = World(tmp_path, monkeypatch, {"규정": {0: dict(a=PAST, c=rev(day=0)), 1: dict(a=PAST, b=rev(**{"day": 0, **change}))}, "기준": {}})
+    source, rows, serial = world.source, world.rows, world.serials["규정", "b"]
+    world.publish_first_day()
+    world.run()
+    monkeypatch.setattr(world, "source", lambda key: source(key).replace(old.encode(), new.encode()) if old and key == serial else source(key))
+    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: [
+        {**row, "발령번호": new} if row["행정규칙일련번호"] == serial and new.startswith("제") else row for row in rows(*args, **kwargs)])
+    world.day = 1
+    head = git(world.repo, "rev-parse", "HEAD")
+    with pytest.raises((RebuildRequired, SourceChanged), match="original publication is absent|revision conflict"):
+        world.run()
+    assert git(world.repo, "rev-parse", "HEAD") == head
 
 
 def contents(folder):
