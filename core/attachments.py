@@ -29,6 +29,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -60,6 +61,16 @@ _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _HEADING_RE = re.compile(r"^(#{1,6})([ \t]|$)")
 _FENCE_RE = re.compile(r"^ {0,3}(```|~~~)")
+# One part of an HTML page that shows no document content.
+_EMPTY_PART_RE = re.compile(
+    rb"\s+|\xef\xbb\xbf|(?P<script><script\b[^>]*>.*?</script\s*>)|<title\b[^>]*>.*?</title\s*>|<!--.*?-->"
+    rb"|<(?:!doctype|meta|/?(?:html|head|body))\b[^>]*>", re.IGNORECASE | re.DOTALL)
+# An original with one of these names can start with "<". With a name such as .hwp, the source sent error pages and
+# encrypted files (#234).
+_HTML_NAMES = (".htm", ".html", ".txt", ".bak")
+# The source kept these pages of other servers as the originals, with the names of the originals (#234).
+_NOTICES = tuple(text.encode(charset) for charset in ("utf-8", "cp949")
+                 for text in ("요청하신 페이지를 찾을 수 없습니다", "웹 보안 정책 위반"))
 
 
 class AttachmentCacheError(RuntimeError):
@@ -479,6 +490,25 @@ def _looks_like_html(content: bytes) -> bool:
     return content.startswith(b"<")
 
 
+def _is_script_page(content: bytes) -> bool:
+    """Tell whether the body is a page that has a script and no document content.
+
+    The source sends such a page with HTTP 200, and with the file name of the original, when it cannot give the
+    original (#187). The scan stops at the first document content.
+    """
+    end, script = 0, False
+    while part := _EMPTY_PART_RE.match(content, end):
+        end, script = part.end(), script or part["script"] is not None
+    return script and end == len(content)
+
+
+def _attachment_name(headers) -> str:
+    """Return the file name in lower case if the source sends the body as an attachment, or an empty string."""
+    header = Message()
+    header["Content-Disposition"] = headers.get("Content-Disposition") or ""
+    return header.get_filename("").strip().lower() if header.get_content_disposition() == "attachment" else ""
+
+
 @dataclass
 class FetchResult:
     status: str
@@ -659,10 +689,12 @@ def _judge_body(content: bytes, headers, attempts: int) -> FetchResult:
             return failed("truncated")
     detected = detect_format(content)
     if detected == "unknown":
-        if _looks_like_html(content):
+        name = _attachment_name(headers)
+        if _is_script_page(content) or _looks_like_html(content) and (
+                not name.endswith(_HTML_NAMES) or any(notice in content for notice in _NOTICES)):
             return failed("html_error")
         content_type = (headers.get("Content-Type") or "").strip().lower()
-        if content_type.startswith("text/") or content_type.startswith("application/json"):
+        if not name and content_type.startswith(("text/", "application/json")):
             return failed("text_error")
     return FetchResult("ok", attempts, content=content, format=detected, http_status=200)
 
