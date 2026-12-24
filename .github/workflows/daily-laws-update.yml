@@ -67,12 +67,20 @@ jobs:
           git config user.email "bot@legalize.kr"
 
       - name: Run update
+        id: update
         working-directory: ${{ env.PIPELINE_REPO }}
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
-          python -m laws.update --days 14 --backfill-missing-from-cache
+          status=0
+          python -m laws.update --days 14 --backfill-missing-from-cache || status=$?
+          # 3: some laws failed, and the update published the others. Check and push them, then fail in the last step.
+          if [ "$status" = 3 ]; then
+            echo "incomplete=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          exit "$status"
 
       - name: Validate
         working-directory: ${{ env.PIPELINE_REPO }}
@@ -118,3 +126,9 @@ jobs:
           else
             echo "No new commits to push"
           fi
+
+      - name: Report incomplete update
+        if: ${{ steps.update.outputs.incomplete == 'true' }}
+        run: |
+          echo "::error::Some laws failed. The commits of the other laws are pushed. See the step \"Run update\"."
+          exit 1

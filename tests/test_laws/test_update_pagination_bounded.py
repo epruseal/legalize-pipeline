@@ -46,7 +46,7 @@ def _stub_search(page_responses: dict):
 
 def _run_update(search_stub, max_pages=50, **kwargs):
     """Call update.update() with all side-effect stubs patched in."""
-    def _stub_detail(mst):
+    def _stub_detail(mst, **kwargs):
         return {
             "metadata": {
                 "법령구분": "법률",

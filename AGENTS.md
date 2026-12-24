@@ -190,7 +190,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 
 | 워크플로 | 예약 시각(KST) | 실행 명령 | 명령 뒤의 검증과 게시 |
 |---|---|---|---|
-| `daily-laws-update.yml` | 매일 19:00 | `python -m laws.update --days 14 --backfill-missing-from-cache` | `laws.validate`, `laws.audit_cache_vs_repo`, `laws.audit_history_vs_git`, `laws._ci.delta_gate`를 차례로 통과하면 `legalize-kr` push |
+| `daily-laws-update.yml` | 매일 19:00 | `python -m laws.update --days 14 --backfill-missing-from-cache` | `laws.validate`, `laws.audit_cache_vs_repo`, `laws.audit_history_vs_git`, `laws._ci.delta_gate`를 차례로 통과하면 `legalize-kr` push. 명령이 종료 코드 3(나머지를 게시하고 metadata를 저장했으며, 일부가 실패하거나 보류됨)으로 끝나도 여기까지 실행하고 마지막 단계에서 실패로 끝남 |
 | `daily-precedent-update.yml` | 매일 20:00 | `python -m precedents.update --days 180 --id-overlap 2000 --id-probe-horizon 500 --refresh-recent` | 파일 이름 길이(255바이트) 점검, `core.git_index`로 index를 확인하며 `metadata.json`과 `stats.json` 추적 해제, 둘 다 통과하면 `precedent-kr` push. 명령이 실패해도 여기까지 실행하고 마지막 단계에서 실패로 끝남 |
 | `daily-admrule-update.yml` | 매일 21:00 | `python -m admrules.update --repo "$ADMRULE_KR_REPO" --days 14 --commit` | `admrules.validate`를 통과하면 `admrule-kr` push |
 | `daily-ordinance-update.yml` | 매일 22:00 | `python -m ordinances.update --repo "$ORDINANCE_KR_REPO" --days 14 --commit` | `ordinances.validate`를 통과하면 `ordinance-kr` push |
@@ -444,7 +444,7 @@ SEED_START=$(python -c 'import time; print(time.time())')
 python -m laws.update --days 14 --backfill-missing-from-cache
 ```
 
-2. 종료 코드 0과 `Update done: committed=..., errors=..., held=...` 로그를 모두 확인한다. 하나라도 없으면 baseline을 만들지 않고 원인을 고친 뒤 1번부터 다시 한다. `LAW_OC`가 없으면 수집하지 않고 종료 코드 1로 끝나며 이 로그가 없다.
+2. 종료 코드가 0이나 3이고 `Update done: committed=..., errors=..., held=...` 로그가 있는지 확인한다. 3의 뜻은 "정기 워크플로" 절의 표에 있다. 다른 코드이거나 로그가 없으면 baseline을 만들지 않고 원인을 고친 뒤 1번부터 다시 한다. `LAW_OC`가 없으면 수집하지 않고 종료 코드 1로 끝나며 이 로그가 없다.
 3. 같은 셸에서 이번 실행이 기록한 실패만 골라 baseline을 쓴다. 캐시의 원장은 바꾸지 않는다. 실패가 없으면 원장 파일이 없어도 빈 baseline이 된다.
 
 ```bash

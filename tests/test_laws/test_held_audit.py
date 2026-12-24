@@ -52,9 +52,9 @@ def laws(repo, upstream):  # noqa: F811
 @COMPARE
 def test_held_version_does_not_fail_the_audit(repo, laws, audit, caplog, run, compare):  # noqa: F811
     first = commits(repo)
-    error = current_list.CurrentListError if compare == "damaged" else None  # Another exit code stops the workflow.
+    damaged = current_list.CurrentListError if compare == "damaged" else None
     for _ in range(2):  # The second run replaces the file of the first one.
-        assert run(compare) is error
+        assert run(compare) is (damaged or update.IncompleteUpdate)
         assert commits(repo) == [*first, "700"] and held(caplog) == {"001234"}
         failure, output = audit()
         assert failure is None
@@ -63,7 +63,7 @@ def test_held_version_does_not_fail_the_audit(repo, laws, audit, caplog, run, co
         assert cache.get_detail("300")
         assert "300" not in failures.get_failed_msts()
     laws.broken.clear()
-    assert run(compare) is error
+    assert run(compare) is damaged
     assert commits(repo) == [*first, "700", "200", "300"]
     failure, output = audit()
     assert failure is None and "\nheld=0\n" in output and "Held MST" not in output
@@ -74,7 +74,7 @@ def test_hold_for_the_version_list_does_not_fail_the_audit(repo, laws, audit, mo
     laws.broken.clear()
     api_client.get_law_detail("200")
     monkeypatch.setattr(laws, "_history", lambda name: 1 / 0)
-    assert run() is None
+    assert run() is update.IncompleteUpdate
     assert commits(repo) == ["100", "600"] and held(caplog) == {"001234", "009999"}
     failure, output = audit()
     assert failure is None and "\nheld=2\n" in output
@@ -175,7 +175,7 @@ def moved(request, repo, upstream):  # noqa: F811
 
 @COMPARE
 def test_held_version_does_not_fail_the_cache_audit(repo, moved, audit, run, compare):  # noqa: F811
-    assert run(compare) is (current_list.CurrentListError if compare == "damaged" else None)
+    assert run(compare) is (current_list.CurrentListError if compare == "damaged" else update.IncompleteUpdate)
     assert "300" not in commits(repo)
     for module in GATES:
         failure, output = audit(module=module)

@@ -553,3 +553,65 @@ def test_venv_step_accepts_the_minimum_python(venv_step, tmp_path, workflow, ver
     assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
     assert calls == [f"python3 -m venv {tmp_path}/root/.venv", "activate",
                      "pip install -r pipeline/requirements.txt"]
+
+
+# --- exit code of the law update (#215) --------------------------------------------------
+
+
+@pytest.mark.parametrize("code, status, output", [
+    (0, 0, ""), (3, 0, "incomplete=true\n"), (1, 1, ""), (2, 2, ""), (137, 137, "")])
+def test_law_update_step_continues_only_for_an_incomplete_update(tmp_path, code, status, output):
+    from laws.update import INCOMPLETE_EXIT_CODE
+
+    assert INCOMPLETE_EXIT_CODE == 3
+    bin_dir = tmp_path / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "activate").write_text(f'PATH="{bin_dir}:$PATH"\n')
+    (bin_dir / "python").write_text(f'#!/bin/sh\necho "$@" >> "{tmp_path}/calls"\nexit {code}\n')
+    (bin_dir / "python").chmod(0o755)
+    result = tmp_path / "output"
+    result.touch()
+    script = step_script("daily-laws-update.yml", title="Run update")
+    done = run_step(script, tmp_path, WORKSPACE_ROOT=str(tmp_path), GITHUB_OUTPUT=str(result))
+    assert (done.returncode, result.read_text()) == (status, output)
+    assert (tmp_path / "calls").read_text() == "-m laws.update --days 14 --backfill-missing-from-cache\n"
+
+
+@pytest.mark.parametrize("code, audit, last, pushed, status", [
+    (0, 0, "Push law changes", True, 0),
+    (3, 0, "Report incomplete update", True, 1),
+    (1, 0, "Run update", False, 1),
+    (3, 1, "Validate", False, 1),
+])
+def test_law_update_job_pushes_the_other_laws_before_it_fails(tmp_path, identity, code, audit, last, pushed, status):
+    """Run the steps from the update to the end as the runner does. Only the last step has a condition."""
+    work, origin = clone_with_origin(tmp_path)
+    before = origin_tip(origin)
+    git(work, "commit", "-q", "--allow-empty", "-m", "another law")
+    bin_dir = tmp_path / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "activate").write_text(f'PATH="{bin_dir}:$PATH"\n')
+    (bin_dir / "python").write_text(f'#!/bin/sh\ncase "$2" in laws.update) exit {code};; *) exit {audit};; esac\n')
+    (bin_dir / "python").chmod(0o755)
+    result = tmp_path / "output"
+    result.touch()
+
+    rows = steps("daily-laws-update.yml")
+    rows = rows[[step.get("name") for step in rows].index("Run update"):]
+    assert rows[0]["id"] == "update" and not any("continue-on-error" in step for step in rows)
+    assert [step.get("if") for step in rows] == [None] * (len(rows) - 1) + ["${{ steps.update.outputs.incomplete == 'true' }}"]
+    ran, returncode = [], 0
+    for step in rows:
+        if "if" in step and result.read_text() != "incomplete=true\n":
+            continue
+        done = run_step(step["run"], work, WORKSPACE_ROOT=str(tmp_path), GITHUB_OUTPUT=str(result))
+        ran.append(step["name"])
+        returncode = done.returncode
+        if returncode:
+            break
+    assert (ran[-1], returncode) == (last, status)
+    assert (origin_tip(origin) == git(work, "rev-parse", "HEAD")) == pushed
+    assert (origin_tip(origin) == before) != pushed
+    if pushed:
+        assert ran[:6] == ["Run update", "Validate", "Audit cache against law repo", "Audit history MSTs against git",
+                           "Report import failures", "Push law changes"]

@@ -186,7 +186,8 @@ def test_law_update_keeps_the_key_out_of_the_log_and_the_ledger(source, monkeypa
     monkeypatch.setattr(laws.update, "search_laws", lambda **kw: {
         "laws": [{"법령일련번호": "123", "법령명한글": "가법", "공포일자": "20240101"}], "totalCnt": 1})
     source("검증 실패", f"/DRF/lawService.do?OC={KEY}")
-    laws.update.update(augment_history=False)
+    with pytest.raises(laws.update.IncompleteUpdate):
+        laws.update.update(augment_history=False)
     assert laws.failures.get_failed_msts()["123"]["detail"].endswith("검증 실패 - /DRF/lawService.do?OC=***")
     assert "OC=***" in caplog.text and KEY not in caplog.text
     assert KEY not in laws.failures.FAILED_FILE.read_text(encoding="utf-8")
