@@ -193,9 +193,13 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
     monkeypatch.setattr(update, "listed_history", lambda serials, issued: [])
 
     if expected is None:
-        with pytest.raises(RuntimeError, match="Current admrule revision conflict"):
-            update.run(repo=repo, workers=1, commit=True)
-        assert manifest.read_bytes() == before_manifest
+        if scenario in {"multiple_live_current", "no_live_current"}:
+            assert update.run(repo=repo, workers=1, commit=True)["held"] == 1  # Each answer is valid (#190).
+            assert "Current admrule revision conflict" in snapshot.load_current_snapshot()["held"][0]["reason"]
+        else:
+            with pytest.raises(RuntimeError, match="Current admrule revision conflict"):
+                update.run(repo=repo, workers=1, commit=True)
+            assert manifest.read_bytes() == before_manifest
         assert path.read_bytes() == before
         assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]) == head
         return

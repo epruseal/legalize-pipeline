@@ -20,7 +20,7 @@ def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
     events = []
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [{"행정규칙일련번호": "1"}])
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
-    monkeypatch.setattr(update, "write_current_snapshot", lambda *args, **kwargs: events.append("snapshot") or {"rules": {"id": "2"}, "refreshed_details": 0})
+    monkeypatch.setattr(update, "write_current_snapshot", lambda *args, **kwargs: events.append("snapshot") or {"rules": {"id": "2"}, "observed_on": "2026-01-01", "refreshed_details": 0})
 
     def prepare(corpus, ids, options):
         events.append(ids)

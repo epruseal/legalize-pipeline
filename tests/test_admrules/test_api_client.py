@@ -111,7 +111,8 @@ def test_search_rejects_wrong_root_and_page(monkeypatch):
             api_client.search_admrules()
 
 
-def test_refresh_fetches_new_detail_instead_of_stale_status(monkeypatch):
+def test_refresh_fetches_new_detail_instead_of_stale_status(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_client.cache, "CACHE_DIR", tmp_path)
     monkeypatch.setattr(api_client.cache, "get_detail", lambda serial: b"<AdmRulService><ID>123</ID><status>N</status></AdmRulService>")
     monkeypatch.setattr(api_client, "_request", lambda *args: Response(b"<AdmRulService><ID>123</ID></AdmRulService>"))
     stored = []
