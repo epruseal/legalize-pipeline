@@ -14,10 +14,15 @@
 # Loader: laws/detail_failure_allowlist.py
 
 entries:
-  # Verified 2026-06-24. XML endpoint returns HTTP 500. HTML endpoint redirects
-  # to LSW/lsInfoP.do?lsiSeq=37612, whose title identifies 지방세법시행령.
-  - mst: "37612"
-    law_name: "지방세법시행령"
+  # Verified 2026-12-24 (#64). XML returns HTTP 500, JSON returns {}, and HTML has no body.
+  # The version lists have these two versions, but no repository can publish them.
+  - mst: "63422"
+    law_name: "군용전기통신법시행령"
     reason: "upstream_http_500"
     expected_error: "500 Server Error"
-    expires_on: "2026-10-31"
+    expires_on: "2027-03-24"
+  - mst: "67867"
+    law_name: "상표법"
+    reason: "upstream_http_500"
+    expected_error: "500 Server Error"
+    expires_on: "2027-03-24"

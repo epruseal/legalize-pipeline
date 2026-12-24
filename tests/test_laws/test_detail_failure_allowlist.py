@@ -71,3 +71,13 @@ def test_load_allowlist_rejects_missing_required_field(tmp_path: Path):
 
     with pytest.raises(DetailFailureAllowlistSchemaError, match="expected_error"):
         allowlist.load_allowlist(path)
+
+
+def test_default_allowlist_has_only_the_two_versions_of_issue_64():
+    assert set(allowlist.load_allowlist()) == {"63422", "67867"}
+    for mst in ("63422", "67867"):
+        error = "500 Server Error: Internal Server Error for url: https://www.law.go.kr/DRF/lawService.do"
+        assert allowlist.is_accepted(mst, error, today=date(2027, 3, 23))
+        assert not allowlist.is_accepted(mst, error, today=date(2027, 3, 24))
+        # A saved error page has no 법령ID. Remove that file, so that a run asks the source again (#205).
+        assert not allowlist.is_accepted(mst, f"The detail of MST {mst} has no 법령ID", today=date(2027, 3, 23))
