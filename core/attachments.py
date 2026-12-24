@@ -60,6 +60,8 @@ _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _HEADING_RE = re.compile(r"^(#{1,6})([ \t]|$)")
 _FENCE_RE = re.compile(r"^ {0,3}(```|~~~)")
+_TEXT_NAME_RE = re.compile(r'\s*attachment\s*;.*\.(html?|txt)"?\s*', re.IGNORECASE)
+_SCRIPT_RE = re.compile(rb"<script\b[^>]*>.*?</script\s*>", re.IGNORECASE | re.DOTALL)
 
 
 class AttachmentCacheError(RuntimeError):
@@ -479,6 +481,17 @@ def _looks_like_html(content: bytes) -> bool:
     return content.startswith(b"<")
 
 
+def _is_text_original(content: bytes, headers) -> bool:
+    """Tell whether an unknown body is an HTML or text original (#187).
+
+    The source sends the file name of the original in Content-Disposition. When it cannot give the original, it can
+    send the same name, HTTP 200 and a page with only a script.
+    """
+    if not _TEXT_NAME_RE.fullmatch(headers.get("Content-Disposition") or ""):
+        return False
+    return _SCRIPT_RE.sub(b"", content).strip(b"\xef\xbb\xbf \t\n\r\x0c") != b""
+
+
 @dataclass
 class FetchResult:
     status: str
@@ -658,7 +671,7 @@ def _judge_body(content: bytes, headers, attempts: int) -> FetchResult:
         if (length.strip().lstrip("0") or "0") != str(len(content)):
             return failed("truncated")
     detected = detect_format(content)
-    if detected == "unknown":
+    if detected == "unknown" and not _is_text_original(content, headers):
         if _looks_like_html(content):
             return failed("html_error")
         content_type = (headers.get("Content-Type") or "").strip().lower()

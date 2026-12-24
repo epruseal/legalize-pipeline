@@ -857,6 +857,57 @@ def test_fetch_text_error(tmp_path, content_type):
     assert meta["reason"] == "text_error"
 
 
+# The source sends this page with HTTP 200 and the name of the original (#187). "hsitory" is its spelling.
+SOURCE_ERROR = (b'\r\n\r\n\r\n\r\n\t<script language="javascript">\r\n\t\talert("'
+                + "잘못된 경로 접근입니다.".encode() + b'");\r\n\t\thsitory.back(-1);\r\n\t\t//window.close();\r\n\t</script>\r\n')
+
+
+def _named(name, content_type):
+    return {"Content-Disposition": f'attachment; filename="%EB%B3%84%ED%91%9C%201{name}"', "Content-Type": content_type}
+
+
+TEXT_TYPE, HTML_TYPE = "txt/plain;;charset=UTF-8", "text/html;;charset=UTF-8"
+
+
+@pytest.mark.parametrize("name,content_type,body", [
+    (".htm", HTML_TYPE, b"<html>\r\n<head><title>&lt;\xba\xb0\xc7\xa5</title></head><body>1</body></html>"),
+    (".html", HTML_TYPE, b"<!--StartFragment--><p>1</p>"),
+    (".HTML", HTML_TYPE, b"<script>var a;</script><p>1</p><script>var b;</script>"),
+    (".htm", HTML_TYPE, "별표 1".encode("cp949")),
+    (".txt", TEXT_TYPE, "<별지 제1호 서식><삭제 2008.03.17>".encode("cp949")),
+    (".txt", "text/plain", "[별지 제1호서식]".encode()),
+])
+def test_text_original_is_kept(tmp_path, name, content_type, body):
+    fetcher, _, _ = _fetcher(FakeResponse(200, body, _named(name, content_type)))
+    assert att.fetch_key(fetcher, tmp_path, "9") == "fetched"
+    directory = att.key_dir(tmp_path, "9")
+    assert (directory / "file.bin").read_bytes() == body
+    assert att.read_meta(directory, "9")["format"] == "unknown"
+
+
+@pytest.mark.parametrize("body", [
+    SOURCE_ERROR,
+    b"\xef\xbb\xbf" + SOURCE_ERROR,
+    b"<SCRIPT>alert('1')</SCRIPT >\n<script>history.go(-1)</script>",
+])
+@pytest.mark.parametrize("name,content_type", [(".txt", TEXT_TYPE), (".html", HTML_TYPE), (".hwp", "application/hwp")])
+def test_script_page_is_not_an_original(tmp_path, name, content_type, body):
+    meta, _ = _fetch_failure(tmp_path, FakeResponse(200, body, _named(name, content_type)))
+    assert meta["reason"] == "html_error"
+
+
+@pytest.mark.parametrize("headers", [
+    {},
+    {"Content-Disposition": "inline; filename=page.html"},
+    _named(".hwp", HTML_TYPE),
+    _named(".txt.hwp", HTML_TYPE),
+])
+@pytest.mark.parametrize("body,reason", [(b"<html>maintenance</html>", "html_error"), (b"maintenance", "text_error")])
+def test_text_without_the_name_of_a_text_original_is_an_error(tmp_path, headers, body, reason):
+    meta, _ = _fetch_failure(tmp_path, FakeResponse(200, body, {**headers, "Content-Type": "text/html"}))
+    assert meta["reason"] == reason
+
+
 def test_fetch_unknown_binary_is_kept(tmp_path):
     fetcher, _, _ = _fetcher(FakeResponse(200, b"\x00\x01", {"Content-Type": "application/octet-stream"}))
     assert att.fetch_key(fetcher, tmp_path, "9") == "fetched"
