@@ -546,10 +546,11 @@ _IN_FORCE = "[부칙 단서에 따라 2029.12.31까지는 아래의 내용으로
 
 @pytest.mark.parametrize("note", [
     # Upstream breaks the lines in one CDATA section or puts each line in its own section.
-    f"<![CDATA[[전문개정 2023.1.2]\n\t\t\n\t\t{_IN_FORCE}\n　< 아 래 >\n　제3조(적용 대상) 가·나]]]>",
+    *(f"<![CDATA[[전문개정 2023.1.2]\n\t\t\n\t\t{_IN_FORCE}\n　< 아 래 >\n　제3조(적용 대상) 가·나]]]>".replace("\n", end)
+      for end in ("\n", "\r\n", "\r")),
     f"<![CDATA[[전문개정 2023.1.2]]]>\n\t\t<![CDATA[]]>\n\t\t<![CDATA[{_IN_FORCE}]]>\n"
     "\t\t<![CDATA[　< 아 래 >]]>\n\t\t<![CDATA[　제3조(적용 대상) 가·나]]]>",
-], ids=["one section", "one section for each line"])
+], ids=["one section", "CRLF", "CR", "one section for each line"])
 def test_text_in_force_follows_the_article(note):
     xml = _items_xml(True).decode().replace("<항>", f"<조문참고자료>{note}</조문참고자료><항>", 1)
     law_cache.put_detail("37612", xml.encode())
@@ -567,6 +568,9 @@ def test_text_in_force_follows_the_article(note):
     "[시행일] 제3조제1항의 개정규정은 다음 각 호의 구분에 따른 날부터 시행한다.",
     "[헌법불합치, 2017헌바479, 2021.6.24, 위 조항은 2023.6.30을 시한으로 개정될 때까지 계속 적용된다.]",
     "[법률 제8372호 부칙 제3조에 의하여 2007년 6월 30일까지 유효함]",
+    # Only one of the two phrases.
+    "[법률 제8372호 부칙 제3조에 의하여 2007년 6월 30일까지 시행됨]",
+    "[시행일] 아래의 내용은 2030년 1월 1일부터 시행한다.",
 ])
 def test_other_article_notes_stay_out_of_the_document(note):
     plain = _items_xml(True)

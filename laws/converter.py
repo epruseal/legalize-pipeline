@@ -351,8 +351,9 @@ def _text_in_force(article: dict) -> str:
     """Return the note of an article when it holds the text in force, or an empty string.
 
     The article itself then has the text of a later date, and the note says until when the other text
-    applies: "...까지는 아래의 내용(...)으로 시행됨. < 아 래 > 제1조(...) ...". The other notes are about the
-    amendment history, a court decision or an enforcement date (#235). The compiler has the same condition.
+    applies: "...까지는 아래의 내용(...)으로 시행됨. < 아 래 > 제1조(...) ...". That date can be before this version,
+    and this function does not examine it. The other notes are about the amendment history, a court decision or
+    an enforcement date (#235). The compiler has the same condition.
     """
     note = article.get("조문참고자료") or ""
     if "아래의 내용" not in note or "시행됨" not in note:

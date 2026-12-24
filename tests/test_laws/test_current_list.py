@@ -615,19 +615,19 @@ def test_published_document_without_the_text_in_force_stays(repo, upstream, monk
 
     def with_note(mst):
         tree = ET.fromstring(upstream.detail(mst))
-        ET.SubElement(tree.find(".//조문단위[조문여부='조문']"), "조문참고자료").text = note
+        ET.SubElement(tree.find(".//조문단위"), "조문참고자료").text = note
         return ET.tostring(tree, encoding="utf-8")
 
     upstream.add("100", RECENT, current=True)
     upstream.answers["100"] = with_note("100")
     with monkeypatch.context() as before:
-        before.setattr(converter, "_text_in_force", lambda article: "")
+        before.setattr(converter, "_text_in_force", lambda article: "", raising=False)
         publish(repo, upstream, "100")
     document = repo / "kr/민법/법률.md"
     old = document.read_text(encoding="utf-8")
     assert note not in old
 
-    assert run() is None
+    assert run() == 0
     assert commits(repo) == ["100"] and document.read_text(encoding="utf-8") == old
 
     upstream.add("200", (date.today() - timedelta(days=1)).strftime("%Y%m%d"), current=True)
