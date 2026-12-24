@@ -9,7 +9,7 @@ from datetime import date, timedelta
 import pytest
 
 from core.recovery import RecoveryPending, ledger_path
-from laws import cache, current_list, detail_failure_allowlist, failures, fetch_cache, update
+from laws import cache, current_list, detail_failure_allowlist, failures, fetch_cache, generate_metadata, holds, update
 from tests.test_laws.test_current_list import DAMAGES, NO_LAW, RECENT, commits, list_in_cache, publish, repo, upstream  # noqa: F401
 
 LATER, LAST = ((date.today() - timedelta(days=days)).strftime("%Y%m%d") for days in (2, 1))
@@ -306,6 +306,7 @@ def test_dry_run_shows_the_hold(repo, upstream, caplog, run):  # noqa: F811
     assert run("off", "--dry-run") is update.IncompleteUpdate
     assert commits(repo) == ["100"] and held(caplog) == {"001234"}
     assert not failures.FAILED_FILE.exists() and cache.get_detail("300") is None
+    assert not (repo / "metadata.json").exists() and not (cache.CACHE_DIR / holds.HELD_FILE).exists()
 
 
 @COMPARE
@@ -347,3 +348,19 @@ def test_other_error_comes_before_the_incomplete_update(repo, upstream, monkeypa
         update.main()
     assert re.search(r"Hold MST=300 .*MST 200", caplog.text)
     assert ("700" in commits(repo)) == (other != "attachment")
+
+
+@pytest.mark.parametrize("lost", ["metadata", "record"])
+def test_failed_save_is_not_an_incomplete_update(repo, upstream, monkeypatch, run, lost):  # noqa: F811
+    """Python exits with 1 for this exception, so the workflow does not push."""
+    upstream.add("100", "20240101")
+    upstream.add("200", "20240601")
+    upstream.add("300", RECENT, current=True)
+    publish(repo, upstream, "100")
+    upstream.broken.add("200")
+
+    def fail(*args):
+        raise OSError("disk full")
+    monkeypatch.setattr(*((generate_metadata, "save_if_published") if lost == "metadata" else (update, "save_held")), fail)
+    with pytest.raises(OSError, match="disk full"):
+        run()
