@@ -17,9 +17,9 @@ def _detail_path(serial_no: str) -> Path:
 
 def validate_detail(content: bytes | str, serial_no: str | None = None) -> str:
     """Require one consistent revision serial before a caller uses detail XML."""
-    from core.xml import parse_xml
+    from .detail_xml import parse_detail
 
-    root, _ = parse_xml(content, context="admrule detail identity")
+    root, _ = parse_detail(content, context="admrule detail identity")
     return detail_serial(root, serial_no)
 
 

@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 import pytest
 import requests
 
-from admrules import api_client, cache, snapshot, update
+from admrules import api_client, cache, fetch_cache, snapshot, update
 from admrules.converter import xml_to_markdown
 from admrules.import_admrules import build_commit_msg, import_from_cache, metadata_from_raw
 from admrules.validate import validate_current_snapshot
@@ -74,11 +74,12 @@ def attempt(folder, phase):
         return response
 
     requests.adapters.HTTPAdapter.send = wire
+    api_client.sleep = fetch_cache.sleep = lambda delay: print('pause', delay, flush=True)
     try:
         with quota_run.reserved_run(folder / 'ledger.json', phase, AMOUNT):
             stats = update.run(repo=folder / 'repo', commit=True, workers=1)
     except api_client.NoResultError as exc:
-        assert phase == 'fail' and str(exc) == 'no admrule detail for ID=1'
+        assert phase == 'fail' and list(exc.serials) == ['1']
         print(type(exc).__name__, str(exc), flush=True)
         code = 17
     else:
@@ -147,12 +148,13 @@ def test_retry(tmp_path, monkeypatch, live):
         record = json.loads((tmp_path / f'{phase}.json').read_bytes())
         pids.add(record['pid'])
         calls = record['calls']
-        assert calls[:2] == ['list-2', 'list-1'] and calls.count('1') == 1
+        assert calls[:2] == ['list-2', 'list-1']
         after = state()
         if phase == 'fail':
-            assert calls[2:] == ['1'] and after == before
+            # One recheck of the empty detail, and one new collection that requests this detail first.
+            assert calls == ['list-2', 'list-1', '2', '1', '1', 'list-2', 'list-1', '1', '1'] and after == before
         else:
-            assert len(pids) == 2 and '2' in calls
+            assert len(pids) == 2 and '2' in calls and calls.count('1') == 1
             expected[phase] = dict(reserved=AMOUNT, settled=len(calls))
             assert after['head'] != before['head'] and after['body'] == xml_to_markdown(live).encode()
             assert after['xml'] == live and cache.get_detail('2') == OTHER

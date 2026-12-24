@@ -3,8 +3,6 @@ import subprocess
 
 import pytest
 
-from admrules import source_run
-from admrules.snapshot import RebuildRequired
 from core import publication
 from core.compiler_handoff import CompilerHandoffError, _check_build_revisions
 
@@ -86,13 +84,11 @@ def build(tmp_path, deletion):
     return repo, fresh
 
 
-def test_production_history_has_no_repeal_and_starts_a_source_run(tmp_path):
+def test_production_history_has_no_repeal(tmp_path):
     repo, state = build(tmp_path, EXCLUSION)
     assert len(state.originals[("96800", NEW)]) == 2
     assert publication.revision_evidence(state)[NEW] == {("admrules", "96800")}
     assert ("admrules_repeal", "96800", NEW) not in state.records
-    run = source_run.SourceRun(state)
-    assert run.targets[NEW] == "96800"
 
 
 @pytest.mark.parametrize("deletion", [
@@ -105,8 +101,6 @@ def test_production_history_has_no_repeal_and_starts_a_source_run(tmp_path):
 def test_other_deletions_keep_the_repeal_record(tmp_path, deletion):
     _, state = build(tmp_path, deletion)
     assert ("admrules_repeal", "96800", NEW) in state.records
-    with pytest.raises(RebuildRequired, match=f"Ambiguous source identity or kind: 96800/{NEW}"):
-        source_run.SourceRun(state)
 
 
 def test_empty_commit_with_exclusion_message_is_not_a_repeal(tmp_path):

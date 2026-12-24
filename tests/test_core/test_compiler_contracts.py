@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 
@@ -134,7 +135,7 @@ def test_same_serial_repeal_cannot_delete_published_body(tmp_path, monkeypatch):
     assert {str(p.relative_to(repo)): p.read_bytes() for p in repo.rglob('본문.md')} == before
 
 
-def test_unchanged_selection_checks_original_without_import(tmp_path, monkeypatch):
+def test_corrected_document_stays_without_import(tmp_path, monkeypatch):
     from admrules import cache, snapshot, update
     from admrules.converter import xml_to_markdown
     raw = rule_xml()
@@ -152,8 +153,9 @@ def test_unchanged_selection_checks_original_without_import(tmp_path, monkeypatc
     assert snapshot._snapshot_changes(repo, current) == ([], {})
     head = git(repo, 'rev-parse', 'HEAD')
     body = path.read_bytes()
-    with pytest.raises(snapshot.RebuildRequired, match='original publication'):
-        update._publish_incremental(repo, [], current)
+    # The document equals the selection, so an unmarked correction does not need an original (#180).
+    stats = update._publish_incremental(repo, [], current)
+    assert stats['errors'] == stats['committed'] == stats['snapshot_committed'] == 0
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert path.read_bytes() == body
     assert not git(repo, 'status', '--porcelain')
@@ -203,8 +205,10 @@ def test_intermediate_future_publication_blob_is_checked(tmp_path, monkeypatch):
     assert not git(repo, 'log', '--format=%H', '--grep=^행정규칙일련번호: 3$')
 
 
+@pytest.mark.parametrize('first_handoff', [True, False])
 @pytest.mark.parametrize('change', ['status', 'body', 'identity', 'amendment'])
-def test_nonselected_original_allows_only_status_observation(tmp_path, monkeypatch, change):
+def test_nonselected_original_allows_only_status_observation(tmp_path, monkeypatch, change, first_handoff):
+    """Only the first handoff compares the history. A daily update does not (#180)."""
     from admrules import cache, snapshot, update
     original = rule_xml('123')
     later = rule_xml('124', '20240601', '제1조 미래 본문').replace(
@@ -223,12 +227,12 @@ def test_nonselected_original_allows_only_status_observation(tmp_path, monkeypat
                'required_body_ids': ['ABC'], 'refreshed_details': 0}
     (store / snapshot.SNAPSHOT_NAME).write_text(json.dumps(current))
     head = git(repo, 'rev-parse', 'HEAD')
-    if change == 'status':
-        stats = update._publish_incremental(repo, ['123', '124'], current)
+    if change == 'status' or not first_handoff:
+        stats = update._publish_incremental(repo, ['123', '124'], current, first_handoff=first_handoff)
         assert stats['errors'] == stats['committed'] == stats['snapshot_committed'] == 0
     else:
         with pytest.raises(snapshot.RebuildRequired):
-            update._publish_incremental(repo, ['123', '124'], current)
+            update._publish_incremental(repo, ['123', '124'], current, first_handoff=True)
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert not git(repo, 'status', '--porcelain')
 
@@ -340,7 +344,8 @@ def _review_run(tmp_path, monkeypatch, history):
     from admrules import api_client, cache, update
     repo, store, manifest = compile_baseline(tmp_path, 'admrules', {'123': rule_xml()})
     monkeypatch.setattr(cache, 'CACHE_DIR', store)
-    monkeypatch.setattr(api_client, '_request', lambda *a, **kw: pytest.fail('unexpected network'))
+    # The update requests each listed revision that is not published yet. The source has the cached detail.
+    monkeypatch.setattr(api_client, '_request', lambda url, params: SimpleNamespace(content=cache.get_detail(params['ID'])))
     current = [{'행정규칙ID': 'ABC', '행정규칙일련번호': '123', '현행연혁구분': '현행'}]
     monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: current if kw.get('history') is False else history)
     return repo, store, lambda: update.run(repo=repo, commit=True, compiler_manifest=manifest, compiler_attachments='off')
@@ -363,8 +368,7 @@ def test_repeal_keeps_serial_identity_without_reserving_other_body_path(tmp_path
     assert git(repo, 'rev-parse', 'HEAD') == head
     history[:] = [{'행정규칙ID': 'XYZ', '행정규칙일련번호': '124', '현행연혁구분': '연혁'}]
     cache.put_detail('124', repeal.replace(b'DEF', b'XYZ'))
-    with pytest.raises(snapshot.RebuildRequired, match='identity changed'):
-        run()
+    assert run()['committed'] == 0  # History keeps the published repeal (#180).
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert next(repo.rglob('본문.md')).read_bytes() == body
 
@@ -400,8 +404,7 @@ def test_unmarked_nonselected_publication_is_not_new(tmp_path, monkeypatch, list
                     'required_body_ids': ['ABC'], 'refreshed_details': 0}
         (store / snapshot.SNAPSHOT_NAME).write_text(json.dumps(previous))
     head = git(repo, 'rev-parse', 'HEAD')
-    with pytest.raises(snapshot.RebuildRequired, match='original publication is absent'):
-        run()
+    assert run()['committed'] == 0
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert path.read_bytes() == first
 
@@ -430,12 +433,12 @@ def test_legacy_missing_id_keeps_verified_serial_fallback(tmp_path, monkeypatch,
         def snapshot(self):
             return 1, 0, 0
     monkeypatch.setattr(update, 'fetch_details', lambda *a, **kw: Counter())
-    monkeypatch.setattr(api_client, 'get_admrule_detail', lambda serial, **kw: cache.get_validated_detail(serial))
+    monkeypatch.setattr(api_client, '_request', lambda url, params: SimpleNamespace(content=cache.get_detail(params['ID'])))
     head = git(repo, 'rev-parse', 'HEAD')
     body = next(repo.rglob('본문.md')).read_bytes()
     if changed:
         cache.put_detail('123', raw.replace('제1조 목적'.encode(), '제1조 수정'.encode()))
-        with pytest.raises(snapshot.RebuildRequired):
+        with pytest.raises(snapshot.RebuildRequired, match='Invalid source detail'):
             update.run(repo=repo, commit=True)
     else:
         assert snapshot._snapshot_changes(repo, current) == ([], {})
@@ -446,7 +449,7 @@ def test_legacy_missing_id_keeps_verified_serial_fallback(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize('form', ['legacy', 'unmarked'])
-def test_legacy_message_publication_counts_as_original(tmp_path, monkeypatch, form):
+def test_legacy_or_unmarked_publication_is_not_published_again(tmp_path, monkeypatch, form):
     """A pre-1c6ae30 message has no identity line. The body identity completes it (#50)."""
     from admrules import api_client, cache, snapshot, update
     from admrules.import_admrules import import_from_cache
@@ -473,12 +476,8 @@ def test_legacy_message_publication_counts_as_original(tmp_path, monkeypatch, fo
     monkeypatch.setattr(api_client, 'get_admrule_detail', lambda serial, **kw: cache.get_validated_detail(serial))
     head = git(repo, 'rev-parse', 'HEAD')
     body = next(repo.rglob('본문.md')).read_bytes()
-    if form == 'legacy':
-        result = update.run(repo=repo, commit=True)
-        assert result['committed'] == result['errors'] == result['snapshot_committed'] == 0
-    else:
-        with pytest.raises(snapshot.RebuildRequired):
-            update.run(repo=repo, commit=True)
+    result = update.run(repo=repo, commit=True)
+    assert result['committed'] == result['errors'] == result['snapshot_committed'] == 0
     assert git(repo, 'rev-parse', 'HEAD') == head
     assert next(repo.rglob('본문.md')).read_bytes() == body
 
@@ -541,44 +540,6 @@ def test_actual_compiler_repeal_manifest_uses_event_kind(tmp_path, monkeypatch, 
             stats = update.run(repo=repo, commit=True, compiler_manifest=manifest, compiler_attachments='off')
             assert stats['committed'] == stats['errors'] == stats['snapshot_committed'] == 0
     assert git(repo, 'rev-parse', 'HEAD') == head
-
-
-def test_failed_observation_survives_fetch_only_and_same_resource_retry(tmp_path, monkeypatch):
-    from admrules import api_client, cache, snapshot
-    from admrules.converter import xml_to_markdown
-    history = [{'행정규칙ID': 'DEF', '행정규칙일련번호': '125', '현행연혁구분': '연혁'}]
-    repo, store, run = _review_run(tmp_path, monkeypatch, history)
-    path = next(repo.rglob('본문.md'))
-    first = path.read_bytes()
-    raw = rule_xml('124', '20240601')
-    path.write_text(xml_to_markdown(raw))
-    git(repo, 'add', '.')
-    git(repo, 'commit', '-qm', 'Maintenance import')
-    path.write_bytes(first)
-    git(repo, 'add', '.')
-    git(repo, 'commit', '-qm', 'Restore selected revision')
-    changed = raw.replace('제1조 목적'.encode(), '제1조 수정'.encode())
-    cache.put_detail('124', changed)
-    cache.put_detail('125', rule_xml('125', '20240602').replace(b'ABC', b'DEF').replace('제정'.encode(), '폐지'.encode()))
-    previous = {'schema_version': 1, 'observed_on': '2025-01-02', 'rules': {'ABC': '124'}, 'required_body_ids': ['ABC']}
-    (store / snapshot.SNAPSHOT_NAME).write_text(json.dumps(previous))
-    def refresh_detail(serial, *, refresh=False):
-        assert refresh is True and serial in {'123', '124'}
-        raw = cache.get_validated_detail(serial)
-        status = 'Y' if serial == '123' else 'N'
-        return raw.replace(b'</AdmRulService>', f'<현행여부>{status}</현행여부></AdmRulService>'.encode())
-    monkeypatch.setattr(api_client, 'get_admrule_detail', refresh_detail)
-    head = git(repo, 'rev-parse', 'HEAD')
-    with pytest.raises(snapshot.RebuildRequired, match='original publication is absent'):
-        run()
-    current = [{'행정규칙ID': 'ABC', '행정규칙일련번호': '123', '현행연혁구분': '현행'}]
-    observed = snapshot.write_current_snapshot(current, history_entries=history, repo=repo)
-    assert observed['rules'] == {'ABC': '123'}
-    for _ in range(2):
-        with pytest.raises(snapshot.RebuildRequired, match='original publication is absent'):
-            run()
-        assert git(repo, 'rev-parse', 'HEAD') == head
-        assert path.read_bytes() == first
 
 
 @pytest.mark.parametrize('reverse', [False, True])
@@ -958,9 +919,7 @@ def test_planning_registry_is_separate_and_includes_published_repeals(tmp_path, 
     assert all(git(repo, 'cat-file', 'blob', oid.decode()) == body for oid, body in original_bytes.items())
     head = git(repo, 'rev-parse', 'HEAD')
     state = publication_state(repo)
-    from core.publication import revision_evidence
     retry = import_admrules.import_from_cache(repo, serials=['123', '124'], commit=True,
-                                              original_publications=state.originals,
-                                              publication_evidence=revision_evidence(state))
+                                              original_publications=state.originals)
     assert retry['errors'] == retry['committed'] == retry['deleted'] == 0
     assert retry['skipped'] == 2 and git(repo, 'rev-parse', 'HEAD') == head

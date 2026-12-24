@@ -91,9 +91,9 @@ def test_handoff_keeps_one_history_per_checkout(tmp_path, monkeypatch, corpus):
 
 def test_same_manifest_allows_successor(baseline):
     repo, manifest, _ = baseline
-    require_compiler_handoff(repo, 'laws', manifest=manifest, attachments='off')
+    assert require_compiler_handoff(repo, 'laws', manifest=manifest, attachments='off') is True
     git(repo, 'commit', '--allow-empty', '-qm', 'successor')
-    require_compiler_handoff(repo, 'laws', manifest=manifest, attachments='off')
+    assert require_compiler_handoff(repo, 'laws', manifest=manifest, attachments='off') is False
 
 
 @pytest.mark.parametrize('field,value', [('schema_version', True), ('schema_version', 9),

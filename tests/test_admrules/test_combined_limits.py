@@ -1,5 +1,4 @@
 import json
-from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -27,7 +26,8 @@ def test_limits(tmp_path, monkeypatch, ledger, wire, left, amount, retry, ids, c
     cache.put_detail('3', detail('3'))
     calls, replies = wire
     replies.extend(([429] if retry else []) + [detail('1'),detail('2')])
-    token = source_run.active.set(SimpleNamespace(targets={}, observed={}))
+    collected = source_run.SourceRun(None)
+    token = source_run.active.set(collected)
     failure = None
     try:
         with q.reserved_run(ledger, 'batch', amount):
@@ -53,7 +53,8 @@ def test_limits(tmp_path, monkeypatch, ledger, wire, left, amount, retry, ids, c
     assert sent == ids and run.used == len(sent)
     assert daily.used_today() - initial == charged
     assert row == {'reserved': amount, 'settled': None if error else len(sent)}
-    assert record['cached'] == sorted({'3', *ids})
+    assert record['cached'] == ['3']  # The active cache gets the new details when the run publishes.
+    assert sorted(collected.observed) == ids[1 if retry else 0:]
 
 
 @pytest.mark.parametrize('left,amount', [(1,2),(2,1)])

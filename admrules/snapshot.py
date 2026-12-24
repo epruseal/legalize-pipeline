@@ -6,39 +6,43 @@ import json
 import logging
 import os
 import subprocess
-from collections.abc import Set
+from collections.abc import Callable, Iterable, Set
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
+from itertools import chain
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from core.atomic_io import atomic_write_text
 
 from . import cache
+from .api_client import SourceChanged
+from .config import CONTENT_SOURCES
 from .converter import admrule_identity, format_date, get_admrule_path, has_current_content, is_repeal_revision, reset_path_registry, xml_to_markdown
 
 SNAPSHOT_NAME = "current_snapshot.json"
+# One page of the current list has 100 rows. The loss of one page must stop a daily update.
+ABSENT_RULE_LIMIT = 100
 logger = logging.getLogger(__name__)
 
 
-def write_current_snapshot(entries: list[dict], history_entries: list[dict] | None = None, *, repo: Path | None = None, workers: int = 1, observed_serials: set[str] | None = None) -> dict:
-    """Publish a complete source selection only after all selected XML is available."""
+def write_current_snapshot(entries: list[dict], history_entries: list[dict] | None = None, *, repo: Path | None = None,
+                           workers: int = 1,
+                           unresolved_history: list[dict] | None = None,
+                           read_history: Callable[[Set[str], set[date | None]], list[dict]] | None = None) -> dict:
+    """Publish a complete source selection only after all selected XML is available.
+
+    Give ``read_history`` when ``history_entries`` is not the complete history list. It gets the serials
+    without a live detail and their issue dates. It returns the rows that the history list has.
+    """
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import _current_documents, metadata_from_raw
-
-    observed_serials = observed_serials if observed_serials is not None else set()
-    parse_metadata = metadata_from_raw
-
-    def metadata_from_raw(raw):
-        metadata = parse_metadata(raw)
-        observed_serials.add(metadata["행정규칙일련번호"])
-        return metadata
 
     observed_on = datetime.now(ZoneInfo("Asia/Seoul")).date()
     previous = load_current_snapshot()
     rules = {}
     selected_dates = {}
-    disagreements = set()
+    changed_metadata = set()
     seen = set()
     excluded = []
     conflicts = []
@@ -62,14 +66,14 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
                 raw = get_admrule_detail(serial, refresh=True)
                 metadata = metadata_from_raw(raw)
                 if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
-                    raise RuntimeError(f"Current admrule identity mismatch: {identity}/{serial}")
+                    raise SourceChanged(f"Current admrule identity mismatch: {identity}/{serial}")
                 status = metadata.get("현행여부")
                 if status not in {"Y", "N"}:
                     raise RuntimeError(f"Unknown current admrule status: {identity}/{serial}")
                 if status == "Y":
                     current.append(serial)
             if len(current) != 1:
-                raise RuntimeError(f"Ambiguous current admrule identity: {identity}: current={current}")
+                raise SourceChanged(f"Ambiguous current admrule identity: {identity}: current={current}")
             serial = current[0]
             conflicts.append({"id": identity, "serial": serial, "reason": "duplicate_current_list_identity",
                               "candidate_serials": sorted(candidates)})
@@ -78,42 +82,50 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         else:
             serial = next(iter(candidates))
         entry = candidates[serial]
-        if is_repeal_revision({"제개정구분": entry.get("제개정구분명", ""),
-                               "제개정구분코드": entry.get("제개정구분코드", "")}):
+        if _listed_repeal(entry):
             excluded.append({"id": identity, "serial": serial, "reason": "repeal"})
             continue
         raw = cache.get_validated_detail(serial)
         if not raw:
-            raise RuntimeError(f"Missing current admrule detail: {identity}/{serial}")
+            raise SourceChanged(f"Missing current admrule detail: {identity}/{serial}")
         metadata = metadata_from_raw(raw)
         if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
             raw = get_admrule_detail(serial, refresh=True)
             metadata = metadata_from_raw(raw)
             if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
-                raise RuntimeError(f"Current admrule identity mismatch: {identity}/{serial}")
+                raise SourceChanged(f"Current admrule identity mismatch: {identity}/{serial}")
+        # For a joint rule, the list has the numbers of all ministries and the detail has only the first.
+        if (any(entry.get(key) and str(entry[key]).strip() != metadata[key].strip() for key in ("행정규칙명", "발령일자", "시행일자"))
+                or entry.get("발령번호") and _first_number(entry["발령번호"]) != _first_number(metadata["발령번호"])):
+            changed_metadata.add(identity)
         rules[identity] = serial
         selected_dates[identity] = _source_date(metadata, "발령일자")
-        if metadata.get("현행여부") == "N":
-            disagreements.add(identity)
-    if not rules:
-        raise RuntimeError("Empty current admrule selection")
 
     # Review newer revisions even when the current list already contains this ID.
     later = {}
+    issue_dates = {}
+
+    def remember_issue_date(entry: dict) -> None:
+        # A published document shows a date before 1970 as 1970-01-01. It also keeps the original date.
+        issued = _source_date(entry, "발령일자원문" if entry.get("발령일자원문") else "발령일자")
+        issue_dates.setdefault(str(entry.get("행정규칙일련번호", "")), set()).add(issued)
 
     def consider_later(identity: str, entry: dict) -> None:
         selected_on = selected_dates.get(identity)
         serial = str(entry.get("행정규칙일련번호", ""))
         if (selected_on and serial.isascii() and serial.isdecimal()
-                and serial not in grouped[identity]
+                and serial not in grouped[identity] and not _listed_repeal(entry)
                 and _is_later_revision(entry, selected_on, observed_on)):
+            remember_issue_date(entry)
             later.setdefault(identity, set()).add(serial)
 
-    paths = {}
+    paths, unlisted = {}, {}
     if repo is not None:
         for identity, path, metadata in _current_documents(repo):
             paths[identity] = path
             consider_later(identity, metadata)
+            if identity not in seen:
+                unlisted[identity] = metadata
 
     # A missing search row is not proof of repeal. Recheck candidate details.
     latest = {}
@@ -122,12 +134,15 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     else:
         candidates = history_entries
         if previous:
-            recheck_serials = {serial for identity, serial in previous["rules"].items()
-                               if serial != rules.get(identity)}
-            recheck_serials.update(entry["serial"] for entry in previous.get("excluded", [])
-                                   if entry.get("reason") == "live_detail_no_result")
-            candidates = candidates + [metadata_from_raw(cache.get_validated_detail(serial))
-                                       for serial in recheck_serials if cache.get_validated_detail(serial)]
+            # A failed collection can leave the detail with a different ID in the cache.
+            # Keep the ID of the last accepted selection.
+            recheck = {(identity, serial) for identity, serial in previous["rules"].items()
+                       if serial != rules.get(identity)}
+            recheck.update((entry["id"], entry["serial"]) for entry in previous.get("excluded", [])
+                           if entry.get("reason") == "live_detail_no_result")
+            candidates = candidates + [{**metadata_from_raw(raw), "행정규칙ID": identity}
+                                       for identity, serial in sorted(recheck)
+                                       if (raw := cache.get_validated_detail(serial))]
         else:
             listed = {entry.get("행정규칙일련번호") for entry in history_entries}
             candidates = candidates + [metadata_from_raw(cache.get_validated_detail(serial))
@@ -140,37 +155,85 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         if identity in seen:
             consider_later(identity, entry)
             continue
-        key = (str(entry.get("발령일자", "")).replace("-", "").replace(".", ""), int(serial))
+        remember_issue_date(entry)
+        # An amendment that is not in force yet cannot end the revision before it.
+        effective = _source_date(entry, "시행일자")
+        in_force = _listed_repeal(entry) or effective is None or effective <= observed_on
+        key = (in_force, str(entry.get("발령일자", "")).replace("-", "").replace(".", ""), int(serial))
         if identity not in latest or key > latest[identity][0]:
             latest[identity] = (key, serial)
-    for identity, serials in sorted(later.items()):
-        listed_serial = rules[identity]
-        rules[identity] = _resolve_later_revisions(
-            identity, listed_serial, serials, selected_dates[identity], observed_on, excluded, observed_serials,
-        )
-        if rules[identity] != listed_serial:
-            conflicts.append({"id": identity, "serial": rules[identity], "listed_serial": listed_serial,
-                              "reason": "older_current_list_revision"})
-            logger.warning("Current list selects older admrule %s/%s; live detail confirms %s",
-                           identity, listed_serial, rules[identity])
-    for identity in sorted(disagreements - later.keys()):
-        conflicts.append({"id": identity, "serial": rules[identity], "reason": "current_list_detail_disagreement"})
 
-    supplemental = []
+    # The current list can show an effective repeal together with the revision that it repeals.
+    repeals = {}
+    for entry in chain(entries, history_entries or ()):
+        identity = entry.get("행정규칙ID")
+        selected_on = selected_dates.get(identity)
+        if not selected_on or not _listed_repeal(entry):
+            continue
+        serial = entry.get("행정규칙일련번호", "")
+        issued, effective, *_ = facts = _repeal_facts(entry)
+        if (serial.isascii() and serial.isdecimal() and serial not in grouped[identity]
+                and issued and selected_on < issued <= observed_on
+                and effective and effective <= observed_on):
+            later.setdefault(identity, set()).add(serial)
+            if repeals.setdefault(identity, {}).setdefault(serial, facts) != facts:
+                raise SourceChanged(f"The lists show different admrule repeals: {identity}/{serial}")
+
+    # The current list omits these rules, and the cached detail does not explain it.
+    absent = []
     for identity, (_, serial) in sorted(latest.items()):
         raw = cache.get_validated_detail(serial)
         if not raw:
             continue
         metadata = metadata_from_raw(raw)
-        if metadata.get("현행여부") != "Y" or is_repeal_revision(metadata):
+        if admrule_identity(metadata) == identity and (metadata.get("현행여부") != "Y" or is_repeal_revision(metadata)):
             continue
+        absent.append((identity, serial))
+    from .source_run import active, checked_metadata
+    run = active.get()
+    if run:
+        # The previous selection confirmed the absence of a supplemental rule, and of an excluded rule that it does not have.
+        known = {entry["id"] for entry in (previous or {}).get("supplemental", [])}
+        known |= {entry["id"] for entry in (previous or {}).get("excluded", [])} - (previous or {}).get("rules", {}).keys()
+        unlisted = {identity: fields for identity, fields in unlisted.items() if identity not in known}
+        from core.publication import publication_state
+        published = publication_state(repo).repeals
+        listed_repeals = {}
+        for entry in chain(entries, history_entries or ()):
+            if entry.get("행정규칙ID") in unlisted and _listed_repeal(entry):
+                listed_repeals.setdefault(entry["행정규칙ID"], []).append(entry)
+        # For one repeal, max() takes the first item. The list can have a newer date than the cached detail.
+        check_absent_rules(sum(
+            ending_repeal(fields, listed_repeals.get(identity, []) + repeal_details(published.get(identity, {})), observed_on) is None
+            for identity, fields in unlisted.items()))
+
+    for identity, serials in sorted(later.items()):
+        listed_serial = rules[identity]
+        selected = _resolve_later_revisions(
+            identity, listed_serial, serials, selected_dates[identity], observed_on, excluded,
+            single_listing=len(grouped[identity]) == 1, repeals=repeals.get(identity, {}),
+        )
+        if selected is None:
+            del rules[identity]
+            continue
+        rules[identity] = selected
+        if selected != listed_serial:
+            conflicts.append({"id": identity, "serial": rules[identity], "listed_serial": listed_serial,
+                              "reason": "older_current_list_revision"})
+            logger.warning("Current list selects older admrule %s/%s; live detail confirms %s",
+                           identity, listed_serial, rules[identity])
+    if not rules:
+        raise RuntimeError("Empty current admrule selection")
+
+    supplemental = []
+    for identity, serial in absent:
         try:
             raw = get_admrule_detail(serial, refresh=True)
         except NoResultError:
             excluded.append({"id": identity, "serial": serial, "reason": "live_detail_no_result"})
             logger.warning("Current list omits admrule %s/%s and live detail has no result. The pipeline preserves cached history.", identity, serial)
             continue
-        metadata = metadata_from_raw(raw)
+        metadata = checked_metadata(raw)
         live_identity = admrule_identity(metadata)
         if live_identity != identity and metadata["행정규칙일련번호"] == serial:
             selected = rules.get(live_identity)
@@ -180,18 +243,32 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
                                  "live_id": live_identity})
                 continue
         if live_identity != identity or metadata["행정규칙일련번호"] != serial:
-            raise RuntimeError(f"Supplemental admrule identity mismatch: {identity}/{serial}")
+            raise SourceChanged(f"Supplemental admrule identity mismatch: {identity}/{serial}")
         if metadata.get("현행여부") == "Y" and not is_repeal_revision(metadata):
             rules[identity] = serial
             supplemental.append({"id": identity, "serial": serial, "reason": "live_detail_current_but_absent_from_current_list"})
         else:
             excluded.append({"id": identity, "serial": serial, "reason": "live_detail_non_current"})
+    # A missing detail excludes a revision only if both lists omit it. The daily window does not have an
+    # older revision, so read the history list of its issue date.
+    missing = {item["serial"] for item in excluded if item["reason"] == "live_detail_no_result"}
+    if missing:
+        listed = {row["행정규칙일련번호"] for row in chain(entries, history_entries or ())}
+        if read_history is not None and missing.isdisjoint(listed):
+            dates = set().union(*(issue_dates[serial] for serial in missing))
+            listed |= {row["행정규칙일련번호"] for row in read_history(missing, dates)}
+        if disputed := missing & listed:
+            raise NoResultError(f"Missing live details still listed: {sorted(disputed)}",
+                                {serial: issue_dates[serial] for serial in disputed})
     required = set(previous.get("required_body_ids", [])) & rules.keys() if previous else set()
     refreshed = 0
     if repo is not None:
-        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, later.keys())
+        checked = later.keys() | {entry["id"] for entry in supplemental}
+        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, checked, changed_metadata)
     for identity, serial in rules.items():
-        raw, _ = _selected_detail(identity, serial)
+        raw, metadata = _selected_detail(identity, serial)
+        if metadata.get("현행여부") == "N":
+            conflicts.append({"id": identity, "serial": serial, "reason": "current_list_detail_disagreement"})
         if has_current_content(raw):
             required.add(identity)
         elif identity in required:
@@ -199,15 +276,31 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     snapshot = {"schema_version": 1, "observed_on": observed_on.isoformat(),
                 "rules": rules, "excluded": excluded, "supplemental": supplemental, "conflicts": conflicts,
                 "required_body_ids": sorted(required), "refreshed_details": refreshed}
+    if unresolved_history is None:
+        # Only a full fetch can add an entry. A daily update keeps the entries that still have no detail.
+        unresolved_history = [item for item in (previous or {}).get("unresolved_history", [])
+                              if cache.get_detail(item["serial"]) is None]
+    if unresolved_history:
+        snapshot["unresolved_history"] = unresolved_history
     cache.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    from .source_run import active
-    run = active.get()
     destination = cache.CACHE_DIR / SNAPSHOT_NAME
-    if run and run.targets:
+    if run:
+        run.directory.mkdir(parents=True, exist_ok=True)
         destination = run.directory / SNAPSHOT_NAME
         run.snapshot = destination
     atomic_write_text(destination, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
     return snapshot
+
+
+def _first_number(value: object) -> str:
+    return str(value).split(",")[0].strip()
+
+
+def check_absent_rules(count: int) -> None:
+    """Stop before the detail requests if too many rules left the current list without a repeal."""
+    if count >= ABSENT_RULE_LIMIT:
+        raise RuntimeError(f"Too many administrative rules left the current list: count={count} limit={ABSENT_RULE_LIMIT}. "
+                           "The list can be incomplete")
 
 
 def _source_date(metadata: dict, field: str) -> date | None:
@@ -215,6 +308,18 @@ def _source_date(metadata: dict, field: str) -> date | None:
         return date.fromisoformat(format_date(metadata.get(field, "")))
     except ValueError:
         return None
+
+
+def _listed_repeal(entry: dict) -> bool:
+    """Read the kind from a list row, a detail or a published document."""
+    return is_repeal_revision({"제개정구분": entry.get("제개정구분명", entry.get("제개정구분", "")),
+                               "제개정구분코드": entry.get("제개정구분코드", "")})
+
+
+def _repeal_facts(entry: dict) -> tuple:
+    """Return the dates and the kind of a repeal, from a list row or a detail."""
+    return (_source_date(entry, "발령일자"), _source_date(entry, "시행일자"),
+            entry.get("제개정구분명", entry.get("제개정구분", "")), entry.get("제개정구분코드", ""))
 
 
 def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> bool:
@@ -227,36 +332,55 @@ def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> 
 
 
 def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], selected_on: date,
-                             observed_on: date, excluded: list[dict], observed_serials: set[str]) -> str:
+                             observed_on: date, excluded: list[dict], *,
+                             single_listing: bool, repeals: dict[str, tuple]) -> str | None:
+    """Return the current serial from the live details, or None if a listed repeal ends the rule."""
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import metadata_from_raw
 
     current = []
+    unavailable = 0
     for serial in [listed, *sorted(candidates)]:
         try:
             raw = get_admrule_detail(serial, refresh=True)
         except NoResultError:
-            if serial == listed:
+            if serial == listed or serial in repeals:
                 raise
+            unavailable += 1
             excluded.append({"id": identity, "serial": serial, "reason": "live_detail_no_result"})
             logger.warning("Newer admrule %s/%s has no live detail; retaining cached history", identity, serial)
             continue
         metadata = metadata_from_raw(raw)
         if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
-            raise RuntimeError(f"Current admrule identity mismatch: {identity}/{serial}")
-        observed_serials.add(serial)
+            raise SourceChanged(f"Current admrule identity mismatch: {identity}/{serial}")
         status = metadata.get("현행여부")
         if status not in {"Y", "N"}:
-            raise RuntimeError(f"Current admrule revision conflict: {identity}/{serial}: unknown live status")
+            raise SourceChanged(f"Current admrule revision conflict: {identity}/{serial}: unknown live status")
+        if serial == listed and is_repeal_revision(metadata):
+            raise SourceChanged(f"Current admrule revision conflict: {identity}/{serial}: listed detail is a repeal")
+        if serial == listed and repeals and _source_date(metadata, "발령일자") != selected_on:
+            raise SourceChanged(f"Current admrule issue date changed: {identity}/{serial}")
+        if serial in repeals:
+            if _repeal_facts(metadata) != repeals[serial]:
+                raise SourceChanged(f"Admrule repeal differs from listing: {identity}/{serial}")
+            # The loop reads the listed revision first. Keep it if its live status is Y.
+            if single_listing and len(candidates) == 1 and not current and status == "N":
+                excluded.append({"id": identity, "serial": serial, "listed_serial": listed, "reason": "repeal"})
+                return None
         if status == "Y" and (serial == listed or _is_later_revision(metadata, selected_on, observed_on)):
             current.append(serial)
+    # Withdrawn revisions cannot reject the only listed revision. A later detail that says N still can.
+    if single_listing and not current and unavailable == len(candidates):
+        logger.warning("Using sole current listing %s/%s despite detail N; all newer details returned no result",
+                       identity, listed)
+        return listed
     if len(current) != 1:
-        raise RuntimeError(f"Current admrule revision conflict: {identity}: listed={listed}, live current={current}")
+        raise SourceChanged(f"Current admrule revision conflict: {identity}: listed={listed}, live current={current}")
     return current[0]
 
 
 def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], required: set[str],
-                             workers: int, checked: Set[str]) -> int:
+                             workers: int, checked: Set[str], changed_metadata: Set[str]) -> int:
     from .api_client import get_admrule_detail
     from .validate import _frontmatter_and_body
 
@@ -268,9 +392,9 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
             metadata, _, errors = _frontmatter_and_body(previous)
             if errors:
                 raise RuntimeError(f"Invalid published admrule: {identity}")
-            if metadata.get("본문출처") in {"api-text", "parsed-from-hwp", "attachment-only"}:
+            if metadata.get("본문출처") in CONTENT_SOURCES:
                 required.add(identity)
-        if identity not in checked and previous != xml_to_markdown(raw):
+        if identity not in checked and (identity in changed_metadata or previous != xml_to_markdown(raw)):
             changed.append((identity, serial))
 
     def refresh(item):
@@ -317,7 +441,7 @@ def _selected_detail(identity: str, serial: str, *, body_required: bool = False)
         raise RuntimeError(f"Missing snapshot detail: {identity}/{serial}")
     metadata = metadata_from_raw(raw)
     if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
-        raise RuntimeError(f"Snapshot identity mismatch: {identity}/{serial}")
+        raise SourceChanged(f"Snapshot identity mismatch: {identity}/{serial}")
     if body_required and not has_current_content(raw):
         raise RuntimeError(f"Current admrule body regression: {identity}/{serial}")
     return raw, metadata
@@ -366,6 +490,51 @@ def require_current_snapshot(repo: Path, snapshot: dict) -> None:
                               f"{len(removals)} removals; sample={sample}")
 
 
+def _original_blob(repo: Path, oid: bytes) -> bytes:
+    result = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", oid.decode()], capture_output=True)
+    if result.returncode:
+        # The history of this repository named the blob, so a failed read is damage, not a different body.
+        from core.process_status import exit_status
+        from core.publication import PublicationReadError
+        raise PublicationReadError(f"Cannot read original publication: git cat-file{exit_status(result.returncode)}")
+    return result.stdout
+
+
+def repeal_details(repeals: Iterable[str]) -> list[dict]:
+    """Return the cached metadata of the published repeals that have a detail."""
+    from .import_admrules import metadata_from_raw
+
+    return [metadata_from_raw(raw) for serial in repeals if (raw := cache.get_validated_detail(serial))]
+
+
+def ending_repeal(revision: dict, repeals: list[dict], observed_on: date) -> dict | None:
+    """Return the newest repeal if it is newer than ``revision`` and its effective date is not in the future."""
+    from .import_admrules import _document_key
+
+    last = max(repeals, key=lambda fields: _document_key(fields)[1], default=None)
+    effective = _source_date(last, "시행일자") if last else None
+    if effective is None or effective > observed_on or _document_key(last)[1] <= _document_key(revision)[1]:
+        return None
+    return last
+
+
+def repeal_in_force(revision: dict, repeals: dict[str, str], observed_on: date) -> bool:
+    """Tell whether a published repeal ends ``revision``: it is newer and its effective date is not in the future.
+
+    A repeal without a detail or an effective date counts as one, because it cannot show that the rule is current.
+    """
+    from .import_admrules import _document_key
+
+    details = repeal_details(repeals)
+    if len(details) != len(repeals):
+        return True
+    later = [metadata for metadata in details if _document_key(metadata)[1] > _document_key(revision)[1]]
+    if not later:
+        return False
+    effective = _source_date(max(later, key=lambda metadata: _document_key(metadata)[1]), "시행일자")
+    return effective is None or effective <= observed_on
+
+
 def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     """Project only exact original publications into the verified current tree."""
     from core.publication import publication_state
@@ -382,9 +551,22 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
             raise RebuildRequired("Administrative rule rebuild required: current selection is not stored")
     documents = list(_current_documents(repo))
     owners = {path: identity for identity, path, _ in documents}
-    if {identity for identity, _, _ in documents} != set(snapshot["rules"]):
-        raise RebuildRequired("Administrative rule rebuild required: current identity set differs")
     state = publication_state(repo)
+    revisions = {identity: fields for identity, _, fields in documents}
+    observed_on = date.fromisoformat(snapshot["observed_on"])
+    from .source_run import active, resolved_path
+    run = active.get()
+    expected_absent = run.leaving if run else set()
+    returning, repealed = set(), set()
+    for identity in snapshot["rules"].keys() - revisions.keys():
+        # The rule comes back to the current selection, or its first revision is now in force.
+        revision = _selected_detail(identity, snapshot["rules"][identity])[1]
+        (repealed if repeal_in_force(revision, state.repeals.get(identity, {}), observed_on) else returning).add(identity)
+    if repealed:
+        raise RebuildRequired("Administrative rule rebuild required: "
+                              f"the current list has a rule with a published repeal: {','.join(sorted(repealed)[:5])}")
+    if different := (revisions.keys() ^ snapshot["rules"].keys()) - expected_absent - returning:
+        raise RebuildRequired(f"Administrative rule rebuild required: current identity set differs: {','.join(sorted(different)[:5])}")
     reset_path_registry()
     verified_paths = reserve_publication_paths(repo, state.originals, selection=snapshot["rules"])
     required = set(snapshot.get("required_body_ids", []))
@@ -395,24 +577,20 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
         path = publication_path(metadata, verified_paths)
         content = xml_to_markdown(raw).encode("utf-8")
         destinations[identity] = path
-        originals = state.originals.get((identity, serial), set())
-        from .source_run import resolved_path
+        originals = state.originals.get((identity, serial)) or (run.originals.get((identity, serial)) if run else None) or set()
         source_path = resolved_path((identity, serial), originals, content)
         if source_path is not None:
             if source_path != path:
                 raise RebuildRequired("Administrative rule source path changed")
             verified[path] = hashlib.sha256(content).digest()
             continue
-        blobs = {blob for _, blob in originals}
-        if len(blobs) != 1:
-            raise RebuildRequired("Administrative rule rebuild required: original publication is ambiguous or absent")
-        result = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", next(iter(blobs)).decode()], capture_output=True)
-        if result.returncode:
-            # The history of this repository named the blob, so a failed read is damage, not a different body.
-            from core.process_status import exit_status
-            from core.publication import PublicationReadError
-            raise PublicationReadError(f"Cannot read original publication: git cat-file{exit_status(result.returncode)}")
-        if result.stdout != content or not any(old_path.decode() == path for old_path, _ in originals):
+        if run and run.kept.get((identity, serial)) == (path, hashlib.sha256(content).hexdigest()) or (
+                (repo / path).exists() and owners.get(path) == identity and (repo / path).read_bytes() == content):
+            verified[path] = hashlib.sha256(content).digest()  # An earlier run published or corrected this document.
+            continue
+        if not originals:
+            raise RebuildRequired("Administrative rule rebuild required: original publication is absent")
+        if content not in [_original_blob(repo, blob) for _, blob in originals]:
             raise RebuildRequired("Administrative rule rebuild required: selected body differs from its original publication")
         # Keep a digest per selected body, not the body. The selection holds every current rule.
         verified[path] = hashlib.sha256(content).digest()
@@ -434,33 +612,49 @@ def reconcile_published_selection(repo: Path, snapshot: dict) -> dict[str, int]:
     return stats
 
 
-def reconcile_current_snapshot(repo: Path, *, commit: bool = False, snapshot: dict | None = None,
-                               changes: tuple[list[str], dict[str, str]] | None = None) -> dict[str, int]:
-    """Materialize the verified current tree during a full rebuild."""
-    from core.config import BOT_AUTHOR
-    from core.git_engine import _LITERAL_PATHS, historical_commit_env
-
-    snapshot = load_current_snapshot() if snapshot is None else snapshot
-    stats = {"snapshot_written": 0, "snapshot_deleted": 0, "snapshot_committed": 0}
-    if snapshot is None:
-        return stats
-    removals, writes = _snapshot_changes(repo, snapshot) if changes is None else changes
+def _write_current_tree(repo: Path, removals: list[str], writes: dict[str, str]) -> None:
     for path in removals:
         (repo / path).unlink()
     for path, markdown in writes.items():
         target = repo / path
         target.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(target, markdown)
+
+
+def commit_current_tree(repo: Path, removals: list[str], writes: dict[str, str], observed_on: str) -> bool:
+    """Change the current tree in one commit without a revision marker. It is not a publication or a repeal."""
+    from core.config import BOT_AUTHOR
+    from core.git_engine import _LITERAL_PATHS, historical_commit_env
+    from core.publication import remember_commit, source_tip
+
+    paths = sorted(set(removals) | writes.keys())
+    if not paths:
+        return False
+    _write_current_tree(repo, removals, writes)
+    previous = source_tip(repo)
+    pathspec = b"".join(os.fsencode(path) + b"\0" for path in paths)
+    git = ["git", "-C", str(repo)]
+    options = ["--pathspec-from-file=-", "--pathspec-file-nul"]
+    subprocess.run([*git, "add", "-A", *options], input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS})
+    env = historical_commit_env(observed_on, author=BOT_AUTHOR)
+    subprocess.run([*git, "commit", "-q", "--only", "-m", "build(admrules): 현행 트리 생성", *options],
+                   input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS, **env})
+    remember_commit(repo, previous, paths)  # Without this, the next check reads the complete history again.
+    return True
+
+
+def reconcile_current_snapshot(repo: Path, *, commit: bool = False, snapshot: dict | None = None,
+                               changes: tuple[list[str], dict[str, str]] | None = None) -> dict[str, int]:
+    """Materialize the verified current tree."""
+    snapshot = load_current_snapshot() if snapshot is None else snapshot
+    stats = {"snapshot_written": 0, "snapshot_deleted": 0, "snapshot_committed": 0}
+    if snapshot is None:
+        return stats
+    removals, writes = _snapshot_changes(repo, snapshot) if changes is None else changes
     stats["snapshot_written"] = len(writes)
     stats["snapshot_deleted"] = len(removals)
-    if commit and (removals or writes):
-        paths = sorted(set(removals) | writes.keys())
-        pathspec = b"".join(os.fsencode(path) + b"\0" for path in paths)
-        git = ["git", "-C", str(repo)]
-        options = ["--pathspec-from-file=-", "--pathspec-file-nul"]
-        subprocess.run([*git, "add", "-A", *options], input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS})
-        env = historical_commit_env(snapshot["observed_on"], author=BOT_AUTHOR)
-        subprocess.run([*git, "commit", "--only", "-m", "build(admrules): 현행 트리 생성", *options],
-                       input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS, **env})
-        stats["snapshot_committed"] = 1
+    if commit:
+        stats["snapshot_committed"] = int(commit_current_tree(repo, removals, writes, snapshot["observed_on"]))
+    else:
+        _write_current_tree(repo, removals, writes)
     return stats

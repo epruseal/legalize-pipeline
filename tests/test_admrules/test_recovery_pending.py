@@ -29,7 +29,7 @@ def test_candidate_keeps_pending_at_final_repo(tmp_path, monkeypatch, failure):
     old_head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
     cache.put_detail("1", detail("1", issue="20240101"))
     cache.put_detail("3", detail("3", issue="20240103"))
-    selection = {"rules": {"123": "3"}, "required_body_ids": []}
+    selection = {"rules": {"123": "3"}, "required_body_ids": [], "observed_on": "2026-12-23"}
     if failure == "snapshot":
         selection["rules"]["123"] = "2"
     if failure == "write":

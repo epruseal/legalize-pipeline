@@ -72,82 +72,10 @@ def test_load_allowlist_rejects_invalid_expected_error_list(tmp_path: Path, expe
         allowlist.load_allowlist(path)
 
 
-@pytest.mark.parametrize(
-    "serial",
-    [
-        "2100000193865",
-        "2100000101710",
-        "2100000073277",
-        "2100000042580",
-        "2000000023198",
-        "2100000088769",
-        "2000000086293",
-        "2100000259194",
-        "2200000009173",
-        "2000000057076",
-        "2000000100422",
-        "2000000008058",
-        "2000000008059",
-        "2100000188122",
-        "2100000188121",
-    ],
-)
-@pytest.mark.parametrize("status", ["404 Client Error", "500 Server Error"])
-def test_default_allowlist_tracks_alternating_http_failures(serial: str, status: str):
-    error = f"{status} for url: https://www.law.go.kr/DRF/lawService.do"
-
-    entry = allowlist.accepted_entry(serial, error, today=date(2026, 7, 12))
-
-    assert entry is not None
-    assert entry["reason"] == "upstream_http_404_or_500"
-
-
-@pytest.mark.parametrize(
-    ("serial", "error", "reason"),
-    [
-        ("2100000277124", "500 Server Error", "upstream_http_500_or_timeout"),
-        ("2100000277124", "Read timed out", "upstream_http_500_or_timeout"),
-        ("2200000077213", "500 Server Error", "upstream_http_500_or_502"),
-        ("2200000077213", "502 Server Error", "upstream_http_500_or_502"),
-    ],
-)
-def test_default_allowlist_tracks_other_alternating_failures(serial: str, error: str, reason: str):
-    entry = allowlist.accepted_entry(serial, error, today=date(2026, 7, 19))
-
-    assert entry is not None
-    assert entry["reason"] == reason
-
-
-@pytest.mark.parametrize("serial", ["2100000193865", "2100000101710"])
-def test_default_allowlist_rejects_unverified_error_for_alternating_failures(serial: str):
-    assert allowlist.accepted_entry(serial, "429 Client Error", today=date(2026, 7, 12)) is None
-
-
-def test_repeated_http_500_is_quarantined_after_three_runs():
-    entry = allowlist.accepted_entry(
-        "2100000283018",
-        "500 Server Error: Internal Server Error",
-        today=date(2026, 7, 30),
-    )
-
-    assert entry is not None
-    assert entry["reason"] == "upstream_http_500"
-    assert allowlist.accepted_entry(
-        "2100000283018",
-        "404 Client Error",
-        today=date(2026, 7, 30),
-    ) is None
-
-
-def test_verified_no_result_exception_is_specific_and_expires():
-    error = "no admrule detail for ID=2100000287624"
-    entry = allowlist.accepted_entry("2100000287624", error, today=date(2026, 11, 3))
-
-    assert entry is not None
-    assert entry["reason"] == "upstream_no_result"
-    assert allowlist.accepted_entry("2100000287624", error, today=date(2026, 12, 3)) is None
-    assert allowlist.accepted_entry("2100000287624", "500 Server Error", today=date(2026, 11, 3)) is None
-    assert allowlist.accepted_entry("2100000287625", error, today=date(2026, 11, 3)) is None
+def test_default_allowlist_has_only_the_published_error_pages_of_issue_45():
+    entries = allowlist.load_allowlist()
+    assert set(entries) == {"2000000002205", "2100000001014", "2100000001016"}
+    assert {entry["expires_on"] for entry in entries.values()} == {"2027-01-31"}
 
 
 def test_only_verified_html_responses_match_the_retried_error(fixtures_dir):

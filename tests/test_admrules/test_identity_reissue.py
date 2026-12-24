@@ -13,7 +13,8 @@ import requests
 
 from admrules import api_client, cache, identity_reissue, source_run, update
 from admrules.converter import get_admrule_path, xml_to_markdown
-from admrules.import_admrules import build_commit_msg, import_from_cache, metadata_from_raw, verify_original
+from admrules.import_admrules import build_commit_msg, import_from_cache, metadata_from_raw
+from admrules.api_client import SourceChanged
 from admrules.snapshot import RebuildRequired
 from core import http, publication, quota_budget
 from tests.test_admrules.test_snapshot import detail as plain_detail
@@ -31,6 +32,12 @@ def detail(serial, **kwargs) -> bytes:
 
 def reissue(raw: bytes, identity: str = NEW) -> bytes:
     return raw.replace(f'<행정규칙ID>{OLD}</행정규칙ID>'.encode(), f'<행정규칙ID>{identity}</행정규칙ID>'.encode())
+
+
+def corrected(raw: bytes) -> bytes:
+    """Change the body only. The current document then needs a correction (#180)."""
+    assert raw.count('본문 1'.encode()) == 1
+    return raw.replace('본문 1'.encode(), '정정 본문'.encode())
 
 
 def xml(raw: bytes, **fields) -> bytes:
@@ -54,7 +61,7 @@ def commit_body(repo, path, raw):
 
 @pytest.fixture
 def reissued(tmp_path, monkeypatch):
-    """Publish serial 1 as OLD at two paths, then as NEW at the first path."""
+    """Publish serial 1 as OLD at two paths, then as NEW at the first path. The source then corrects the body."""
     repo = tmp_path / 'repo'
     init_repo(repo)
     monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
@@ -70,7 +77,7 @@ def reissued(tmp_path, monkeypatch):
     commit_body(repo, suffix, first)
     suffix.unlink()
     commit_body(repo, base, reissue(first))
-    case = SimpleNamespace(repo=repo, base=base, first=first, response=reissue(first), calls=[],
+    case = SimpleNamespace(repo=repo, base=base, first=first, response=corrected(reissue(first)), calls=[],
                            current=source_row('1', 행정규칙ID=NEW), tmp=tmp_path, responses={}, rows=[])
     monkeypatch.setattr(update, 'fetch_all_current', lambda **kwargs: [case.current, *case.rows])
     monkeypatch.setattr(api_client, 'LAW_API_KEY', 'mock')
@@ -102,12 +109,29 @@ def write_exception(case, identities=(OLD, NEW), expires=None, serial='1'):
     identity_reissue.load_exceptions.cache_clear()
 
 
+def assert_corrected(case, head):
+    """The run made one correction of the current document, and no publication."""
+    assert git(case.repo, 'rev-parse', 'HEAD^') == head
+    assert git(case.repo, 'log', '-1', '--format=%B').decode().strip() == 'build(admrules): 현행 트리 생성'
+    assert list(case.repo.rglob('본문.md')) == [case.base]
+    assert case.base.read_bytes() == xml_to_markdown(case.response).encode()
+
+
 def test_fixture_has_two_ids_and_ambiguous_old_paths(reissued):
     state = publication.publication_state(reissued.repo)
     assert publication.revision_evidence(state)['1'] == {('admrules', OLD), ('admrules', NEW)}
     assert len(state.originals[OLD, '1']) == 2 and len(state.originals[NEW, '1']) == 1
-    with pytest.raises(RebuildRequired, match='Ambiguous source identity'):
-        source_run.SourceRun(state)
+    assert set(source_run.SourceRun(state, reissued.repo).reissued) == {'1'}
+
+
+def test_equal_document_needs_no_decision(reissued):
+    """The document has the selected ID and body. A conflict in history does not stop the run (#180)."""
+    reissued.response = reissue(reissued.first)
+    write_exception(reissued, identities=(OLD, '789'))  # Neither rule A nor rule B accepts the serial.
+    head = git(reissued.repo, 'rev-parse', 'HEAD')
+    assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
+    assert git(reissued.repo, 'rev-parse', 'HEAD') == head
+    assert not list((cache.CACHE_DIR / 'source-evidence').glob('*/1.json'))
 
 
 def test_rule_a_accepts_source_id(reissued, caplog):
@@ -115,16 +139,16 @@ def test_rule_a_accepts_source_id(reissued, caplog):
     with caplog.at_level(logging.INFO, logger='admrules.identity_reissue'):
         assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
     assert reissued.calls == ['1']
-    assert git(reissued.repo, 'rev-parse', 'HEAD') == head
-    assert reissued.base.read_bytes() == xml_to_markdown(reissued.response).encode()
+    assert_corrected(reissued, head)
     receipts = list((cache.CACHE_DIR / 'source-evidence').glob('*/1.json'))
     assert len(receipts) == 1
     receipt = json.loads(receipts[0].read_bytes())
     assert receipt['identity'] == NEW and receipt['path'] == reissued.base.relative_to(reissued.repo).as_posix()
     assert f'serial=1 canonical={NEW} previous={OLD}' in caplog.text
     publication._SESSION_RECORDS.clear()
+    head = git(reissued.repo, 'rev-parse', 'HEAD')
     assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
-    assert reissued.calls == ['1', '1'] and quota_budget.used_today() == 2
+    assert reissued.calls == ['1'] and quota_budget.used_today() == 1
     assert git(reissued.repo, 'rev-parse', 'HEAD') == head
 
 
@@ -167,14 +191,15 @@ def test_rule_a_rejects_third_id(reissued):
     assert git(reissued.repo, 'rev-parse', 'HEAD') == head
 
 
-def test_selected_return_to_old_id_keeps_head(reissued):
-    """Out of scope (#123): HEAD still holds the body of the other ID, so the run stops."""
+def test_selected_return_to_old_id_corrects_the_document(reissued):
+    """HEAD has the document of the other ID. The published IDs include the source ID, so rule A accepts it."""
     reissued.response = reissued.first
     reissued.current = source_row('1', 행정규칙ID=OLD)
-    head = git(reissued.repo, 'rev-parse', 'HEAD')
-    with pytest.raises(RebuildRequired):
-        update.run(repo=reissued.repo, commit=True)
-    assert git(reissued.repo, 'rev-parse', 'HEAD') == head
+    originals = {key: set(value) for key, value in publication.publication_state(reissued.repo).originals.items()}
+    assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
+    assert list(reissued.repo.rglob('본문.md')) == [reissued.base]
+    assert reissued.base.read_bytes() == xml_to_markdown(reissued.first).encode()
+    assert publication.publication_state(reissued.repo).originals == originals
 
 
 def publish_revision_two(case, **kwargs):
@@ -188,13 +213,13 @@ def publish_revision_two(case, **kwargs):
 
 
 def test_nonselected_return_to_old_id_passes(reissued, caplog):
-    """The source ID is canonical in both directions. HEAD has no body of this serial."""
+    """A published past revision is not compared (#180). The log names it."""
     publish_revision_two(reissued)
     reissued.response = xml(reissued.first, 현행여부='N')
     head = git(reissued.repo, 'rev-parse', 'HEAD')
-    with caplog.at_level(logging.INFO, logger='admrules.identity_reissue'):
-        assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
-    assert f'serial=1 canonical={OLD} previous={NEW}' in caplog.text
+    reissued.rows = [source_row('1', 행정규칙ID=OLD, 현행연혁구분='연혁')]
+    assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
+    assert 'the history stays: count=1 serials=1' in caplog.text
     assert git(reissued.repo, 'rev-parse', 'HEAD') == head
 
 
@@ -226,32 +251,23 @@ def single(reissued):
     return reissued
 
 
-@pytest.mark.parametrize('selected', [True, False])
 @pytest.mark.parametrize('change', [None, {'행정규칙ID': '789'}, {'발령번호': '2024-77'}])
-def test_single_originals_need_a_live_response(single, selected, change):
-    """The cached detail is not sufficient. This run must request the source detail."""
-    if not selected:
-        publish_revision_two(single)
-        single.response = xml(single.response, 현행여부='N')
-        cache.put_detail('1', single.response)
+def test_single_originals_need_a_live_response(single, change):
+    """The cached detail is not sufficient for a correction. This run must request the source detail."""
+    cache.put_detail('1', single.response)
+    cached = cache.get_detail('1')
     single.response = xml(single.response, **(change or {}))
     head = git(single.repo, 'rev-parse', 'HEAD')
     if change is None:
         assert update.run(repo=single.repo, commit=True)['errors'] == 0
+        assert_corrected(single, head)
         assert len(list((cache.CACHE_DIR / 'source-evidence').glob('*/1.json'))) == 1
+        assert single.calls == ['1']
     else:
-        with pytest.raises(RebuildRequired, match='Invalid source detail'):
+        with pytest.raises((RebuildRequired, SourceChanged)):
             update.run(repo=single.repo, commit=True)
-    assert single.calls.count('1') == 1
-    assert git(single.repo, 'rev-parse', 'HEAD') == head
-
-
-def test_single_originals_compare_the_original_bytes(single):
-    single.response = single.response.replace('본문 1'.encode(), '바뀐 본문'.encode())
-    head = git(single.repo, 'rev-parse', 'HEAD')
-    with pytest.raises(RebuildRequired, match='original publication body differs: count=1 serials=1'):
-        update.run(repo=single.repo, commit=True)
-    assert git(single.repo, 'rev-parse', 'HEAD') == head
+        assert git(single.repo, 'rev-parse', 'HEAD') == head
+        assert cache.get_detail('1') == cached
 
 
 def test_malformed_exception_list_stops_the_run(single):
@@ -263,15 +279,13 @@ def test_malformed_exception_list_stops_the_run(single):
 
 def test_both_ids_have_two_originals(reissued):
     """Rule A does not depend on the number of originals of each ID."""
-    commit_body(reissued.repo, reissued.base, xml(reissued.response, 현행여부='N'))
-    commit_body(reissued.repo, reissued.base, reissued.response)
+    commit_body(reissued.repo, reissued.base, xml(reissue(reissued.first), 현행여부='N'))
+    commit_body(reissued.repo, reissued.base, reissue(reissued.first))
     state = publication.publication_state(reissued.repo)
     assert len(state.originals[OLD, '1']) == len(state.originals[NEW, '1']) == 2
     head = git(reissued.repo, 'rev-parse', 'HEAD')
     assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
-    assert git(reissued.repo, 'rev-parse', 'HEAD') == head
-    assert list(reissued.repo.rglob('본문.md')) == [reissued.base]
-    assert reissued.base.read_bytes() == xml_to_markdown(reissued.response).encode()
+    assert_corrected(reissued, head)
     receipts = [json.loads(path.read_bytes()) for path in (cache.CACHE_DIR / 'source-evidence').glob('*/1.json')]
     assert [(item['identity'], item['path']) for item in receipts] == [
         (NEW, reissued.base.relative_to(reissued.repo).as_posix())]
@@ -290,13 +304,29 @@ def test_receipt_uses_the_path_of_the_canonical_id(reissued):
     commit_body(repo, repo / second, reissued.first)
     (repo / second).unlink()
     commit_body(repo, repo / first, reissued.first)
-    commit_body(repo, repo / first, reissued.response)
+    commit_body(repo, repo / first, reissue(reissued.first))
     cache.put_detail('9', owner)
     reissued.responses['9'] = owner
     reissued.rows = [source_row('9', 행정규칙ID='555')]
     assert update.run(repo=repo, commit=True)['errors'] == 0
     receipt = json.loads(next((cache.CACHE_DIR / 'source-evidence').glob('*/1.json')).read_bytes())
     assert (receipt['identity'], receipt['path']) == (NEW, first)
+
+
+def test_new_rule_gets_the_vacant_path_of_the_previous_id(reissued):
+    """The previous ID has one original, at a path that no document has now."""
+    repo = reissued.tmp / 'vacant'
+    init_repo(repo)
+    base = base_path(reissued.first)
+    vacant = get_admrule_path(metadata_from_raw(reissued.first), registry={base: '555'})
+    commit_body(repo, repo / vacant, reissued.first)
+    (repo / vacant).unlink()
+    commit_body(repo, repo / base, reissue(reissued.first))
+    reissued.responses['2'] = xml(detail('2', issue='20240601'), 행정규칙ID='789')
+    reissued.rows = [source_row('2', 행정규칙ID='789')]
+    assert update.run(repo=repo, commit=True)['errors'] == 0
+    assert (repo / base).read_bytes() == xml_to_markdown(reissued.response).encode()
+    assert (repo / vacant).read_bytes() == xml_to_markdown(reissued.responses['2']).encode()
 
 
 def test_source_run_does_not_keep_the_publication_state(reissued):
@@ -319,8 +349,7 @@ def publish_other_edition(case):
     case.base.write_text(xml_to_markdown(other))
     git(case.repo, 'add', '-A')
     git(case.repo, 'commit', '-q', '--amend', '-m', build_commit_msg(metadata_from_raw(other)))
-    case.response = other
-    return other
+    case.response = corrected(other)
 
 
 def test_edition_needs_all_four_fields(reissued):
@@ -340,18 +369,21 @@ def test_edition_separates_corrected_issue_dates(dates):
 
 @pytest.mark.parametrize('field', FIELDS)
 def test_rule_a_rejects_published_editions_that_differ(reissued, field):
-    reissued.response = xml(reissued.response, **{field: FIELDS[field]})
-    commit_body(reissued.repo, reissued.base, reissued.response)
+    published = xml(reissue(reissued.first), **{field: FIELDS[field]})
+    commit_body(reissued.repo, reissued.base, published)
+    reissued.response = corrected(published)
+    head = git(reissued.repo, 'rev-parse', 'HEAD')
     with pytest.raises(RebuildRequired, match='Ambiguous source identity'):
         update.run(repo=reissued.repo, commit=True)
-    assert reissued.calls == []
+    assert git(reissued.repo, 'rev-parse', 'HEAD') == head and cache.get_detail('1') == reissued.first
 
 
 def test_rule_b_accepts_listed_serial(reissued):
-    other = publish_other_edition(reissued)
+    publish_other_edition(reissued)
     write_exception(reissued)
+    head = git(reissued.repo, 'rev-parse', 'HEAD')
     assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
-    assert reissued.base.read_bytes() == xml_to_markdown(other).encode()
+    assert_corrected(reissued, head)
 
 
 @pytest.fixture
@@ -368,7 +400,7 @@ def overwritten(tmp_path, reissued):
     commit_body(repo, p2, detail('1', issue='20240101'))
     latest = reissue(detail('1', issue='20240303'))
     commit_body(repo, p2, latest)
-    reissued.repo, reissued.base, reissued.response = repo, p2, latest
+    reissued.repo, reissued.base, reissued.response = repo, p2, corrected(latest)
     reissued.first = None
     state = publication.publication_state(repo)
     assert len(state.originals[NEW, '1']) == 2 and len(state.originals[OLD, '1']) == 1
@@ -386,10 +418,8 @@ def test_rule_b_overwritten_serial(overwritten, caplog):
     assert f'serial=1 canonical={NEW} previous={OLD}' in caplog.text
     receipts = list((cache.CACHE_DIR / 'source-evidence').glob('*/1.json'))
     assert [json.loads(receipt.read_bytes())['identity'] for receipt in receipts] == [NEW]
-    assert git(overwritten.repo, 'rev-parse', 'HEAD') == head
-    assert overwritten.calls == ['1']
-    assert [p.relative_to(overwritten.repo) for p in overwritten.repo.rglob('본문.md')] == [
-        overwritten.base.relative_to(overwritten.repo)]
+    assert_corrected(overwritten, head)
+    assert overwritten.calls == ['1', '1']  # A stopped run does not change the active cache.
 
 
 @pytest.mark.parametrize('entry', [
@@ -432,44 +462,23 @@ def test_repeal_evidence_is_not_a_reissue(reissued):
     base.unlink()
     git(repo, 'add', '-A')
     git(repo, 'commit', '-qm', build_commit_msg(metadata_from_raw(reissued.first)))
-    commit_body(repo, base, reissued.response)
+    commit_body(repo, base, reissue(reissued.first))
     evidence = publication.revision_evidence(publication.publication_state(repo))['1']
     assert evidence == {('admrules', OLD), ('admrules', NEW), ('admrules_repeal', OLD)}
     head = git(repo, 'rev-parse', 'HEAD')
     with pytest.raises(RebuildRequired, match='Ambiguous source identity'):
         update.run(repo=repo, commit=True)
-    assert git(repo, 'rev-parse', 'HEAD') == head and reissued.calls == []
+    assert git(repo, 'rev-parse', 'HEAD') == head
 
 
 def test_id_without_an_original_is_not_a_reissue(reissued):
+    """The originals have one ID. The rule for a changed ID (#123) then applies, not rule A."""
     git(reissued.repo, 'commit', '-q', '--amend', '-m', '현행 스냅샷: 표식 없음')
     publication._SESSION_RECORDS.clear()
-    with pytest.raises(RebuildRequired, match='Ambiguous source identity'):
-        update.run(repo=reissued.repo, commit=True)
-
-
-def test_verify_original_needs_the_settled_id(reissued):
-    """Without a source detail of this run, two IDs for one serial stay a conflict."""
-    state = publication.publication_state(reissued.repo)
-    evidence = publication.revision_evidence(state)
-    entry = {'serial': '1', 'identity': NEW, 'repeal': False, 'markdown': xml_to_markdown(reissued.response),
-             'rel_path': reissued.base.relative_to(reissued.repo).as_posix()}
-    with pytest.raises(RebuildRequired, match='published serial identity changed'):
-        verify_original(reissued.repo, entry, state.originals, evidence)
-    run = source_run.SourceRun(state, reissued.repo)
-    token = source_run.active.set(run)
-    try:
-        with pytest.raises(RebuildRequired, match='published serial identity changed'):
-            verify_original(reissued.repo, entry, state.originals, evidence)
-        run.capture('1', reissued.response)
-        verify_original(reissued.repo, entry, state.originals, evidence)
-        with pytest.raises(RebuildRequired, match='published serial identity changed'):
-            verify_original(reissued.repo, {**entry, 'identity': OLD}, state.originals, evidence)
-        changed = {**entry, 'markdown': entry['markdown'].replace('본문 1', '바뀐 본문')}
-        with pytest.raises(RebuildRequired, match='original publication body differs'):
-            verify_original(reissued.repo, changed, state.originals, evidence, selected=True)
-    finally:
-        source_run.active.reset(token)
+    assert source_run.SourceRun(publication.publication_state(reissued.repo), reissued.repo).reissued == {}
+    head = git(reissued.repo, 'rev-parse', 'HEAD')
+    assert update.run(repo=reissued.repo, commit=True)['errors'] == 0
+    assert_corrected(reissued, head)
 
 
 LINK = 'https://github.com/example/repo/issues/1#issuecomment-1'

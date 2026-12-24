@@ -6,6 +6,7 @@ import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
 
 from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, configure_preparation_rendering, effective_rendering, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
@@ -15,16 +16,15 @@ from core.recovery import pending
 
 from . import absent_published_details, source_run
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
-from .fetch_cache import fetch_all_current, fetch_details, recover_details
-from .git_engine import committed_serials as _committed_serials
-from .import_admrules import import_from_cache
-from .snapshot import RebuildRequired, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
+from .fetch_cache import fetch_all_current, fetch_details, listed_history, recover_details, retry_source_change
+from .import_admrules import import_from_cache, verify_history
+from .snapshot import RebuildRequired, commit_current_tree, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
 
 logger = logging.getLogger(__name__)
 
 
 def _date_range(days: int) -> str:
-    today = datetime.now()
+    today = datetime.now(ZoneInfo("Asia/Seoul"))
     since = today - timedelta(days=days)
     return f"{since:%Y%m%d}~{today:%Y%m%d}"
 
@@ -49,9 +49,6 @@ def _require_published_details(cache, evidence) -> set[str]:
         return set()
     absent = set(evidence) - set(cache.list_cached_serials())
     exempt = absent & absent_published_details.SOURCE_ABSENT_PUBLISHED_SERIALS
-    run = source_run.active.get()
-    if run:
-        exempt -= run.targets.keys()
     if exempt:
         logger.warning("published admrule details absent from the source and the cache are exempt; count=%s", len(exempt))
     absent = sorted(absent - exempt)
@@ -67,7 +64,85 @@ def _require_published_details(cache, evidence) -> set[str]:
     return exempt
 
 
-def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False) -> dict[str, int]:
+def _confirm_leaving(repo: Path, rules: dict, serials: list[str], observed_on: str) -> tuple[list[str], set[str]]:
+    """Confirm each rule that has a document, or gets one in this run, and that is not in the selection.
+
+    A repeal in force ends its rule (#181). Otherwise the live detail must show that the rule is not current.
+    Return the documents to remove before the import, and the confirmed rules.
+    """
+    from datetime import date
+    from core.publication import publication_state, revision_evidence
+    from . import cache
+    from .import_admrules import _current_documents, _document_key, admrule_identity, is_repeal_revision, metadata_from_raw
+    from .snapshot import ending_repeal, repeal_details
+
+    state = publication_state(repo)
+    evidence = revision_evidence(state)
+    documents, bodies, repeals = {}, {}, {}
+    for identity, path, fields in _current_documents(repo):
+        if identity not in rules:
+            documents[identity] = path
+            bodies[identity] = [fields]
+    new = [metadata_from_raw(raw) for serial in serials if serial not in evidence and (raw := cache.get_validated_detail(serial))]
+    for metadata in new:
+        identity = admrule_identity(metadata) or metadata["행정규칙일련번호"]
+        if identity not in rules:
+            (repeals if is_repeal_revision(metadata) else bodies).setdefault(identity, []).append(metadata)
+    today = date.fromisoformat(observed_on)
+    removals, leaving = [], set()
+    for identity, revisions in sorted(bodies.items()):
+        newest = max(revisions, key=lambda fields: _document_key(fields)[1])
+        # Ask about each newer repeal, because the source can also move its effective date forward.
+        last = ending_repeal(newest, repeal_details(state.repeals.get(identity, {})) + repeals.get(identity, []), date.max)
+        ended = last is not None and ending_repeal(newest, _live_repeal(identity, last), today) is not None
+        revision = revisions[0] if identity in documents else newest  # The document must not be current.
+        reason = "repeal in force" if ended else _not_current(identity, revision, rules)
+        logger.warning("Admrule %s/%s is not in the current tree: %s", identity, revision["행정규칙일련번호"], reason)
+        leaving.add(identity)
+        if identity in documents and not (ended and last in repeals.get(identity, [])):  # A new repeal deletes its document.
+            removals.append(documents[identity])
+    return removals, leaving
+
+
+def _live_repeal(identity: str, fields: dict) -> list[dict]:
+    """Return the repeal that the source has now. It can change the date of a published repeal, or withdraw it."""
+    from .api_client import NoResultError, get_admrule_detail
+    from .import_admrules import admrule_identity, is_repeal_revision
+    from .source_run import checked_metadata
+
+    try:
+        metadata = checked_metadata(get_admrule_detail(fields["행정규칙일련번호"], refresh=True))
+    except NoResultError:
+        return []
+    return [metadata] if admrule_identity(metadata) == identity and is_repeal_revision(metadata) else []
+
+
+def _not_current(identity: str, fields: dict, rules: dict) -> str:
+    """Return the reason that the live detail gives, or stop the update."""
+    from .api_client import NoResultError, get_admrule_detail
+    from .import_admrules import admrule_identity, is_repeal_revision
+    from .snapshot import _source_date
+    from .source_run import checked_metadata
+
+    serial = str(fields["행정규칙일련번호"])
+    try:
+        metadata = checked_metadata(get_admrule_detail(serial, refresh=True))
+    except NoResultError:
+        issued = {_source_date(fields, "발령일자원문" if fields.get("발령일자원문") else "발령일자")}
+        if listed_history({serial}, issued):
+            raise NoResultError(f"Missing live details still listed: {[serial]}", {serial: issued})
+        return "no result"
+    live, status = admrule_identity(metadata), metadata["현행여부"]
+    if not is_repeal_revision(metadata):
+        if live == identity and status == "N":
+            return "non-current"
+        if live != identity and live in rules and status == ("Y" if rules[live] == serial else "N"):
+            return f"moved to ID {live}"
+    raise RebuildRequired(f"Administrative rule rebuild required: current identity set differs: {identity}")
+
+
+def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, expected=None, compiler_mode: bool = False,
+                         first_handoff: bool = False) -> dict[str, int]:
     def git(*args):
         return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
@@ -88,11 +163,11 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
     evidence = revision_evidence(state)
     del state
     from . import cache
-    serials = list(dict.fromkeys(serials + list(selection["rules"].values()) + sorted(evidence)))
+    # History keeps each published revision. Import only the others (#180).
+    serials = [serial for serial in dict.fromkeys([*serials, *selection["rules"].values()]) if serial not in evidence]
     exempt = _require_published_details(cache, evidence)
-    for serial in evidence:
-        if serial not in exempt and cache.get_validated_detail(serial) is None:
-            raise RebuildRequired(f"Administrative rule rebuild required: published detail input is absent: count=1 serials={serial}")
+    if first_handoff:
+        verify_history(repo, originals, evidence, selected=set(selection["rules"].values()), exempt=exempt)
     # Keep the candidate tree and the import spool on the data disk. /tmp can be RAM-backed.
     with TemporaryDirectory(prefix=".admrule-update-", dir=repo.parent) as temporary:
         candidate = Path(temporary) / "candidate"
@@ -100,19 +175,24 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
         from core.publication import hand_over_state
         try:
             hand_over_state(repo, candidate)
+            run = source_run.active.get()
+            if run and run.removals:
+                # Remove them before the import, so that a new document can take a free path (#123).
+                commit_current_tree(candidate, run.removals, {}, selection["observed_on"])
             stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True, recovery_repo=repo,
-                                      original_publications=originals, _index_snapshot=True,
-                                      publication_evidence=evidence,
+                                      original_publications=originals,
                                       selected_serials=set(selection["rules"].values()))
             if not stats["errors"]:
                 from .snapshot import reconcile_published_selection
                 stats.update(reconcile_published_selection(candidate, selection))
+                if run and run.removals:
+                    stats["snapshot_deleted"] += len(run.removals)
+                    stats["snapshot_committed"] += 1
                 require_current_snapshot(candidate, selection)
                 head = subprocess.check_output(["git", "-C", str(candidate), "rev-parse", "HEAD"]).decode().strip()
                 if compiler_mode:
                     from core.compiler_handoff import require_repeal_sources
                     require_repeal_sources(candidate)
-                run = source_run.active.get()
                 if run:
                     run.finalize()
                     with run.staged_details():
@@ -144,60 +224,74 @@ def run(
         # The full update imports into a candidate worktree, then moves the branch of this repository.
         require_own_repository(repo)
     from core.compiler_handoff import require_compiler_handoff
-    require_compiler_handoff(repo, "admrules", manifest=compiler_manifest, attachments=compiler_attachments,
-                             full_commit=commit and limit is None and knd is None and not org,
-                             planned_rendering=effective_rendering(prepare=attachment_preparation is not None))
+    first_handoff = require_compiler_handoff(
+        repo, "admrules", manifest=compiler_manifest, attachments=compiler_attachments,
+        full_commit=commit and limit is None and knd is None and not org,
+        planned_rendering=effective_rendering(prepare=attachment_preparation is not None))
     if attachment_preparation is not None:
         configure_preparation_rendering()
     from .publication import identity
     initial = identity(repo) if commit and limit is None and knd is None and not org else None
     if initial is None:
-        return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial)
+        return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial, first_handoff)
     from core.publication import publication_state
     run = source_run.SourceRun(publication_state(repo), repo)
     token = source_run.active.set(run)
     try:
-        return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial)
+        return _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial, first_handoff)
     finally:
         source_run.active.reset(token)
 
 
-def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial):
+@retry_source_change
+def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial, first_handoff, *,
+             _recheck=None):
+    run = source_run.active.get()
+    if run is not None:
+        run.restart()  # A retry must not mix the responses of two source versions.
     date_range = _date_range(days)
     logger.info("searching administrative rules in date range %s", date_range)
     entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit, date_range=date_range)
     full_run = limit is None and knd is None and not org
     current = fetch_all_current(history=False) if full_run else []
     current_serials = _current_serials(entries + current, limit)
-    committed_serials = _committed_serials(repo) if commit else set()
+    _recheck = _recheck or {}
+    if gone := _recheck.keys() - set(current_serials):
+        # A revision without a detail left the lists of this run. The history list can still have it.
+        entries = entries + listed_history(gone, set().union(*(_recheck[serial] for serial in gone)))
+        current_serials = _current_serials(entries + current, limit)
+    unpublished = None
+    if full_run and commit:
+        # Use the publication evidence. A commit message alone does not prove a publication.
+        from core.publication import publication_state, revision_evidence
+        unpublished = set(current_serials) - revision_evidence(publication_state(repo)).keys()
     import_serials = current_serials
-    fetch_counter = fetch_details(entries + current, workers=workers, limit=limit, **({"refresh_current": True} if full_run else {}))
+    fetch_counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run,
+                                  unpublished=unpublished,
+                                  recheck=_recheck)
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     if full_run and fetch_errors:
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")
-    observed_serials: set[str] = set()
     if full_run and commit:
         # Recover absent published details before the snapshot rechecks earlier selections.
         from core.publication import publication_state, revision_evidence
         from . import cache
-        run = source_run.active.get()
-        run.collect()
-        import_serials = list(dict.fromkeys(import_serials + sorted(run.targets)))
         _require_published_details(cache, revision_evidence(publication_state(repo)))
     if full_run:
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
-                                           observed_serials=observed_serials)
-        if commit:
-            from core.publication import publication_state, revision_evidence
-            published_serials = set(revision_evidence(publication_state(repo)))
-            import_serials = list(dict.fromkeys(import_serials + sorted(observed_serials & published_serials)))
+                                           read_history=listed_history)
     if attachment_preparation is not None:
-        selected = list(dict.fromkeys(import_serials + (list(selection["rules"].values()) if full_run else [])))
+        # A published past revision is not rendered again.
+        selected = [serial for serial in import_serials if unpublished is None or serial in unpublished]
+        selected = list(dict.fromkeys(selected + (list(selection["rules"].values()) if full_run else [])))
         attachment_failures = prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
     if full_run and commit:
+        run.removals, run.leaving = _confirm_leaving(repo, selection["rules"], import_serials, selection["observed_on"])
+        run.log_revised_history(repo, selection["rules"])
+        run.select_corrections(repo, selection)
         run.decide(repo, selection["rules"])
         import_stats = _publish_incremental(repo, import_serials, selection, expected=initial,
-                                            compiler_mode=compiler_manifest is not None)
+                                            compiler_mode=compiler_manifest is not None, first_handoff=first_handoff)
     else:
         import_stats = import_from_cache(repo, limit=None, commit=commit, serials=import_serials, skip_dedup=commit)
         if full_run and not import_stats["errors"]:

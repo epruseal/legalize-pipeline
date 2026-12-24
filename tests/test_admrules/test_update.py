@@ -20,7 +20,6 @@ def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
     events = []
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [{"행정규칙일련번호": "1"}])
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
-    monkeypatch.setattr(update, "_committed_serials", lambda repo: set())
     monkeypatch.setattr(update, "write_current_snapshot", lambda *args, **kwargs: events.append("snapshot") or {"rules": {"id": "2"}, "refreshed_details": 0})
 
     def prepare(corpus, ids, options):
@@ -42,8 +41,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
 
     calls = []
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: calls.append(("fetch", kwargs)) or [{"행정규칙일련번호": "1"}])
-    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit: calls.append(("details", entries, workers, limit)) or Counter())
-    monkeypatch.setattr(update, "_committed_serials", lambda repo: set())
+    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit, **kwargs: calls.append(("details", entries, workers, limit)) or Counter())
     monkeypatch.setattr(
         update,
         "import_from_cache",
@@ -83,8 +81,7 @@ def test_run_imports_only_uncommitted_current_serials(tmp_path, monkeypatch):
             {"행정규칙일련번호": "2"},
         ],
     )
-    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit: Counter())
-    monkeypatch.setattr(update, "_committed_serials", lambda repo: {"1"})
+    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit, **kwargs: Counter())
     monkeypatch.setattr(
         update,
         "import_from_cache",
@@ -107,7 +104,6 @@ def _published_without_detail(tmp_path, monkeypatch, *removed, repeal=False):
     from tests.test_admrules.test_snapshot import detail, init_repo
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     repo = tmp_path / "repo"
     init_repo(repo)
     sources = {"1": detail("1", issue="20240101"),
@@ -118,7 +114,7 @@ def _published_without_detail(tmp_path, monkeypatch, *removed, repeal=False):
     for serial in removed:
         (cache.CACHE_DIR / f"{serial}.xml").unlink()
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
-    selection = {"rules": {} if repeal else {"123": "2"}, "required_body_ids": []}
+    selection = {"rules": {} if repeal else {"123": "2"}, "required_body_ids": [], "observed_on": "2026-12-23"}
     return repo, head, selection, sources
 
 
@@ -176,16 +172,15 @@ def test_publish_names_only_serials_the_source_lacks(tmp_path, monkeypatch):
     assert _head(repo) == head
 
 
-def test_refetched_detail_that_differs_from_publication_is_rejected(tmp_path, monkeypatch):
-    from admrules.snapshot import RebuildRequired
+def test_refetched_past_detail_that_differs_from_publication_does_not_stop(tmp_path, monkeypatch):
+    """History keeps its bytes. A daily update does not compare a past revision (#180)."""
     from tests.test_admrules.test_snapshot import detail
 
     repo, head, selection, _ = _published_without_detail(tmp_path, monkeypatch, "1")
     calls = []
     _source(monkeypatch, {"1": detail("1", issue="20240101", name="다른 이름")}, calls)
     for _ in range(2):
-        with pytest.raises(RebuildRequired, match=r"original publication body differs: count=1 serials=1$"):
-            update._publish_incremental(repo, [], selection)
+        assert update._publish_incremental(repo, [], selection)["errors"] == 0
         assert _head(repo) == head
     assert calls == [("1", True)]
 
@@ -214,7 +209,6 @@ def test_run_recovers_published_details_before_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(handoff, "require_compiler_handoff", lambda *args, **kwargs: None)
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [])
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
-    monkeypatch.setattr(update, "_committed_serials", lambda repo: set())
     monkeypatch.setattr(update, "write_current_snapshot", lambda *args, **kwargs: pytest.fail("snapshot before recovery"))
     with pytest.raises(RebuildRequired, match=r"count=1 serials=1$"):
         update.run(repo=repo, commit=True)
@@ -337,7 +331,9 @@ def test_unlisted_absent_detail_is_recovered_beside_a_listed_one(tmp_path, monke
     assert calls == [("2", True)]
 
 
-def test_listed_serial_with_cached_detail_is_still_compared(tmp_path, monkeypatch):
+@pytest.mark.parametrize("first_handoff", [True, False])
+def test_only_the_first_handoff_compares_the_published_history(tmp_path, monkeypatch, first_handoff):
+    """A cached detail of a listed source-absent serial is also compared."""
     from admrules import cache
     from admrules.snapshot import RebuildRequired
     from tests.test_admrules.test_snapshot import detail
@@ -347,8 +343,11 @@ def test_listed_serial_with_cached_detail_is_still_compared(tmp_path, monkeypatc
     cache.put_detail("1", detail("1", issue="20240101", name="다른 이름"))
     calls = []
     _source(monkeypatch, {}, calls)
-    with pytest.raises(RebuildRequired, match=r"original publication body differs: count=1 serials=1$"):
-        update._publish_incremental(repo, [], selection)
+    if first_handoff:
+        with pytest.raises(RebuildRequired, match=r"original publication body differs: count=1 serials=1$"):
+            update._publish_incremental(repo, [], selection, first_handoff=True)
+    else:
+        assert update._publish_incremental(repo, [], selection)["errors"] == 0
     assert calls == []
     assert _head(repo) == head
 
@@ -369,7 +368,6 @@ def test_run_pre_recovery_skips_listed_absent_detail(tmp_path, monkeypatch):
     monkeypatch.setattr(handoff, "require_compiler_handoff", lambda *args, **kwargs: None)
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [])
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
-    monkeypatch.setattr(update, "_committed_serials", lambda repo: set())
 
     def snapshot(*args, **kwargs):
         raise Reached
@@ -393,54 +391,66 @@ def test_recover_published_details_skips_listed_serials(tmp_path, monkeypatch):
     assert recovered == [["2"]]
 
 
-@pytest.mark.parametrize('order', [['2', '1', '2'], ['1', '2', '1']])
-def test_body_mismatches_follow_publication_order_once(tmp_path, monkeypatch, order):
+@pytest.mark.parametrize("first_handoff", [True, False])
+def test_only_the_first_handoff_reads_the_past_details(tmp_path, monkeypatch, first_handoff):
+    """A daily update does not read the XML of a past revision. A file with another serial then does not stop it (#180)."""
     from admrules import cache
-    from admrules.snapshot import RebuildRequired
+    from tests.test_admrules.test_snapshot import detail
 
-    repo, head, selection, sources = _published_without_detail(tmp_path, monkeypatch)
-    for serial, raw in sources.items():
-        cache.put_detail(serial, raw.replace('본문'.encode(), '교정'.encode()))
-    with pytest.raises(RebuildRequired, match=r'original publication body differs: count=2 serials=1,2$'):
-        update._publish_incremental(repo, order, selection)
+    repo, head, selection, _ = _published_without_detail(tmp_path, monkeypatch)
+    cache.put_detail("1", detail("9", issue="20240101"))
+    read, get_detail = [], cache.get_detail
+    monkeypatch.setattr(cache, "get_detail", lambda serial: read.append(serial) or get_detail(serial))
+    if first_handoff:
+        with pytest.raises(RuntimeError, match="serial mismatch: requested=1"):
+            update._publish_incremental(repo, [], selection, first_handoff=True)
+    else:
+        assert update._publish_incremental(repo, [], selection)["errors"] == 0
+        assert set(read) == {"2"}
     assert _head(repo) == head
 
 
 @pytest.mark.parametrize('count', [50, 51, 52])
-def test_body_mismatch_limit_only_bounds_display(tmp_path, monkeypatch, count):
+def test_history_mismatch_limit_only_bounds_display(tmp_path, monkeypatch, count):
     from admrules import cache
-    from admrules.import_admrules import import_from_cache
+    from admrules.import_admrules import verify_history
     from admrules.snapshot import RebuildRequired
-    from tests.test_admrules.test_snapshot import detail, init_repo
+    from tests.test_admrules.test_snapshot import detail
 
     monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
-    repo = tmp_path / 'repo'
-    init_repo(repo)
-    serials = [str(i) for i in range(count, 0, -1)]
+    serials = [str(i) for i in range(1, count + 1)]
     for serial in serials:
         cache.put_detail(serial, detail(serial))
     originals = {('123', serial): {(b'body.md', serial)} for serial in serials}
-    monkeypatch.setattr('core.publication.read_blob', lambda repo, oid: b'old')
-    shown = ','.join(map(str, range(1, 51))) + (',...' if count > 50 else '')
+    evidence = {serial: {('admrules', '123')} for serial in serials}
+    monkeypatch.setattr('admrules.import_admrules.read_blob', lambda repo, oid: b'old')
+    shown = ','.join(sorted(serials)[:50]) + (',...' if count > 50 else '')
     with pytest.raises(RebuildRequired) as error:
-        import_from_cache(repo, serials=serials, original_publications=originals)
+        verify_history(tmp_path, originals, evidence, selected=set(), exempt=set())
     assert str(error.value).endswith(f'original publication body differs: count={count} serials={shown}')
 
 
-def test_body_mismatch_does_not_hide_later_kind_change(tmp_path, monkeypatch):
+@pytest.mark.parametrize('change, message', [
+    (None, None), ('status', None), ('repeal', 'identity or kind changed: 1$'), ('identity', 'identity or kind changed: 1$'),
+])
+def test_first_handoff_checks_the_kind_and_allows_another_status(tmp_path, monkeypatch, change, message):
     from admrules import cache
     from admrules.snapshot import RebuildRequired
     from tests.test_admrules.test_snapshot import detail
 
     repo, head, selection, sources = _published_without_detail(tmp_path, monkeypatch)
-    cache.put_detail('1', sources['1'].replace('본문'.encode(), '교정'.encode()))
-    cache.put_detail('2', detail('2', issue='20240102', amendment='폐지', code='200404', status='N'))
-    with pytest.raises(RebuildRequired, match='published revision kind changed'):
-        update._publish_incremental(repo, [], selection)
+    cache.put_detail('1', {None: sources['1'], 'status': detail('1', issue='20240101', status='N'),
+                           'repeal': detail('1', issue='20240101', amendment='폐지', code='200404', status='N'),
+                           'identity': sources['1'].replace(b'>123<', b'>456<')}[change])
+    if message:
+        with pytest.raises(RebuildRequired, match=message):
+            update._publish_incremental(repo, [], selection, first_handoff=True)
+    else:
+        assert update._publish_incremental(repo, [], selection, first_handoff=True)['errors'] == 0
     assert _head(repo) == head
 
 
-def test_body_rejection_keeps_earlier_recovery_after_window_moves(tmp_path, monkeypatch):
+def test_earlier_recovery_stays_after_the_window_moves(tmp_path, monkeypatch):
     import sys
     from types import SimpleNamespace
 
@@ -464,13 +474,12 @@ def test_body_rejection_keeps_earlier_recovery_after_window_moves(tmp_path, monk
     monkeypatch.setattr(update, 'fetch_details', lambda entries, **kw: SimpleNamespace(snapshot=lambda: (len(entries), 0, 0)))
     monkeypatch.setattr(update, 'write_current_snapshot', lambda *a, **kw: dict(selection, refreshed_details=0))
     monkeypatch.setattr(sys, 'argv', ['admrules.update', '--repo', str(repo), '--commit'])
-    for reason in ['body differs: count=1 serials=1$', "'recovery_pending': 1"]:
-        with pytest.raises(SystemExit, match=reason):
+    for _ in range(2):
+        with pytest.raises(SystemExit, match="'recovery_pending': 1"):
             update.main()
         assert _head(repo) == head
         assert body.read_bytes() == original
         assert set(pending(repo)) == {'admrules:3'}
-        cache.put_detail('1', sources['1'])
 
 
 def _wrap_git(tmp_path, monkeypatch, action):
@@ -535,3 +544,15 @@ def test_publish_refuses_a_broken_head_reference(tmp_path):
     with pytest.raises(PublicationReadError) as error:
         update._publish_incremental(repo, [], {"rules": {}, "required_body_ids": []})
     assert not isinstance(error.value, RebuildRequired)
+
+
+def test_daily_window_ends_on_the_korean_date(monkeypatch):
+    from datetime import datetime, timezone
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 22, 16, 0, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(update, 'datetime', Clock)
+    assert update._date_range(14) == '20261209~20261223'

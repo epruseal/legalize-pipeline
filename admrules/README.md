@@ -8,32 +8,59 @@ Scope:
 - `cache.py`: raw history detail XML cache under `.cache/admrule/`.
 - `checkpoint.py`: resumable page/detail checkpoint.
 - `fetch_cache.py`: `history=True` / `nw=2` history list and detail cache fetch loop.
+- `detail_xml.py`: detail parser that accepts annex titles of only NUL characters.
 - `converter.py`: raw XML to Markdown/frontmatter.
 - `render_spec.md`: path and frontmatter rendering contract mirrored by the Rust compiler.
 - `byls_metadata.py`: attachment metadata helpers.
 - `snapshot.py`: source-current selection and final tree reconciliation.
 - `identity_reissue.py`: rules that accept a rule ID reissued by the source for one serial.
+- `source_run.py`: source responses of one daily update, and the corrections of the current documents.
 - `validate.py`: frontmatter, binary files, and current source coverage.
 
 The default fetch omits `knd` and collects all rule types with `nw=2`.
 An explicit `--knd` restricts a probe to the requested types.
 The collector rejects incomplete pages, duplicate serials within a query, and changing totals.
-A full successful fetch moves withdrawn XML into `admrule/retired/` after it saves the current selection.
+A full successful fetch moves withdrawn XML into `admrule/retired/` after it saves the current selection. XML is withdrawn if no list has it and the selection does not use it.
 Python and Rust retain this XML in publication history. Active XML takes precedence for duplicate serials.
 The cache analyzer includes archived XML with the same precedence.
 Failed or partial fetches do not archive XML.
 Detail responses must contain the requested serial before they replace cached XML.
 
-Verified upstream detail failures use serial-specific exceptions in `data/known_detail_failures.yaml`.
-Each exception matches a recorded error and has an expiration date.
-The collector counts these failures as `known_failures` and retries them on each fetch.
-It does not cache no-result XML or mark the serial as processed.
-Unknown serials, changed errors, and expired exceptions still stop a full fetch.
-An exception cannot bypass the required detail for a listed current rule.
+The cache keeps the exact response bytes. `detail_xml.py` reads a `별표제목` under `AdmRulService/별표/별표단위` as an empty title if its CDATA has only NUL characters.
+Any other NUL is a parse error. Before the collector caches such a response, it checks the identity, the list row and the article text.
+The `recovered` counter is a subset of `fetched`.
 
-The exception for `2100000287624` expires on 2026-12-03.
-Its evidence is in `tests/fixtures/admrule_no_result_2100000287624.json` at the repository root.
-The no-result response does not establish legal repeal.
+If the pages of a list do not agree, the collector discards the list. It starts again from the first page after 30, 90 and 180 seconds.
+If a list and a detail do not agree on an ID or on the current status, it repeats the complete collection once.
+Then it stops. It does not replace the snapshot, archive XML or publish.
+The daily update keeps each detail response in the folder of its run and uses it again in that run.
+A repeated collection drops all responses and decisions of the earlier collection.
+The active detail cache and the snapshot change only when the run publishes. If the run stops, the next run requests these details again.
+
+The collector accepts a no-result response only if the message is one of the known sentences. It waits and requests the serial again.
+Two no-result responses never replace XML.
+If a list still has the revision, the collector waits 30 seconds, reads the lists again and requests that serial again.
+If the new lists do not have the serial, the daily update reads the history list of its issue date.
+It allows one more restart after 90 seconds for a different serial. The same serial without a result stops the collection.
+Transport errors, malformed responses and unexpected serials do not confirm a missing detail.
+
+The collector requests a cached historical revision again if it has no publication. This includes future revisions marked `연혁`.
+`fetch_cache` does this only with `--published-repo` and finds publications from the commit messages.
+The daily update uses the publication evidence in Git, so it finds a revision that only a message names. If the request fails, the update does not publish the cached copy.
+
+Two identical XML error pages on the first two attempts identify a failure of the source.
+A full fetch with `--published-repo` can record it under `unresolved_history` in the snapshot. All of these conditions must be true:
+
+- The revision is history, has no cached detail and has no publication.
+- The current list and the previous selection do not have it.
+- Another revision of the same ministry and issue date returns a detail that agrees with its list row.
+
+The next full fetch requests it again. In all other cases the page is an error.
+
+`data/known_detail_failures.yaml` has exceptions for three published revisions that return this error page (#45).
+A published revision cannot become unresolved history. Each exception matches only the digest of the page and has an expiration date.
+The collector counts them as `known_failures` and requests them on each full fetch.
+Do not add a no-result response to this file. An exception cannot bypass the detail of a listed current rule.
 
 `import_admrules.py` writes revisions in `발령일자`, `행정규칙일련번호`, path order.
 The rule identity is `행정규칙ID`, falling back to `행정규칙일련번호` only when
@@ -80,7 +107,7 @@ import는 게시판보다 과거인 후보를 복구 대기로 보존하고 최�
 
 증분 게시의 clean worktree, snapshot 일치, branch 불변 및 fast-forward 검증은 유지합니다. 복구 대기만으로 최신 후보의 fast-forward를 막지는 않지만 snapshot 불일치와 실제 import 오류는 계속 게시를 차단합니다. 실패한 게시 뒤에도 복구 원장은 남습니다. 원장은 성공 checkpoint가 아니며 자동 삭제하지 않습니다. 실제 이력 복구와 운영 전환은 별도 승인 대상입니다.
 
-증분 게시는 게시된 일련번호 전부를 다시 렌더해 원래 게시본과 대조합니다. 그래서 import는 상세 XML을 한 건씩 읽고, 렌더한 본문은 대상 저장소 옆의 임시 디렉터리(`.admrule-import-*`)에 두며 메모리에는 정렬용 메타데이터만 남깁니다. candidate worktree(`.admrule-update-*`)도 `/tmp`가 아닌 데이터 저장소의 상위 디렉터리에 만듭니다. `/tmp`가 tmpfs인 머신에서 RAM을 쓰지 않기 위해서입니다. 두 임시 디렉터리는 실행이 끝나면 지웁니다. spool은 렌더한 본문 전체(수 GB)이므로 데이터 디스크에 그만큼 여유가 있어야 합니다. 비정상 종료 뒤에 남은 디렉터리는 지우고 `git -C <저장소> worktree prune`으로 candidate 등록을 정리합니다. 게시 근거(`core.publication`)는 프로세스에 한 벌만 둡니다. candidate는 같은 tip의 근거를 넘겨받습니다. tip이 바뀌어 근거를 다시 읽을 때는 낡은 사본을 먼저 버립니다. 근거는 이력 blob마다 식별 필드만 보관합니다.
+import는 상세 XML을 한 건씩 읽고, 렌더한 본문은 대상 저장소 옆의 임시 디렉터리(`.admrule-import-*`)에 두며 메모리에는 정렬용 메타데이터만 남깁니다. candidate worktree(`.admrule-update-*`)도 `/tmp`가 아닌 데이터 저장소의 상위 디렉터리에 만듭니다. `/tmp`가 tmpfs인 머신에서 RAM을 쓰지 않기 위해서입니다. 두 임시 디렉터리는 실행이 끝나면 지웁니다. 전체 rebuild의 spool은 렌더한 본문 전체(수 GB)이므로 데이터 디스크에 그만큼 여유가 있어야 합니다. 비정상 종료 뒤에 남은 디렉터리는 지우고 `git -C <저장소> worktree prune`으로 candidate 등록을 정리합니다. 게시 근거(`core.publication`)는 프로세스에 한 벌만 둡니다. candidate는 같은 tip의 근거를 넘겨받습니다. tip이 바뀌어 근거를 다시 읽을 때는 낡은 사본을 먼저 버립니다. 근거는 이력 blob마다 식별 필드만 보관합니다.
 
 원 게시는 커밋 메시지의 `행정규칙ID`와 `행정규칙일련번호` 표식이 본문 frontmatter와 같은 커밋입니다. upstream `1c6ae30`(2026-07-05) 이전 형식 메시지에는 `행정규칙ID` 줄이 없습니다. 이 경우 메시지의 `행정규칙일련번호`가 본문과 같고 본문 frontmatter에 `행정규칙ID`가 있으면 원 게시로 인정합니다(#50). 메시지에 `행정규칙ID` 줄이 있으면 본문과 같아야 합니다. 일련번호 표식이 없는 커밋은 계속 원 게시가 아닙니다.
 
@@ -92,47 +119,76 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 
 삭제는 현행 트리 계산에 그대로 반영합니다. 그 판의 앞선 원 게시와 일반 게시 기록도 그대로입니다. compiler도 원문의 명시 폐지 종류만 폐지로 선언하므로 인계 대조가 일치합니다.
 
-증분 게시 전 원 게시 본문이 다르면 `original publication body differs: count=N serials=...`로 거부합니다. 전체 불일치 건수와 게시 처리 순서의 일련번호를 표시합니다. 50건을 넘으면 앞 50건 뒤에 `,...`를 붙입니다. 다른 검증 오류가 발생하면 해당 오류로 즉시 중단합니다.
+## 증분 게시의 대조와 정정
 
-## 같은 판본의 원 게시 충돌
+게시 이력은 고치지 않습니다. 전체 증분 게시(`--commit`, 범위 제한 없음)는 현행 문서만 최신 원천에 맞춥니다(#180).
 
-전체 증분 게시에서 같은 ID와 일련번호에 서로 다른 `(경로, blob)`이 있으면 당회 국가법령정보센터 상세 응답을 사용합니다. 같은 경로에 서로 다른 본문이 있는 경우도 포함합니다. 옛 형식 판정 뒤 충돌 집합을 계산합니다. 최초 게시, 최신 Git 커밋, 현행 경로 또는 캐시와 일치하는 후보를 자동으로 고르지 않습니다.
+**이미 게시한 과거 판은 비교하지 않습니다.** 이번 실행에서 상세를 다시 받았고 게시본과 다르면 `the history stays: count=N serials=...`를 로그에 남깁니다. 이 확인 때문에 원천에 더 요청하지 않습니다. 상세 파일이 있는지는 매번 파일 목록으로 보고, 없으면 다시 받습니다. 과거 판의 XML은 읽지 않으므로, 손상되었거나 일련번호가 다른 파일은 빌드를 처음 인수하는 실행이나 rebuild에서 드러납니다.
 
-- 당회 응답은 한 번만 수집합니다. 응답의 명시적 ID와 일련번호, 종류, 원문 유무를 확인합니다. 충돌 판본에는 상세 부재 면제를 적용하지 않습니다. 다른 판본의 면제는 유지합니다.
-- `source-evidence/<실행 ID>/`에 판본별 XML, 렌더링 결과, 관측 시각과 검증 해시를 보존합니다. `source_run.replay`는 따로 보관한 영수증 해시와 파일을 대조합니다. 이 대조는 그 실행만 재현하며 새 실행의 원천 증명이 아닙니다.
-- 원 게시 이력은 유지합니다. 현행 선택분만 표식 없는 현행 트리 커밋으로 정정합니다. 비현행판은 증거만 남깁니다. 다음 증분은 이전 결정표를 재사용하지 않습니다.
-- 목록, 일반 상세, 누락 복구와 충돌 조회는 기존 일일 예산을 공유합니다. HTTP 재시도도 요청마다 차감합니다. 같은 실행의 응답 재사용은 차감하지 않습니다. 한도 초과나 원천 확인 실패는 게시를 중단합니다. 정기 갱신과 캐시 갱신 워크플로는 같은 장부에 예산 300,000건을 쓰고 둘 다 30%를 남깁니다. 이 값은 운영 한도이며 원천이 공개한 할당량이 아닙니다. 다른 코퍼스와 병렬로 예산 파일을 쓰지 마십시오.
+현행 선택판은 다음 순서로 봅니다.
+
+1. 지금 현행 문서와 바이트가 같으면 그대로 둡니다. 경로도 유지합니다. 전에 정정한 문서도 여기에 해당합니다. 시행 전 개정이나 폐지를 게시하는 날에도 이 문서와 경로를 현행으로 둡니다.
+2. 원 게시 가운데 하나와 바이트가 같으면 그 본문을 원 게시의 경로로 현행 트리에 넣습니다. 원 게시가 여럿이어도 원천을 다시 조회하지 않습니다.
+3. 둘 다와 다르면 이번 실행에서 받은 원천 상세로 현행 문서만 정정합니다. 이름이나 기관이 바뀌면 새 경로를 씁니다. 원 게시에는 본문이나 원문 첨부가 있는데 받은 상세에 둘 다 없으면 `Current admrule body regression`으로 중단합니다.
+
+3에서 원천의 행정규칙ID만 바뀐 판(#123)은 아래 조건을 모두 만족할 때 정정합니다. 아니면 게시를 중단합니다. 원 게시에 ID가 둘 이상이면 [행정규칙ID 재발급](#행정규칙id-재발급)을 따릅니다.
+
+- 현행 선택과 이번에 받은 상세가 같은 ID입니다.
+- 그 일련번호의 원 게시에는 ID가 하나뿐입니다. 정정한 현행 트리 커밋의 ID는 세지 않습니다.
+- `행정규칙명`, `기관코드`, `발령번호`, `발령일자`가 원 게시와 같습니다.
+
+현행 문서나 새로 게시할 판이 있는 규칙이 현행 선택에 없으면 이유를 확인합니다. 그 판보다 나중이고 시행일이 된 폐지가 있으면 폐지로 끝난 규칙입니다(#181). 이미 게시한 폐지는 시행일 전이라도 원천에서 한 번 더 확인하고, 지금 원천의 시행일로 정합니다. 폐지 상세가 무결과이면 폐지로 보지 않고 아래처럼 직전 판의 상세로 정합니다. 그 밖에는 현행 문서에 실린 판의 상세를 이번 실행에서 받아, 아래 가운데 하나일 때만 현행 트리에서 뺍니다. 현행 문서가 없으면 새로 게시할 판 가운데 가장 나중 판의 상세를 봅니다. 나머지는 `current identity set differs`로 중단합니다. 상세의 행정규칙ID나 `현행여부`가 서로 다른 값으로 둘 이상이거나, `현행여부`가 Y도 N도 아니면 `Invalid source detail`로 중단합니다. 보충 선택과 정정에 쓰는 상세도 같게 봅니다.
+
+- 두 번 모두 무결과이고, 발령일의 연혁 목록에도 없습니다.
+- 같은 ID이고 `현행여부`가 N입니다. 시행일이 오지 않은 제정도 여기에 해당합니다. 이력에는 게시하고 현행 트리에는 넣지 않습니다.
+- 다른 ID이고 그 ID가 현행으로 선택됐습니다. 그 ID의 선택판이 같은 일련번호이면 Y, 다른 판이면 N이어야 합니다.
+
+폐지 없이 현행 목록에서 사라진 규칙이 하루에 100개 이상이면 그 규칙의 상세를 요청하기 전에 `Too many administrative rules left the current list`로 중단합니다. 현행 문서가 있는 규칙을 셉니다. 현행 목록 한 쪽(100개)만 빠져도 걸리는 수입니다. 지난 성공 때 이미 확인한 부재는 세지 않습니다. 캐시 상세의 `현행여부`는 보지 않습니다. 목록에 폐지 행이 있으면 그 시행일을 캐시보다 먼저 씁니다. 정말로 많이 사라진 날이면 원천을 확인한 뒤 `snapshot.ABSENT_RULE_LIMIT`을 조정합니다.
+
+이미 게시한 판이 현행 선택에 다시 들어오면 현행 트리에 넣습니다. 시행일이 된 제정도 이 경로로 들어옵니다. 원 게시의 경로를 쓰고, 다른 규칙의 현행 문서가 그 경로를 쓰면 접미사를 붙입니다. 그 판보다 나중이고 시행일이 된 폐지가 게시돼 있으면 `the current list has a rule with a published repeal`로 중단합니다. 상세나 시행일이 없는 폐지도 같게 봅니다.
+
+정정, 제외와 재투입은 `build(admrules): 현행 트리 생성` 커밋으로 남깁니다. 일련번호 표식이 없으므로 원 게시로도 폐지로도 세지 않습니다.
+
+compiler 빌드를 처음 인수하는 실행에서는 게시된 과거 판 전부를 캐시와 대조합니다. manifest의 빌드 커밋이 `HEAD`와 같으면 처음 인수하는 실행입니다. 본문이 다르면 `original publication body differs: count=N serials=...`로 거부합니다. 50건을 넘으면 앞 50건 뒤에 `,...`를 붙입니다. `현행여부`의 Y와 N 차이만 허용합니다.
+
+렌더러를 바꾸면 과거 판의 렌더 결과가 이력과 달라져도 매일의 증분은 알리지 않습니다. 렌더러를 바꾸는 PR에서 이력 전체를 한 번 대조하십시오.
+
+## 원천 응답과 요청 한도
+
+- `source-evidence/<실행 ID>/`에 이번 실행의 응답을 둡니다. 게시에 성공하면 활성 캐시로 옮깁니다. 정정한 판본은 XML, 렌더링 결과, 관측 시각과 검증 해시를 남깁니다. `source_run.replay`는 따로 보관한 영수증 해시와 파일을 대조합니다. 이 대조는 그 실행만 재현하며 새 실행의 원천 증명이 아닙니다.
+- 정정할 판본은 응답의 명시적 ID와 일련번호, 종류, 원문 유무를 확인합니다.
+- 목록, 일반 상세, 누락 복구와 정정 조회는 기존 일일 예산을 공유합니다. HTTP 재시도와 무결과 재확인도 요청마다 차감합니다. 전체 증분 게시가 아닌 실행도 시도마다 한도를 검사하고 장부에 적습니다. `fetch_cache --skip-quota-check`는 한도를 검사하지 않고 장부에만 적습니다. 같은 실행의 응답 재사용은 차감하지 않습니다. 한도 초과나 원천 확인 실패는 게시를 중단합니다. 정기 갱신과 캐시 갱신 워크플로는 같은 장부에 예산 300,000건을 쓰고 둘 다 30%를 남깁니다. 이 값은 운영 한도이며 원천이 공개한 할당량이 아닙니다. 다른 코퍼스와 병렬로 예산 파일을 쓰지 마십시오.
 - 증분 게시에서 기게시 상세를 복구하기 직전에 일련번호 중복, 캐시 적중과 유효한 면제를 제외합니다. 결손이 없으면 검사하지 않습니다. 결손이 있으면 일일 장부의 여유와 활성 예약의 잔량을 각각 확인합니다. 예약 모듈이 없는 구버전은 일일 장부만 확인합니다. 한쪽이라도 결손 수보다 적으면 복구 요청을 보내지 않고 전체 결손 수(`count`)를 보고합니다. 같은 값이면 허용합니다.
 - 일괄 검사는 예산을 차감하거나 확보하지 않습니다. 동시 사용이나 재시도로 복구가 중단될 수 있습니다. 격리 실행에서는 송신할 때마다 예약 잔량과 미결 상태를 먼저 확인합니다. 일일 장부는 한 번 읽고 같은 데이터로 한도를 검사하고 기록합니다. 두 한도가 동시에 소진되면 예약 오류가 우선합니다.
 - 정상 한도 거부 시 해당 시도는 양쪽 사용량을 늘리지 않습니다. 예약 거부는 봉인을 유지하고 일일 거부는 다시 봉인합니다. 예외가 실행 범위 밖으로 전파되면 정산하지 않고 예약 원금 전액을 미결로 유지합니다.
 - 예약 검사 중 일일 장부를 읽거나 저장하지 못하면 송신을 중단합니다. 봉인이 무효로 남아 다른 실행도 차단됩니다. 파일 교체 뒤 장애가 나면 일일 차감이 남을 수 있습니다. 자동 환급하지 않습니다.
 
-첨부 렌더링을 켜면 링크 없는 항목, 원문 누락, 원문 크기나 해시 불일치를 거부합니다. 기존 경로를 다른 ID가 소유하면 접미사를 배정합니다. 충돌 판본 상세와 스냅샷은 실행별로 검증한 뒤 게시 직전에 반영합니다. 쓰기 오류나 게시 거부 시 이전 캐시를 복원합니다. 프로세스 강제 종료나 복원 중 저장 장치 장애에는 자동 복구를 보장하지 않습니다.
+첨부 렌더링을 켜면 링크 없는 항목, 원문 누락, 원문 크기나 해시 불일치를 거부합니다. 기존 경로를 다른 ID가 소유하면 접미사를 배정합니다. 상세와 스냅샷은 게시 직전에 활성 캐시에 반영합니다. 쓰기 오류나 게시 거부 시 이전 캐시를 복원합니다. 프로세스 강제 종료나 복원 중 저장 장치 장애에는 자동 복구를 보장하지 않습니다.
 
 ## 행정규칙ID 재발급
 
-원천은 이미 낸 행정규칙일련번호에 새 행정규칙ID를 붙여 다시 내기도 합니다(#116). 그러면 게시 이력의 한 일련번호에 ID가 둘 이상 남습니다. 전체 증분 게시는 아래 규칙 A나 B를 만족하는 경우만 통과시킵니다(사용자 결정, #116). 이때 원천이 지금 주는 ID가 정본이고, 나머지 ID는 이전 표기입니다. 판정 코드는 `identity_reissue.py`에 있습니다.
+원천은 이미 낸 행정규칙일련번호에 새 행정규칙ID를 붙여 다시 내기도 합니다(#116). 그러면 게시 이력의 한 일련번호에 ID가 둘 이상 남습니다. 이런 판의 현행 문서를 정정할 때는 아래 규칙 A나 B를 만족하는 경우만 통과시킵니다(사용자 결정, #116). 현행 문서가 선택한 ID와 본문 그대로이거나 현행 판이 아니면 판정하지 않습니다. 이때 원천이 지금 주는 ID가 정본이고, 나머지 ID는 이전 표기입니다. 판정 코드는 `identity_reissue.py`에 있습니다.
 
 두 규칙에 공통인 조건은 다음과 같습니다.
 
 - 그 일련번호의 게시 근거가 모두 본문입니다. 폐지 기록이 하나라도 있으면 대상이 아닙니다.
 - 게시된 ID마다 원 게시가 있습니다.
-- 당회 원천 상세의 행정규칙ID가 게시된 ID 가운데 하나입니다. 캐시로 대신하지 않으므로 대상 일련번호마다 실행당 상세 요청 하나가 필요합니다. 상세 부재 면제도 적용하지 않습니다.
+- 당회 원천 상세의 행정규칙ID가 게시된 ID 가운데 하나입니다. 캐시로 대신하지 않으므로 정정할 때 상세 요청 하나가 필요합니다.
 
 규칙별 조건은 다음과 같습니다.
 
 - 규칙 A: 그 일련번호로 게시한 모든 본문의 `행정규칙명`, `기관코드`, `발령번호`, `발령일자`가 서로 같고, 원천 상세의 네 값도 같습니다. 표식 없는 커밋의 본문도 비교합니다. 네 값 중 하나라도 비어 있으면 대상이 아닙니다. 렌더러가 발령일자를 1970-01-01로 보정한 본문은 `발령일자원문`으로 비교합니다.
 - 규칙 B: `data/known_identity_reissues.yaml`에 만료되지 않은 사용자 승인 항목이 있고, 항목의 `identities`가 게시된 ID 집합과 정확히 같습니다. 이때는 네 값을 비교하지 않습니다. 원천이 같은 일련번호에 다른 판본을 덮어 쓴 경우에 씁니다. 항목의 ID 집합이 다르면 규칙 A로 넘기지 않고 중단합니다.
 
-통과한 일련번호는 정본 ID의 원 게시만 검증하고, 이전 ID의 경로는 예약하지 않습니다. 정본 ID의 원 게시가 하나이면 본문 바이트를 그 게시본과 대조합니다. 둘 이상이면 위 "같은 판본의 원 게시 충돌" 절차에 따라 당회 응답을 정본으로 쓰며 게시본과 바이트를 대조하지 않습니다. 영수증의 `identity`는 정본 ID입니다. 정본 ID와 이전 ID는 실행 로그에 `Reissued administrative rule ID serial=... canonical=... previous=...`로 남습니다. 이전 ID의 커밋은 그대로 둡니다.
+통과한 일련번호는 당회 응답으로 현행 문서를 정정합니다. 이전 ID의 경로는 예약하지 않습니다. 영수증의 `identity`는 정본 ID입니다. 정본 ID와 이전 ID는 실행 로그에 `Reissued administrative rule ID serial=... canonical=... previous=...`로 남습니다. 이전 ID의 커밋은 그대로 둡니다.
 
-그 밖의 ID 충돌은 게시를 중단합니다. 원천이 아직 게시하지 않은 ID를 주는 경우와, 현행으로 선택된 판의 ID가 `HEAD`에 있는 ID와 달라지는 경우도 중단합니다(#123).
+그 밖의 ID 충돌은 정정을 중단합니다.
 
-예외 목록에는 사용자 결정이 있는 일련번호만 올립니다. 항목 형식은 YAML 파일의 머리 주석에 있습니다. `expires_on` 날짜부터 그 항목은 무효이며 해당 일련번호는 다시 게시를 중단시킵니다. 만료 전에 원천 상태를 다시 확인하고, 연장하려면 사용자 승인을 다시 받습니다. 공통 조건의 앞 두 개를 만족하는 일련번호가 있으면 실행을 시작할 때 목록을 읽습니다. 이때 형식이 틀린 목록은 `IdentityReissueSchemaError`로 실행을 중단합니다.
+예외 목록에는 사용자 결정이 있는 일련번호만 올립니다. 항목 형식은 YAML 파일의 머리 주석에 있습니다. `expires_on` 날짜부터 그 항목은 무효이며, 그 뒤에 해당 현행 문서를 정정해야 하면 게시를 중단합니다. 만료 전에 원천 상태를 다시 확인하고, 연장하려면 사용자 승인을 다시 받습니다. 공통 조건의 앞 두 개를 만족하는 일련번호가 있으면 실행을 시작할 때 목록을 읽습니다. 이때 형식이 틀린 목록은 `IdentityReissueSchemaError`로 실행을 중단합니다.
 
 ## 자동 첨부 준비
 
-`admrules.update --prepare-attachments`는 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 첨부의 확정된 실패는 상태를 적고 게시하며, 일시 오류와 손상된 캐시는 import와 게시를 차단합니다(루트 `README.md`의 자동 첨부 준비 절). 묶음 원문의 링크 없는 파일은 게시를 막지 않습니다. 끝날 때의 요약에 `without a link`로 따로 셉니다. 원 게시 충돌과 ID 재발급의 원천 증거 검증은 `수집실패`와 링크 없는 첨부를 계속 거부합니다. 기존 worktree 검증, fast-forward 및 `RebuildRequired`는 유지합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
+`admrules.update --prepare-attachments`는 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 전체 증분 게시에서는 이미 게시한 과거 판을 빼고 준비합니다. 첨부의 확정된 실패는 상태를 적고 게시하며, 일시 오류와 손상된 캐시는 import와 게시를 차단합니다(루트 `README.md`의 자동 첨부 준비 절). 묶음 원문의 링크 없는 파일은 게시를 막지 않습니다. 끝날 때의 요약에 `without a link`로 따로 셉니다. 현행 문서를 원천에 맞춰 정정할 때(원 게시 충돌과 ID 재발급 포함)의 원천 증거 검증은 `수집실패`와 링크 없는 첨부를 계속 거부합니다. 그래서 첨부를 켜면, 확정 실패한 첨부가 있는 현행 문서를 정정해야 하는 날에는 그 실행 전체가 `RebuildRequired`로 멈춥니다(#189). 기존 worktree 검증, fast-forward 및 `RebuildRequired`는 유지합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
 
 실패 재시도에는 `--retry-failed-attachments`를 명시합니다. 변환기와 timeout, 모의 시험 명령 및 미완료 운영 전환 절차는 루트 `README.md`의 자동 첨부 준비 절을 따릅니다.
 
@@ -155,7 +211,7 @@ Run `fetch`, then `convert`, then the build.
 Use the first build mode of a data repository for every later rebuild and update.
 The update re-renders the current tree and compares it with the published tree.
 If an attachment state changes after publication, the update refetches that rule.
-With `--commit`, the update then stops with `RebuildRequired`, and it refetches the rule on each run until a rebuild.
+With `--commit`, the update then corrects the current document in a commit without a revision marker. History keeps the earlier body.
 Without `--commit`, `reconcile_current_snapshot` rewrites the current tree.
 If the state does not change, the update does not refetch.
 `admrules.fetch_cache --published-repo` also re-renders the published tree for its comparison.
@@ -165,40 +221,43 @@ For the daily update of an attachment-rendering effective-date baseline (`core.e
 The effective-date update keeps the first published detail XML in an original store (`--originals`).
 A refetch that changes only `현행여부` in `행정규칙기본정보` does not stop the update. See the section "행정규칙 게시 원본 보관소" of the top-level README.
 
-## Known upstream gaps
-
-Some serials appear in the `nw=2` search index but their detail lookup fails
-permanently: the API answers `필수 입력값이 존재하지 않습니다` no matter how often
-it is retried, which points at a defect on the 법령정보센터 side rather than a
-transient error. As of 2026-06-16 this affected 124 of 138,590 serials (0.09%).
-Those serials are never cached and are therefore excluded from compiler input.
-
-`detail_failure_allowlist.py` + `data/known_detail_failures.yaml` are the
-mechanism for accepting such failures deliberately; each entry carries an
-`expires_on` so an accepted gap is re-checked instead of being forgotten.
-
 ## Current selection
 
 A full fetch also collects `nw=1` without a date or kind filter.
 This response includes historical rows, so only rows marked `현행` select a current revision.
 Explicit repeals are recorded as exclusions.
+Both lists can also show a repeal while the current list still has the revision that it repeals.
+The pipeline removes that revision only if all of these conditions are true:
+
+- The issue date and the effective date of the repeal have arrived in Korea.
+- The current list has one revision of the ID, and the repeal is the only later candidate.
+- Both live details say `N`. The detail of the repeal has the kind and the dates of its list row.
+
+The exclusion records the serial of the repeal and the removed revision in `listed_serial`.
+If the live detail of the listed revision says `Y`, that revision stays current. If the same update also publishes the repeal, it stops with `the current list has a rule with a published repeal`. An unavailable repeal, a conflicting detail or a difference between the two lists stops the update.
 The pipeline saves `.cache/admrule/current_snapshot.json` after all selected details are available.
-Its schema contains `schema_version: 1`, `observed_on` (KST date), `rules` (ID to serial), `excluded`, `supplemental`, and `conflicts`.
+Its schema contains `schema_version: 1`, `observed_on` (KST date), `rules` (ID to serial), `excluded`, `supplemental`, and `conflicts`. It has `unresolved_history` when an entry is pending.
 A missing search row does not prove repeal.
 The pipeline rechecks absent candidates whose latest cached detail says `Y`.
+An amendment that is not in force yet does not replace the revision before it as the candidate.
 It retains a candidate if the live detail still says `Y` and records this discrepancy in `supplemental`.
 Daily updates recheck these retained rules even outside the publication window.
 If the current list omits a rule, the pipeline probes its live detail.
-An explicit no-result response adds `live_detail_no_result` to `excluded`.
+A repeated no-result response for a revision that no list has adds `live_detail_no_result` to `excluded`.
+Before the daily update accepts such an exclusion, it reads the history list of the issue date of that revision.
+If the issue date is unknown, it reads the complete history list.
+This check does not find a historical row whose issue date the source changed. The full fetch does.
 It preserves cached XML and publication history and retries the excluded detail on later runs.
 This exclusion does not establish legal repeal.
 A no-result response for a listed current rule still stops the update.
 API errors or unexpected response roots stop this recheck without replacing the selection.
-`conflicts` records selected rows whose cached detail still says `N`. The selection preserves these rows instead of silently dropping them.
+`conflicts` records selected rows whose detail says `N`. The selection preserves these rows instead of silently dropping them.
 The selection follows the API classification. It does not infer legal validity from an effective date alone.
 If the current list selects an older revision than the history list, previous snapshot, or published tree, the pipeline rechecks the competing details before saving a snapshot.
 A unique live current revision can replace the listed revision once its effective date has arrived.
 A newer revision that explicitly returns no result remains in cached history and is recorded in `excluded`.
+If all newer revisions return no result, the only listed revision stays selected, also when its detail says `N` (#48).
+If a newer detail is available but no detail is current, the update stops.
 If an omitted ID's serial is now assigned to a different ID, the selection records the reassignment only when the live status agrees with the selected revision for that new ID.
 The older revision can stay current when the live details confirm that selection.
 An ambiguous result stops the update before replacing the snapshot.
@@ -224,7 +283,8 @@ Old snapshots without this field remain readable. Regenerate them with the pipel
 Rules without source text or original document attachments from the start can retain their existing notice.
 
 Daily updates collect this selection beyond the 14-day publication window.
-They refresh a selected cached detail if its `현행여부` remains `N`.
+They refresh a selected cached detail if its `현행여부` remains `N`, or if its name, number or dates differ from the current list.
+For a joint rule, the list has the numbers of all ministries and the detail has only the first. The update compares the first number.
 If a selected ID differs from its cached detail, the pipeline refreshes that detail.
 If the refreshed ID still differs, the pipeline stops before it saves the selection.
 Before publication, daily updates compare each selected cached document with the published document.
@@ -233,9 +293,11 @@ A failed fetch or identity mismatch stops the update before publication.
 A lost body stops the update if the published document previously contained text or original document attachments.
 The update reports the additional published-body detail checks as `snapshot_refetched`.
 The daily update tests new revisions in a detached worktree and fast-forwards only if the resulting files match the verified selection.
-For a single original, the update can restore a selected revision when its rendered bytes match its original publication and the stored snapshot.
-The candidate retains the same identity set and rejects another identity at the selected path.
-The update reports `rebuild required` for unverified removals, changed publication bytes, or a missing stored selection.
+The candidate rejects another identity at the selected path.
+The section "증분 게시의 대조와 정정" has the rules for a correction, a removal and a rule that comes back.
+A repeal must be later than the document, and its effective date comes from its cached detail.
+The daily update finds a new repeal only in its issue date window (`--days`, 14 by default). After a longer interruption, use a window that contains the last successful update.
+The update reports `rebuild required` for unverified removals, an unverified ID change, or a missing stored selection.
 Validate and compare a fresh compiler output before replacing the published repository.
 Partial workflow probes cannot push and do not apply the global selection.
 Import deduplication reads the current branch history. An archive branch does not suppress a missing revision in `main`.

@@ -3,10 +3,10 @@
 import sys
 
 from core.attachments import Corpus, run_cli
-from core.xml import parse_xml
 
 from . import cache
 from .converter import _attachment_nodes, _plain_text, _source_attachment_nodes
+from .detail_xml import parse_detail
 
 
 def attachments_for(serial: str) -> list[dict] | None:
@@ -18,7 +18,7 @@ def attachments_for(serial: str) -> list[dict] | None:
 def attachments_in(raw: bytes, serial: str) -> list[dict]:
     """Validate one detail XML and return its attachment links."""
     cache.validate_detail(raw, serial)
-    root, _raw = parse_xml(raw, context="admrule attachments")
+    root, _raw = parse_detail(raw, context="admrule attachments")
     attachments = _attachment_nodes(root, include_unlinked=True)
     if not _plain_text(root):
         attachments = attachments + _source_attachment_nodes(root, include_unlinked=True)

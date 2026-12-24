@@ -9,14 +9,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
-from core.xml import parse_xml
-
-
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
 from core.recovery import RecoveryStateError, defer_revision, pending
 from core.frontmatter import load_front_matter
-from core.publication import PublicationReadError, source_tip
+from core.publication import PublicationReadError, read_blob, source_tip
 from core.git_engine import require_own_repository
 from core.revision_guard import RevisionGuard
 
@@ -31,6 +28,7 @@ from .converter import (
     reset_path_registry,
     xml_to_markdown,
 )
+from .detail_xml import parse_detail
 from .git_engine import commit_admrule, commit_admrule_deletion
 from .snapshot import RebuildRequired
 
@@ -42,7 +40,7 @@ def _text(root: ElementTree.Element, tag: str) -> str:
 
 
 def metadata_from_raw(raw_xml: bytes | str) -> dict:
-    root, _raw = parse_xml(raw_xml, context="admrule import")
+    root, _raw = parse_detail(raw_xml, context="admrule import")
     return {
         "행정규칙ID": _text(root, "행정규칙ID"),
         "행정규칙일련번호": cache.validate_detail(raw_xml),
@@ -172,36 +170,50 @@ def reserve_publication_paths(repo: Path, originals: dict, *, selection: dict | 
     from .converter import reserve_path
     owners = {}
     identities = {}
-    for identity, path, _ in _current_documents(repo):
+    documents = list(_current_documents(repo))
+    for identity, path, _ in documents:
         if identity in identities and identities[identity] != path:
             raise RebuildRequired("Administrative rule rebuild required: ambiguous current identity path")
         identities[identity] = path
         owners[path] = identity
-    from .source_run import canonical_identity, resolved_path
+    from .source_run import active, canonical_identity, resolved_path
     paths = {}
+    held = {identity: (path, str(fields.get("행정규칙일련번호") or "")) for identity, path, fields in documents}
+    decided = set()
     for key, entries in originals.items():
         if canonical_identity(key[1]) not in (None, key[0]):
             continue  # A previous ID of a reissued serial (#116) owns no path.
         source_path = resolved_path(key, entries)
         if source_path is not None:
             paths[key] = source_path
+            decided.add(key)
             continue
         candidates = {path.decode() for path, _ in entries}
-        if len(candidates) != 1:
-            raise RebuildRequired("Administrative rule rebuild required: ambiguous original publication path")
-        paths[key] = next(iter(candidates))
+        if len(candidates) == 1:  # A past revision with two paths owns none.
+            paths[key] = next(iter(candidates))
+    run = active.get()
+    if selection is None or run is None:
+        for identity, (path, serial) in held.items():
+            if (identity, serial) not in decided:
+                paths[identity, serial] = path  # The current document keeps its path, also after a correction.
+    if run is not None:
+        # The import can replace a document that this run keeps. A body that is an original again gets the original path.
+        paths.update((key, path) for key, (path, _) in run.kept.items())
     for path, identity in owners.items():
         if selection is None or identity not in selection:
             reserve_path(path, identity)
     if selection is not None:
-        selected_owners = {}
-        for identity, serial in selection.items():
-            path = paths.get((identity, serial))
-            if path is not None:
-                if path in selected_owners and selected_owners[path] != identity:
-                    raise RebuildRequired("Administrative rule rebuild required: selected path has another owner")
-                selected_owners[path] = identity
-                reserve_path(path, identity)
+        # The current documents keep their paths first. A rule that comes back gets a new path if another rule has its own.
+        # The import can already have replaced a kept document.
+        kept = run.kept if run is not None else {}
+        chosen = sorted(selection.items(), key=lambda key: (key not in kept, held.get(key[0], ("",))[0] != paths.get(key)))
+        taken = {path: identity for path, identity in owners.items() if identity not in selection}
+        for key in chosen:
+            path = paths.get(key)
+            if path is not None and taken.setdefault(path, key[0]) != key[0]:
+                del paths[key]
+            elif path is not None:
+                reserve_path(path, key[0])
     return paths
 
 
@@ -217,71 +229,40 @@ def publication_path(metadata: dict, paths: dict, *, reserve: bool = True) -> st
     return path
 
 
-class _BodyMismatch(RebuildRequired):
-    def __init__(self, count: int, serials: list[str]):
-        shown = ",".join(serials) + (",..." if count > len(serials) else "")
-        super().__init__("Administrative rule rebuild required: original publication body differs: "
-                         f"count={count} serials={shown}")
+def _other_status_only(original: bytes, rendered: bytes) -> bool:
+    """Tell whether two bodies differ only in the Y/N value of their one status line."""
+    pattern = r"(?m)^현행여부: (?:Y|N|'Y'|'N'|\"Y\"|\"N\")$".encode("utf-8")
+    old_header, old_separator, old_body = original[4:].partition(b"\n---\n")
+    new_header, new_separator, new_body = rendered[4:].partition(b"\n---\n")
+    old_header, old_count = re.subn(pattern, b"status: OBSERVED", old_header)
+    new_header, new_count = re.subn(pattern, b"status: OBSERVED", new_header)
+    return bool(old_separator and new_separator and old_count == new_count == 1
+                and old_body == new_body and old_header == new_header)
 
 
-def _by_serial(originals: dict) -> dict:
-    """Keep every identity and its blob set from the base publication snapshot."""
-    index = {}
-    for (identity, serial), blobs in originals.items():
-        index.setdefault(serial, []).append((identity, blobs))
-    return index
+def verify_history(repo: Path, originals: dict, evidence: dict, *, selected: set[str], exempt: set[str]) -> None:
+    """Validate the cached detail of each past revision and compare it with its publication, at the first compiler handoff.
 
-
-def verify_original(repo: Path, entry: dict, originals: dict, evidence: dict, *, selected: bool = False,
-                    by_serial: dict | None = None) -> None:
-    """Reject revised publication bytes except one nonselected Y/N observation."""
-    serial = entry["serial"]
-    matches = (by_serial.get(serial, ()) if by_serial is not None else
-               [(identity, blobs) for (identity, revision), blobs in originals.items() if revision == serial])
-    records = evidence.get(serial, set())
-    if records and {identity for _, identity in records} != {entry["identity"]}:
-        from .source_run import canonical_identity
-        if canonical_identity(serial) != entry["identity"]:
-            raise RebuildRequired("Administrative rule rebuild required: published serial identity changed")
-        # The source reissued the rule ID (#116). Compare only the originals of the canonical ID.
-        matches = [match for match in matches if match[0] == entry["identity"]]
-    was_repeal = ("admrules_repeal", entry["identity"]) in records
-    if was_repeal != entry["repeal"] and records:
-        raise RebuildRequired("Administrative rule rebuild required: published revision kind changed")
-    if not matches:
-        if records and not was_repeal:
-            raise RebuildRequired("Administrative rule rebuild required: original publication is absent")
-        return
-    if len(matches) == 1 and matches[0][0] == entry["identity"]:
-        from .source_run import resolved_path
-        source_path = resolved_path((entry["identity"], serial), matches[0][1], entry["markdown"].encode())
-        if source_path is not None:
-            if entry["repeal"] or entry["rel_path"] != source_path:
-                raise RebuildRequired("Administrative rule source path or kind changed")
-            return
-    if len(matches) != 1 or matches[0][0] != entry["identity"] or len(matches[0][1]) != 1:
-        raise RebuildRequired("Administrative rule rebuild required: ambiguous original publication identity")
-    from core.publication import read_blob
-    path, oid = next(iter(matches[0][1]))
-    original = read_blob(repo, oid)
-    rendered = entry["markdown"].encode("utf-8")
-    if entry["repeal"] or path != entry["rel_path"].encode("utf-8"):
-        raise RebuildRequired("Administrative rule rebuild required: original publication changed")
-    if rendered == original:
-        return
-    if not selected:
-        import re
-
-        pattern = r"(?m)^현행여부: (?:Y|N|'Y'|'N'|\"Y\"|\"N\")$".encode("utf-8")
-        old_header, old_separator, old_body = original[4:].partition(b"\n---\n")
-        new_header, new_separator, new_body = rendered[4:].partition(b"\n---\n")
-        old_status = list(re.finditer(pattern, old_header))
-        new_status = list(re.finditer(pattern, new_header))
-        if (old_separator and new_separator and len(old_status) == len(new_status) == 1
-                and old_body == new_body
-                and re.sub(pattern, b"status: OBSERVED", old_header) == re.sub(pattern, b"status: OBSERVED", new_header)):
-            return
-    raise _BodyMismatch(1, [serial])
+    A daily update does not repeat this check (#180). It checks each selected revision in every run.
+    """
+    differs = []
+    for serial in sorted(evidence.keys() - selected - exempt):
+        raw = cache.get_validated_detail(serial)
+        metadata = metadata_from_raw(raw)
+        identity = admrule_identity(metadata) or serial
+        kind = "admrules_repeal" if is_repeal_revision(metadata) else "admrules"
+        if evidence[serial] != {(kind, identity)}:
+            raise RebuildRequired(f"Administrative rule rebuild required: published serial identity or kind changed: {serial}")
+        if kind == "admrules_repeal":
+            continue
+        content = xml_to_markdown(raw).encode("utf-8")
+        bodies = [read_blob(repo, oid) for _, oid in originals.get((identity, serial), ())]
+        if content not in bodies and not any(_other_status_only(body, content) for body in bodies):
+            differs.append(serial)
+    if differs:
+        shown = ",".join(differs[:50]) + (",..." if len(differs) > 50 else "")
+        raise RebuildRequired("Administrative rule rebuild required: original publication body differs: "
+                              f"count={len(differs)} serials={shown}")
 
 
 def import_from_cache(
@@ -293,9 +274,7 @@ def import_from_cache(
     skip_dedup: bool = False,
     recovery_repo: Path | None = None,
     original_publications: dict | None = None,
-    _index_snapshot: bool = False,
     selected_serials: set[str] | None = None,
-    publication_evidence: dict | None = None,
 ) -> dict[str, int]:
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     if commit:
@@ -305,8 +284,10 @@ def import_from_cache(
     verified_paths = reserve_publication_paths(repo_dir, original_publications) if original_publications is not None else {}
     from .converter import reserve_path
     current_owners = {path: identity for identity, path, _ in _current_documents(repo_dir)}
+    claimed = dict(current_owners)
     for (identity, revision), path in verified_paths.items():
-        if revision in (selected_serials or set()) and current_owners.get(path, identity) == identity:
+        # Two rules that come back can have the same original path. The first one gets it.
+        if revision in (selected_serials or set()) and claimed.setdefault(path, identity) == identity:
             reserve_path(path, identity)
     latest_paths = {identity: path for path, identity in current_owners.items()}
     guard = None
@@ -359,10 +340,6 @@ def import_from_cache(
                 counters["errors"] += 1
 
         entries = sorted(entries, key=_sort_key)
-        by_serial = (_by_serial(original_publications)
-                     if _index_snapshot and original_publications is not None and entries else None)
-        mismatch_count = 0
-        shown = []
         # The work tree does not show a published repeal. An import that changes the repository directly
         # must not publish an older body after it (#161).
         direct = commit and original_publications is None
@@ -373,17 +350,6 @@ def import_from_cache(
                 metadata = entry["metadata"]
                 rel_path = entry["rel_path"]
                 previous_path = latest_paths.get(entry["identity"])
-                if original_publications is not None:
-                    try:
-                        verify_original(repo_dir, entry, original_publications, publication_evidence or {},
-                                        by_serial=by_serial, selected=entry["serial"] in (selected_serials or set()))
-                    except _BodyMismatch:
-                        mismatch_count += 1
-                        if len(shown) < 50:
-                            shown.append(entry["serial"])
-                    # Preserve earlier recovery records. Only check originals after the first mismatch.
-                    if mismatch_count:
-                        continue
                 state = publication_state(repo_dir)
                 done = ("admrules_repeal" if entry["repeal"] else "admrules", entry["identity"], entry["serial"]) in state.records
                 repeals = state.repeals.get(entry["identity"], {})
@@ -419,12 +385,11 @@ def import_from_cache(
                     raise ValueError(f"The work tree hides a document of HEAD: serial={entry['serial']} ID={entry['identity']}; "
                                      "make the documents of the work tree the same as in HEAD, then run the import again")
                 if original_publications is not None and not entry["repeal"]:
-                    reset_path_registry()
-                    reserve_publication_paths(repo_dir, original_publications)
-                    owners = {path: identity for identity, path, _ in _current_documents(repo_dir)}
-                    for (identity, revision), path in verified_paths.items():
-                        if revision in (selected_serials or set()) and owners.get(path, identity) == identity:
-                            reserve_path(path, identity)
+                    # The guard keeps the current paths. Do not scan the tree again for each revision.
+                    owners = {path: identity for identity, path in latest_paths.items()}
+                    kept = {path: identity for (identity, revision), path in verified_paths.items()
+                            if revision in (selected_serials or set()) and owners.get(path, identity) == identity}
+                    reset_path_registry(kept | owners)
                     rel_path = publication_path(metadata, verified_paths)
                 with guard.revision(entry["identity"], _sort_key(entry)[:2], None if entry["repeal"] else rel_path) as stale_paths:
                     if entry["repeal"]:
@@ -465,8 +430,6 @@ def import_from_cache(
                 counters["errors"] += 1
             finally:
                 del entry["markdown"]
-        if mismatch_count:
-            raise _BodyMismatch(mismatch_count, shown)
     recovery_count = len(pending(recovery_repo or repo_dir))
     if recovery_count:
         counters["recovery_pending"] = recovery_count
