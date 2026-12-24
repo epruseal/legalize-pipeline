@@ -26,7 +26,7 @@ from .config import CONTENT_SOURCES, VALID_ADMRULE_TYPES
 from .converter import admrule_identity, get_admrule_path, has_current_content, is_repeal_revision, xml_to_markdown
 from .detail_xml import parse_detail
 from .publication import identity as branch_identity
-from .snapshot import RebuildRequired
+from .snapshot import RebuildRequired, _repeal_facts
 
 active: ContextVar['SourceRun | None'] = ContextVar('admrule_update', default=None)
 # False only while a full fetch skips the daily limit at the request of the caller.
@@ -285,6 +285,7 @@ class SourceRun:
         atomic_write_bytes(self.directory / f'{serial}.xml', raw)
         self.observed[serial] = (digest(raw), datetime.now(timezone.utc).isoformat())
         self.details.pop(serial, None)
+        self.answers.pop(serial, None)  # A hold of another rule can have read the cached detail.
 
     @property
     def held_ids(self) -> set[str]:
@@ -302,21 +303,22 @@ class SourceRun:
         """Hold the rules of ``exc``, or stop the update."""
         if exc.retry and self.collections == 1:
             raise exc  # The lists and the details can come from two versions of the source. Collect them again.
-        before = self.held_ids, self.held_serials
         self.unclear.append((exc.identities, exc.serials, str(exc)))
-        self.restore_held(repo, exc)
-        if before == (self.held_ids, self.held_serials):
+        if not self.restore_held(repo, exc):
             raise RebuildRequired(f'The update cannot hold a rule: {exc}') from exc
 
-    def restore_held(self, repo: Path, cause: Hold | None = None) -> None:
+    def restore_held(self, repo: Path, cause: Hold | None = None) -> bool:
         """Put each unclear rule back to its published document, or stop the update (#190).
 
-        A hold has all rule IDs and serials that the lists, the details and the documents connect. Each answer about
+        Return whether this changed the held rules. A later answer can connect another rule to a hold. A hold has all rule IDs and serials that the lists, the details and the documents connect. Each answer about
         them must be valid by itself, and a cached detail must still give each published document.
         """
         from core.publication import publication_state, read_blob
         from .import_admrules import _current_documents
 
+        if not self.unclear:
+            return False
+        before = self.held_ids, self.held_serials
         state = publication_state(repo)
         evidence = revision_evidence(state)
         documents = [(identity, path, fields, str(fields.get('행정규칙일련번호') or '')) for identity, path, fields in _current_documents(repo)]
@@ -359,9 +361,11 @@ class SourceRun:
                     del self.observed[serial]  # The cache keeps the detail of the document.
                     self.details.pop(serial, None)
                     (self.directory / f'{serial}.xml').rename(self.directory / f'{serial}.held.xml')  # The evidence of the hold.
-                if not metadata['행정규칙ID']:
+                issued, effective, *_ = _repeal_facts(metadata)
+                repeal = is_repeal_revision(metadata)
+                if not metadata['행정규칙ID'] or serial not in evidence and (issued is None or repeal and effective is None):
                     raise RebuildRequired(f'Invalid source detail: {serial}') from cause
-                if not self.answers[serial].has_content and not is_repeal_revision(metadata) and (bodies or any(
+                if not self.answers[serial].has_content and (bodies and not repeal or any(
                         document_fields(read_blob(repo, blob), cached=False).get('본문출처') in CONTENT_SOURCES
                         for identity in identities for _, blob in state.originals.get((identity, serial), ()))):
                     raise RebuildRequired(f"Current admrule body regression: {metadata['행정규칙ID']}/{serial}") from cause
@@ -372,6 +376,7 @@ class SourceRun:
                 ids=identities, serials=serials, reason='; '.join(dict.fromkeys(reasons)), bodies=bodies,
                 rules={identity: serial for identity, _, _, serial in own}, name=next((fields['행정규칙명'] for _, _, fields, _ in own), ''),
                 unpublished={serial: self.answers[serial].metadata['발령일자'] for serial in sorted(serials & self.answers.keys()) if serial not in evidence}))
+        return before != (self.held_ids, self.held_serials)
 
     def held_state(self, previous: dict, observed_on: str) -> tuple[list[dict], list[dict]]:
         """Return the records of the held rules, and of the revisions that this run releases.

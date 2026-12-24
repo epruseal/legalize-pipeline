@@ -503,6 +503,9 @@ HOLDS = {
     "발령일을 고친 목록과 상세가 다름": (
         {1: dict(a=rev(day=0, state="stale", wrong="date"), r=repealed(1)), 4: dict(a=PAST, r=repealed(1))},
         1, "Current admrule issue date changed", dict(a=PATH), ("r", False, {})),
+    "폐지 뒤로 옮긴 발령일이 상세와 다름": (
+        {1: dict(a=A, r=repealed(1, effective=2)), 2: dict(a=rev(day=2, state="stale", wrong="date"), r=repealed(1, effective=2)),
+         4: dict(a=PAST, r=repealed(1, effective=2))}, 2, "Current admrule issue date changed", dict(a=PATH), ("", False, {})),
     "현행 판의 발령일이 목록과 다름": ({1: dict(a=rev(wrong="date"), r=repealed(1)), 4: dict(a=PAST, r=repealed(1))},
                          1, "Current admrule issue date changed", dict(a=PATH), ("r", False, {})),
 }
@@ -532,6 +535,12 @@ STOPS = {
     "무결과인 판이 섞여 현행인 판이 없음": (
         dict(a=rev(state="stale"), b=rev(day=-1, state="past")), "live current=", dict(a=PAST, b=rev(day=-1)), dict(b=PATH),
         dict(a=PAST, b=rev(day=-1, state="past"), c=rev(day=0))),
+    "현행인 판이 둘이고 새 폐지의 시행일을 모름": (
+        dict(a=A, b=rev(day=1), r=repealed(1, wrong="시행일자")), "Invalid source detail", dict(a=A), dict(a=PATH)),
+    "현행인 판이 셋이고 새 판의 발령일을 모름": (
+        dict(a=A, b=rev(day=1), c=rev(day=1, wrong="발령일자")), "Invalid source detail", dict(a=A), dict(a=PATH)),
+    "게시한 판의 상세가 본문 없는 폐지로 바뀜": (
+        dict(a=rev(state="past", repeal=True, body=False)), "body regression", dict(a=A), dict(a=PATH)),
     "무결과인데 연혁 목록에 있음": ({}, "Missing live details", dict(a=A), dict(a=PATH)),
 }
 
@@ -756,6 +765,65 @@ def test_connected_rules_wait_together(tmp_path, monkeypatch, case):
             serial: value for serial, value in documents.items() if serial not in own}
     world.day = 2
     assert {serial for _, serial, _ in world.run()} == {world.serials[title, "b"] for title in CONNECTED[case]} and not world.held()
+
+
+def test_an_answer_after_the_hold_connects_another_rule(tmp_path, monkeypatch):
+    """The cached detail of the second rule already has the status N, so only the last check asks for it."""
+    world = World(tmp_path, monkeypatch, {
+        "하나": {1: dict(a=A, b=rev(day=1)), 2: dict(a=PAST, b=rev(day=1))},
+        "둘": {0: dict(a=rev(state="stale")), 1: dict(a=rev(state="past", wrong="detail:하나")), 2: dict(a=PAST)},
+        "기준": {1: dict(a=PAST, b=rev(day=1))}})
+    world.publish_first_day()
+    world.run()
+    world.day, documents = 1, world.documents()
+    assert [serial for _, serial, _ in world.run()] == [world.serials["기준", "b"]]
+    item, = snapshot.load_current_snapshot()["held"]
+    assert set(item["ids"]) == {world.identity(title, A) for title in ("하나", "둘")}
+    assert all(world.documents()[world.serials[title, "a"]] == documents[world.serials[title, "a"]] for title in ("하나", "둘"))
+    assert world.run() == []
+    world.day = 2
+    assert [serial for _, serial, _ in world.run() if serial] == [world.serials["하나", "b"]] and not world.held()
+    assert world.documents().keys() == {world.serials["하나", "b"], world.serials["기준", "b"]}
+
+
+def test_a_hold_checks_the_answer_and_not_the_cached_detail(tmp_path, monkeypatch):
+    """The first hold reads the cached detail of the second rule. Then the source gives that revision without its body."""
+    world = World(tmp_path, monkeypatch, {"하나": {1: dict(a=A, b=rev(day=1))}, "둘": {1: dict(a=A, b=rev(day=1, body=False))}, "기준": {1: dict(a=PAST, b=rev(day=1))}})
+    world.publish_first_day()
+    world.run()
+    world.day = 1
+    serial = world.serials["둘", "b"]
+    cache.put_detail(serial, world.source(serial).replace(b"</AdmRulService>", "<조문내용>본문</조문내용></AdmRulService>".encode()))
+    before = git(world.repo, "rev-parse", "HEAD"), contents(cache.CACHE_DIR)
+    with pytest.raises(RebuildRequired, match="body regression"):
+        world.run()
+    assert (git(world.repo, "rev-parse", "HEAD"), contents(cache.CACHE_DIR)) == before
+
+
+def test_a_listed_revision_without_a_detail_is_not_withdrawn(tmp_path, monkeypatch):
+    """The source changed the issue date of a held revision. Its detail fails after the revision left the date window."""
+    world = World(tmp_path, monkeypatch, {"규정": {
+        1: dict(a=A, b=rev(day=1)), 20: dict(a=PAST, b=rev(day=2, state="lost"), c=rev(day=20)),
+        21: dict(a=PAST, b=rev(day=2, state="past"), c=rev(day=20))}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    world.day, before = 20, (git(world.repo, "rev-parse", "HEAD"), contents(cache.CACHE_DIR))
+    with pytest.raises(NoResultError, match="Missing live details still listed"):
+        world.run()
+    assert (git(world.repo, "rev-parse", "HEAD"), contents(cache.CACHE_DIR)) == before
+    world.day = 21
+    assert [serial for _, serial, _ in world.run()] == [world.serials["규정", "b"], world.serials["규정", "c"]]
+
+
+def test_a_hold_does_not_hide_an_absent_rule_from_the_limit(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, {"하나": {1: dict(a=PAST, b=rev(day=1, wrong="detail:둘"))}, "둘": {1: dict(a=PAST)}, "기준": {}})
+    world.publish_first_day()
+    world.run()
+    world.day = 1
+    monkeypatch.setattr(snapshot, "ABSENT_RULE_LIMIT", 1)
+    with pytest.raises(RuntimeError, match="Too many administrative rules left the current list: count=1 limit=1"):
+        world.run()
 
 
 @pytest.mark.parametrize("key, item", [("b", rev(day=1, effective=9, state="past")), ("r", repealed(1))], ids=["revision", "repeal"])

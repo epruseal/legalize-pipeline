@@ -165,6 +165,8 @@ def _find_held(run: source_run.SourceRun, published: Container[str], listed: set
                 try:
                     present = metadata_from_raw(get_admrule_detail(serial, refresh=True))["발령일자"]
                 except NoResultError:
+                    if listed_history({serial}, {None}):  # The source can also have changed the issue date.
+                        raise NoResultError(f"Missing live details still listed: {[serial]}", {serial: {issued}})
                     logger.warning("The source withdrew the held admrule revision %s", serial)
                     continue
                 if (changed := _source_date({"발령일자": present}, "발령일자")) and changed != issued:
@@ -341,8 +343,7 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         _require_published_details(cache, revision_evidence(publication_state(repo)))
     if run is not None:
         run.rows = entries + current
-        if run.unclear:
-            run.restore_held(repo)
+        run.restore_held(repo)
     while full_run:
         try:
             selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
@@ -350,13 +351,14 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
             if run is not None:
                 import_serials = [serial for serial in current_serials if serial not in run.held_serials]
                 attachment_failures = _decide(run, repo, import_serials, selection, unpublished, attachment_preparation)
-            break
+            if run is None or not run.restore_held(repo):
+                break
         except Hold as exc:
             if run is None:
                 raise
-            # Decide about all rules again without this one. This asks the source only what no earlier step asked.
             run.hold(exc, repo)
-            run.forget_decisions()
+        # Decide about all rules again without the held ones. This asks the source only what no earlier step asked.
+        run.forget_decisions()
     if run is None and attachment_preparation is not None:
         # A published past revision is not rendered again.
         selected = [serial for serial in import_serials if unpublished is None or serial in unpublished]

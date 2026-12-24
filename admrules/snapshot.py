@@ -45,6 +45,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     observed_on = datetime.now(ZoneInfo("Asia/Seoul")).date()
     previous = load_current_snapshot()
     run = active.get()
+    current_ids = {entry.get("행정규칙ID") for entry in entries if entry.get("현행연혁구분") == "현행"}
     if run:
         # A held rule keeps its document. No step below may use an answer about it (#190).
         entries = [entry for entry in entries if not run.is_held(entry)]
@@ -66,6 +67,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             raise RuntimeError(f"Invalid or duplicate current rule identity: {identity}")
         candidates[serial] = entry
 
+    listed_repeal_ids = {entry.get("행정규칙ID") for entry in chain(entries, history_entries or ()) if _listed_repeal(entry)}
     for identity, candidates in grouped.items():
         seen.add(identity)
         if len(candidates) > 1:
@@ -97,18 +99,21 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             raise SourceChanged(f"Missing current admrule detail: {identity}/{serial}")
         metadata = detail.metadata
         # A daily update needs the present issue date for the order of the repeals below. The cached one can be old.
+        # Without the same date in the list and in the detail, that order is unknown.
         if (admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial
                 or run and entry.get("발령일자") and _source_date(entry, "발령일자") != _source_date(metadata, "발령일자")):
             raw = get_admrule_detail(serial, refresh=True)
             metadata = metadata_from_raw(raw)
             if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
                 raise Hold(f"Current admrule identity mismatch: {identity}/{serial}", {identity, admrule_identity(metadata)}, {serial})
+            if run and identity in listed_repeal_ids and entry.get("발령일자") and _source_date(entry, "발령일자") != _source_date(metadata, "발령일자"):
+                raise Hold(f"Current admrule issue date changed: {identity}/{serial}", {identity}, {serial})
         # For a joint rule, the list has the numbers of all ministries and the detail has only the first.
         if (any(entry.get(key) and str(entry[key]).strip() != metadata[key].strip() for key in ("행정규칙명", "발령일자", "시행일자"))
                 or entry.get("발령번호") and _first_number(entry["발령번호"]) != _first_number(metadata["발령번호"])):
             changed_metadata.add(identity)
         rules[identity] = serial
-        selected_dates[identity] = (run and _source_date(entry, "발령일자")) or _source_date(metadata, "발령일자")
+        selected_dates[identity] = _source_date(metadata, "발령일자")
 
     # Review newer revisions even when the current list already contains this ID.
     later = {}
@@ -131,12 +136,12 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     documents, unlisted = {}, {}
     if repo is not None:
         for identity, path, metadata in _current_documents(repo):
+            if identity not in current_ids:
+                unlisted[identity] = metadata
             if run and identity in run.held_ids:
                 continue
             documents[identity] = (path, metadata)
             consider_later(identity, metadata)
-            if identity not in seen:
-                unlisted[identity] = metadata
 
     # A missing search row is not proof of repeal. Recheck candidate details.
     latest = {}
