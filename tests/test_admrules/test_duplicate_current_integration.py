@@ -197,6 +197,7 @@ def test_unresolved_duplicates_preserve_snapshot_and_tree(tmp_path, monkeypatch,
     else:
         monkeypatch.setattr(sys, "argv", ["admrules.update", "--repo", str(repo), "--workers", "1", "--commit"])
         run = update.main
+        message += "|Empty current admrule selection"  # The update holds the only rule, and then nothing is left (#190).
     with pytest.raises(error, match=message):
         run()
     assert path.read_bytes() == before

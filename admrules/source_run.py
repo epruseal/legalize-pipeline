@@ -21,8 +21,9 @@ from core.attachments import effective_rendering
 from core.publication import document_fields, revision_evidence
 
 from . import cache
+from .api_client import Hold
 from .config import CONTENT_SOURCES, VALID_ADMRULE_TYPES
-from .converter import get_admrule_path, has_current_content, is_repeal_revision, xml_to_markdown
+from .converter import admrule_identity, get_admrule_path, has_current_content, is_repeal_revision, xml_to_markdown
 from .detail_xml import parse_detail
 from .publication import identity as branch_identity
 from .snapshot import RebuildRequired
@@ -31,6 +32,7 @@ active: ContextVar['SourceRun | None'] = ContextVar('admrule_update', default=No
 # False only while a full fetch skips the daily limit at the request of the caller.
 check_daily_limit: ContextVar[bool] = ContextVar('admrule_check_daily_limit', default=True)
 _budget_lock = Lock()
+HELD_RULE_LIMIT = 10  # With more held rules, the source or this pipeline is wrong about more than single rules (#190).
 KEPT_UNPUBLISHED = 3  # The folders of unpublished collections, with the one of this collection (#200).
 
 
@@ -195,6 +197,7 @@ class SourceRun:
 
         # Serials with a reissued rule ID (#116). Keep only this summary, not the publication state.
         self.reissued = {} if repo is None else find_reissued(repo, state, revision_evidence(state))
+        self.collections = 0  # The update counts each collection of the source.
         self.restart()
 
     def restart(self) -> None:
@@ -203,17 +206,24 @@ class SourceRun:
         for directory in sorted(unpublished.glob('*'), key=lambda path: path.stat().st_mtime_ns)[:1 - KEPT_UNPUBLISHED]:
             shutil.rmtree(directory, ignore_errors=True)
         self.directory = unpublished / uuid4().hex
-        self.snapshot = None
         self.observed = {}
-        self.decisions = {}
         self.missing = set()
+        self.details = {}  # The Detail of each serial that this collection has read. See remember().
+        self.holds = []  # See hold().
+        self.waiting = []  # The items of the last selection with a revision that no list has now.
+        self.listed = []  # The serials of the lists.
+        self.forget_decisions()
+
+    def forget_decisions(self) -> None:
+        """Decide again about each rule, for example after a hold. The responses stay."""
+        self.snapshot = None  # The next selection must read the snapshot of the previous update, not this one.
+        self.decisions = {}
         self.removals = []  # The documents of the rules that left the current selection.
         self.leaving = set()
         # The selected revisions that this run corrects: the rule ID by serial, and the originals by key.
         # A reissued serial has None until capture() sets the source ID.
         self.targets = {}
         self.originals = {}
-        self.details = {}  # The Detail of each serial that this collection has read. See remember().
         self.kept = {}  # The path and blob ID of each selected document that is already right, by key.
         self.reregistered = {}  # The originals of the same issue, by smaller serial. See find_reregistered().
 
@@ -274,6 +284,84 @@ class SourceRun:
         atomic_write_bytes(self.directory / f'{serial}.xml', raw)
         self.observed[serial] = (digest(raw), datetime.now(timezone.utc).isoformat())
         self.details.pop(serial, None)
+
+    @property
+    def held_ids(self) -> set[str]:
+        return {identity for item in self.holds for identity in item["ids"]}
+
+    def is_held(self, entry: dict) -> bool:
+        """Tell whether a list row or a detail is about a held rule."""
+        return admrule_identity(entry) in self.held_ids or any(entry.get('행정규칙일련번호') in item['serials'] for item in self.holds)
+
+    def hold(self, exc: Hold, repo: Path) -> None:
+        """Put the rules of ``exc`` back to their published documents, or stop the update (#190).
+
+        Each answer must be valid by itself, and the cached detail must still give the published document.
+        """
+        from core.publication import publication_state
+        from .import_admrules import _current_documents
+
+        if exc.retry and self.collections == 1:
+            raise exc  # The lists and the details can come from two versions of the source. Collect them again.
+        state = publication_state(repo)
+        evidence = revision_evidence(state)
+        documents = [(identity, path, fields, str(fields.get('행정규칙일련번호') or '')) for identity, path, fields in _current_documents(repo)]
+        serials = set(exc.serials)
+        identities = set(exc.identities) | {identity for identity, _, _, serial in documents if serial in serials}
+        if exc.identities <= self.held_ids:
+            raise RebuildRequired(f'The update cannot hold a rule: {exc}') from exc
+        for item in [item for item in self.holds if item['ids'] & identities or item['serials'] & serials]:
+            self.holds.remove(item)  # One hold for all IDs of one rule.
+            identities |= item['ids']
+            serials |= item['serials']
+        documents = [document for document in documents if document[0] in identities]
+        serials |= {serial for *_, serial in documents}  # The source can give them the ID of another rule now.
+        for serial in exc.serials:
+            raw = cache.get_validated_detail(serial)
+            metadata = checked_metadata(raw) if raw is not None else {}
+            if not metadata.get('행정규칙ID'):
+                raise RebuildRequired(f'Invalid source detail: {serial}') from exc
+            if not is_repeal_revision(metadata) and not has_current_content(raw) and any(
+                    fields.get('본문출처') in CONTENT_SOURCES for _, _, fields, _ in documents):
+                raise RebuildRequired(f"Current admrule body regression: {metadata['행정규칙ID']}/{serial}") from exc
+        waiting = {serial: detail.metadata['발령일자'] for serial in {*self.listed, *serials} if serial not in evidence
+                   and (detail := self.detail(serial)) and (serial in serials or detail.metadata['행정규칙ID'] in identities)}
+        serials |= waiting.keys()
+        for serial in [serial for serial in self.observed
+                       if serial in serials or self.detail(serial).metadata['행정규칙ID'] in identities]:
+            del self.observed[serial]
+            self.details.pop(serial, None)
+            response, kept = self.directory / f'{serial}.xml', self.directory / f'{serial}.held.xml'
+            if not kept.exists():  # An earlier hold in this run can have put the accepted detail in the response file.
+                response.rename(kept)
+        for identity, path, _, serial in documents:
+            accepted = cache.CACHE_DIR / 'accepted' / f'{serial}.xml'
+            blob = state.paths[path.encode()]
+            if ((detail := self.detail(serial)) is None or detail.blob != blob) and accepted.exists():
+                self.details.pop(serial, None)
+                self.capture(serial, accepted.read_bytes())  # A full fetch replaced the detail. The publication restores it.
+                detail = self.detail(serial)
+            if detail is None or detail.blob != blob:
+                raise RebuildRequired(f'Cannot hold admrule {identity}/{serial}: no cached detail gives its document') from exc
+        self.holds.append(dict(ids=identities, serials=serials, reason=str(exc), waiting=waiting,
+                               rules={identity: serial for identity, _, _, serial in documents},
+                               bodies={identity for identity, _, fields, _ in documents if fields.get('본문출처') in CONTENT_SOURCES},
+                               name=next((fields['행정규칙명'] for _, _, fields, _ in documents), '')))
+        if len(self.holds) > HELD_RULE_LIMIT:
+            raise RebuildRequired(f'Too many held administrative rules: count={len(self.holds)} limit={HELD_RULE_LIMIT}') from exc
+
+    def held_state(self, previous: list[dict], observed_on: str) -> tuple[dict, set, list[dict]]:
+        """Return the selection and the bodies of the held rules, and their record for the next update."""
+        rules, bodies, record = {}, set(), []
+        for item in self.holds:
+            rules.update(item['rules'])
+            bodies |= item['bodies']
+            before = [old for old in previous if item['ids'] & set(old['ids'])]
+            record.append(dict(ids=sorted(item['ids']), rules=item['rules'], name=item['name'], reason=item['reason'],
+                               unpublished={**{serial: issued for old in self.waiting if old in before for serial, issued in old['unpublished'].items()},
+                                            **item['waiting']},
+                               since=min([old['since'] for old in before], default=observed_on)))
+        return rules, bodies, record + [old for old in self.waiting if not self.held_ids & set(old['ids'])]
 
     def verify_target(self, serial: str) -> None:
         """Reject a response that cannot correct a current document."""
@@ -362,7 +450,8 @@ class SourceRun:
                 entries = next(iter(published.values()), set())
                 content = self.detail(serial).render()
                 if edition(content) is None or {edition(read_blob(repo, oid)) for _, oid in entries} != {edition(content)}:
-                    raise RebuildRequired(f"Administrative rule rebuild required: published serial identity changed: {identity}/{serial}")
+                    raise Hold(f"published serial identity changed: {identity}/{serial}", {identity, *(key[0] for key in published)},
+                               {serial}, retry=False)
             self.originals[identity, serial] = frozenset(entries)
             self.targets[serial] = identity
             logging.getLogger(__name__).warning("Correct the current document of admrule %s/%s from the source", identity, serial)
@@ -431,7 +520,7 @@ class SourceRun:
         """Restore active files on a write error or a rejected publication. Keep the folder only for the receipts."""
         backups = {}
         branch = branch_identity(repo)
-        if self.targets:
+        if self.targets or self.holds:
             # Move it before the publication, so that a process that stops after the commits keeps their receipts.
             self._move(self._unpublished().parent)
         try:
@@ -457,19 +546,20 @@ class SourceRun:
                     backup.replace(target)
                 else:
                     target.unlink(missing_ok=True)
-            if self.targets:
+            if self.targets or self.holds:
                 # The receipts stay if the branch can have their commits (CheckoutIncomplete), or if Git cannot tell.
                 # Compare the name of the branch too. Another branch can still have the old commit.
                 with suppress(Exception):
                     if branch_identity(repo) == branch:
                         self._move(self._unpublished())
             raise
-        if self.targets:
+        if self.targets or self.holds:
             receipts = {f'{serial}.{kind}' for serial in self.targets for kind in ('xml', 'md', 'json')}
             for path in self.directory.iterdir():
-                if path.name not in receipts:
+                if path.name not in receipts and not path.name.endswith('.held.xml'):
                     path.unlink()  # The active cache has it now.
         shutil.rmtree(self._unpublished(), ignore_errors=True)
+        shutil.rmtree(cache.CACHE_DIR / 'accepted', ignore_errors=True)  # The active cache agrees with the documents again.
 
 
 def read_detail(serial: str) -> Detail | None:

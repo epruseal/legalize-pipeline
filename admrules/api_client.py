@@ -41,6 +41,18 @@ class NoResultError(SourceChanged):
         self.serials = serials or {}
 
 
+class Hold(SourceChanged):
+    """Valid answers of the source do not agree about one rule (#190).
+
+    A daily update holds the rule and publishes the others. Each other command stops, as with each SourceChanged.
+    ``serials`` names the revisions of the answers. With ``retry``, the update first collects the source again.
+    """
+
+    def __init__(self, message: str, identities, serials, *, retry: bool = True):
+        super().__init__(message)
+        self.identities, self.serials, self.retry = frozenset(identities), frozenset(serials), retry
+
+
 class UpstreamXMLFailure(RuntimeError):
     """The detail service returned the same XML error page on the first two attempts."""
 
@@ -220,6 +232,7 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
     if run:
         run.capture(serial_no, raw)
     else:
+        cache.keep_accepted(serial_no, raw)
         cache.put_detail(serial_no, raw)
     return raw
 

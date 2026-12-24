@@ -193,7 +193,8 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
     monkeypatch.setattr(update, "listed_history", lambda serials, issued: [])
 
     if expected is None:
-        with pytest.raises(RuntimeError, match="Current admrule revision conflict"):
+        # The update holds a rule without a decision (#190). It stops because the selection has no other rule.
+        with pytest.raises(RuntimeError, match="Current admrule revision conflict|Empty current admrule selection"):
             update.run(repo=repo, workers=1, commit=True)
         assert manifest.read_bytes() == before_manifest
         assert path.read_bytes() == before

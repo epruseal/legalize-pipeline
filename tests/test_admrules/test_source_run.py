@@ -336,7 +336,7 @@ def test_failed_retry_keeps_the_branch_the_cache_and_the_snapshot(conflict, monk
     head = git(case.repo, 'rev-parse', 'HEAD')
     before = cache.get_detail('1')
     monkeypatch.setattr(update, 'fetch_all_current', lambda **kwargs: [source_row('1', 행정규칙ID='999')])
-    with pytest.raises(api_client.SourceChanged, match='identity mismatch'):
+    with pytest.raises(RebuildRequired, match='Cannot hold admrule 123/1'):  # The cache does not have the detail of the document.
         update.run(repo=case.repo, commit=True)
     assert case.calls == ['1', '1']
     assert git(case.repo, 'rev-parse', 'HEAD') == head
@@ -399,7 +399,7 @@ def test_folders_of_a_retry_and_of_a_failed_removal_are_removed_later(conflict, 
     with monkeypatch.context() as patch:
         patch.setattr(update, 'fetch_all_current', lambda **kwargs: [source_row('1', 행정규칙ID='999')])
         for _ in range(2):
-            with pytest.raises(api_client.SourceChanged, match='identity mismatch'):
+            with pytest.raises(RebuildRequired, match='Cannot hold admrule 123/1'):
                 update.run(repo=conflict.repo, commit=True)
     assert len(conflict.calls) == 4 and len(list(unpublished.iterdir())) == 3
     oldest = min(unpublished.iterdir(), key=lambda path: path.stat().st_mtime_ns)

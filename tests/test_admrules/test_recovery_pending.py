@@ -10,12 +10,13 @@ from core import recovery
 from tests.test_admrules.test_snapshot import detail, init_repo
 
 
-def test_pending_update_cli_is_nonzero(tmp_path, monkeypatch):
+@pytest.mark.parametrize("key", ["recovery_pending", "held"])
+def test_pending_update_cli_is_nonzero(tmp_path, monkeypatch, key):
     import sys
 
-    monkeypatch.setattr(update, "run", lambda **kwargs: {"errors": 0, "recovery_pending": 1})
+    monkeypatch.setattr(update, "run", lambda **kwargs: {"errors": 0, key: 1})
     monkeypatch.setattr(sys, "argv", ["admrules.update", "--repo", str(tmp_path)])
-    with pytest.raises(SystemExit, match="recovery_pending"):
+    with pytest.raises(SystemExit, match=key):
         update.main()
 
 

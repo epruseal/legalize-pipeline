@@ -15,10 +15,11 @@ from core.github_actions import report_partial_fetch
 from core.recovery import pending
 
 from . import absent_published_details, source_run
+from .api_client import Hold
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
 from .fetch_cache import fetch_all_current, fetch_details, listed_history, recover_details, retry_source_change
 from .import_admrules import import_from_cache, verify_history
-from .snapshot import RebuildRequired, commit_current_tree, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
+from .snapshot import RebuildRequired, check_publishable, commit_current_tree, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +139,41 @@ def _not_current(identity: str, fields: dict, rules: dict) -> str:
             return "non-current"
         if live != identity and live in rules and status == ("Y" if rules[live] == serial else "N"):
             return f"moved to ID {live}"
-    raise RebuildRequired(f"Administrative rule rebuild required: current identity set differs: {identity}")
+    raise Hold(f"current identity set differs: {identity}/{serial}", {identity, live}, {serial}, retry=False)
+
+
+def _find_held(run: source_run.SourceRun, listed: set[str]) -> list[dict]:
+    """Find the revisions that a hold kept unpublished, also after they left the date window (#190).
+
+    Return their list rows. ``run.waiting`` gets the records of those that no list has but
+    that still have a detail. The source can change an issue date, so read the detail before the search ends.
+    """
+    from .api_client import NoResultError, get_admrule_detail
+    from .import_admrules import metadata_from_raw
+    from .snapshot import _source_date, load_current_snapshot
+
+    rows = []
+    for item in (load_current_snapshot() or {}).get("held", []):
+        missing = {}
+        for serial, stored in item["unpublished"].items():
+            if serial in listed:
+                continue
+            issued = _source_date({"발령일자": stored}, "발령일자")
+            found = listed_history({serial}, {issued}) if issued else []
+            if not found:
+                try:
+                    present = metadata_from_raw(get_admrule_detail(serial, refresh=True))["발령일자"]
+                except NoResultError:
+                    logger.warning("The source withdrew the held admrule revision %s", serial)
+                    continue
+                if (changed := _source_date({"발령일자": present}, "발령일자")) and changed != issued:
+                    found = listed_history({serial}, {changed})
+                if not found:
+                    missing[serial] = present
+            rows += found
+        if missing:
+            run.waiting.append({**item, "unpublished": missing})
+    return rows
 
 
 def _require_clean_worktree(repo: Path) -> None:
@@ -249,12 +284,30 @@ def run(
         source_run.active.reset(token)
 
 
+def _decide(run: source_run.SourceRun, repo: Path, serials: list[str], selection: dict, unpublished: set[str],
+            attachment_preparation):
+    """Decide what the run changes for each rule, and return the attachment failures. A ``Hold`` names a rule without a decision."""
+    run.find_reregistered(repo, [*serials, *selection["rules"].values()])
+    check_publishable(repo, selection["rules"], serials, datetime.fromisoformat(selection["observed_on"]).date())
+    run.removals, run.leaving = _confirm_leaving(repo, selection["rules"], serials, selection["observed_on"])
+    failures = None
+    if attachment_preparation is not None:
+        # A published past revision is not rendered again.
+        selected = [serial for serial in serials if serial in unpublished]
+        failures = prepare_attachments(ATTACHMENT_CORPUS, list(dict.fromkeys([*selected, *selection["rules"].values()])),
+                                       attachment_preparation)
+        run.forget_rendering()
+    run.select_corrections(repo, selection)
+    return failures
+
+
 @retry_source_change
 def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparation, compiler_manifest, initial, first_handoff, *,
              _recheck=None):
     run = source_run.active.get()
     if run is not None:
         run.restart()  # A retry must not mix the responses of two source versions.
+        run.collections += 1
     date_range = _date_range(days)
     logger.info("searching administrative rules in date range %s", date_range)
     entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit, date_range=date_range)
@@ -265,6 +318,9 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
     if gone := _recheck.keys() - set(current_serials):
         # A revision without a detail left the lists of this run. The history list can still have it.
         entries = entries + listed_history(gone, set().union(*(_recheck[serial] for serial in gone)))
+        current_serials = _current_serials(entries + current, limit)
+    if run is not None:
+        entries = entries + _find_held(run, set(current_serials))
         current_serials = _current_serials(entries + current, limit)
     unpublished = None
     if full_run and commit:
@@ -283,21 +339,33 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         from core.publication import publication_state, revision_evidence
         from . import cache
         _require_published_details(cache, revision_evidence(publication_state(repo)))
-    if full_run:
-        selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
-                                           read_history=listed_history)
-    if attachment_preparation is not None:
+    if run is not None:
+        run.listed = import_serials
+    while full_run:
+        try:
+            selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
+                                               read_history=listed_history)
+            if run is not None:
+                import_serials = [serial for serial in run.listed if not run.holds or not run.is_held(
+                    detail.metadata if (detail := run.detail(serial)) else {"행정규칙일련번호": serial})]
+                attachment_failures = _decide(run, repo, import_serials, selection, unpublished, attachment_preparation)
+            break
+        except Hold as exc:
+            if run is None:
+                raise
+            # Decide about all rules again without this one. This asks the source only what no earlier step asked.
+            run.hold(exc, repo)
+            run.forget_decisions()
+    if run is None and attachment_preparation is not None:
         # A published past revision is not rendered again.
         selected = [serial for serial in import_serials if unpublished is None or serial in unpublished]
         selected = list(dict.fromkeys(selected + (list(selection["rules"].values()) if full_run else [])))
         attachment_failures = prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
-        if run is not None:
-            run.forget_rendering()
-    if full_run and commit:
-        run.find_reregistered(repo, [*import_serials, *selection["rules"].values()])
-        run.removals, run.leaving = _confirm_leaving(repo, selection["rules"], import_serials, selection["observed_on"])
+    if run is not None:
+        for item in selection.get("held", []):
+            logger.warning("Hold admrule id=%s serial=%s (%s) since=%s unpublished=%s: %s", ",".join(item["ids"]),
+                           ",".join(item["rules"].values()), item["name"], item["since"], ",".join(item["unpublished"]), item["reason"])
         run.log_revised_history(repo, selection["rules"])
-        run.select_corrections(repo, selection)
         run.decide(repo, selection["rules"])
         import_stats = _publish_incremental(repo, import_serials, selection, expected=initial,
                                             compiler_mode=compiler_manifest is not None, first_handoff=first_handoff)
@@ -313,6 +381,8 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         "fetch_errors": fetch_errors,
         **import_stats,
     }
+    if full_run and (held := len(selection.get("held", []))):
+        stats["held"] = held
     recovery_count = len(pending(repo))
     if recovery_count:
         stats["recovery_pending"] = recovery_count
@@ -358,7 +428,7 @@ def main() -> None:
     except RebuildRequired as exc:
         raise SystemExit(str(exc)) from exc
     report_partial_fetch("Administrative rules", stats)
-    if stats.get("errors") or stats.get("recovery_pending"):
+    if stats.get("errors") or stats.get("recovery_pending") or stats.get("held"):
         raise SystemExit(f"Administrative rule update incomplete: {stats}")
 
 
