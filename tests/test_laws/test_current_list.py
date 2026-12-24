@@ -607,3 +607,30 @@ def test_list_of_many_pages(upstream, monkeypatch, fault):
     else:
         with pytest.raises(current_list.CurrentListError):
             current_list.fetch_current_laws()
+
+
+def test_published_document_without_the_text_in_force_stays(repo, upstream, monkeypatch):
+    """A document from before #235 does not change. Only a new version shows the text in force."""
+    note = "[부칙 단서에 따라 2029.12.31까지는 아래의 내용으로 시행됨. < 아 래 > 제1조 지금 글]"
+
+    def with_note(mst):
+        tree = ET.fromstring(upstream.detail(mst))
+        ET.SubElement(tree.find(".//조문단위"), "조문참고자료").text = note
+        return ET.tostring(tree, encoding="utf-8")
+
+    upstream.add("100", RECENT, current=True)
+    upstream.answers["100"] = with_note("100")
+    with monkeypatch.context() as before:
+        before.setattr(converter, "_text_in_force", lambda article: "", raising=False)
+        publish(repo, upstream, "100")
+    document = repo / "kr/민법/법률.md"
+    old = document.read_text(encoding="utf-8")
+    assert note not in old
+
+    assert run() == 0
+    assert commits(repo) == ["100"] and document.read_text(encoding="utf-8") == old
+
+    upstream.add("200", (date.today() - timedelta(days=1)).strftime("%Y%m%d"), current=True)
+    upstream.answers["200"] = with_note("200")
+    assert run() == 1
+    assert commits(repo) == ["100", "200"] and document.read_text(encoding="utf-8").count(note) == 1
