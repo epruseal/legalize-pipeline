@@ -3,6 +3,7 @@
 import argparse
 import logging
 import subprocess
+from collections.abc import Container
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -142,21 +143,21 @@ def _not_current(identity: str, fields: dict, rules: dict) -> str:
     raise Hold(f"current identity set differs: {identity}/{serial}", {identity, live}, {serial}, retry=False)
 
 
-def _find_held(run: source_run.SourceRun, listed: set[str]) -> list[dict]:
+def _find_held(run: source_run.SourceRun, published: Container[str], listed: set[str]) -> list[dict]:
     """Find the revisions that a hold kept unpublished, also after they left the date window (#190).
 
-    Return their list rows. ``run.waiting`` gets the records of those that no list has but
-    that still have a detail. The source can change an issue date, so read the detail before the search ends.
+    Return their list rows. A rule stays held while no list has such a revision but the source still has its detail.
+    The source can change an issue date, so read the detail before the search ends.
     """
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import metadata_from_raw
     from .snapshot import _source_date, load_current_snapshot
 
     rows = []
-    for item in (load_current_snapshot() or {}).get("held", []):
-        missing = {}
+    previous = load_current_snapshot() or {}
+    for item in [*previous.get("held", []), *previous.get("released", [])]:
         for serial, stored in item["unpublished"].items():
-            if serial in listed:
+            if serial in listed or serial in published:
                 continue
             issued = _source_date({"발령일자": stored}, "발령일자")
             found = listed_history({serial}, {issued}) if issued else []
@@ -169,10 +170,8 @@ def _find_held(run: source_run.SourceRun, listed: set[str]) -> list[dict]:
                 if (changed := _source_date({"발령일자": present}, "발령일자")) and changed != issued:
                     found = listed_history({serial}, {changed})
                 if not found:
-                    missing[serial] = present
+                    run.unclear.append((item["ids"], [serial], f"no list has the unpublished revision {serial}"))
             rows += found
-        if missing:
-            run.waiting.append({**item, "unpublished": missing})
     return rows
 
 
@@ -320,7 +319,8 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         entries = entries + listed_history(gone, set().union(*(_recheck[serial] for serial in gone)))
         current_serials = _current_serials(entries + current, limit)
     if run is not None:
-        entries = entries + _find_held(run, set(current_serials))
+        from core.publication import publication_state, revision_evidence
+        entries = entries + _find_held(run, revision_evidence(publication_state(repo)), set(current_serials))
         current_serials = _current_serials(entries + current, limit)
     unpublished = None
     if full_run and commit:
@@ -340,14 +340,15 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         from . import cache
         _require_published_details(cache, revision_evidence(publication_state(repo)))
     if run is not None:
-        run.listed = import_serials
+        run.rows = entries + current
+        if run.unclear:
+            run.restore_held(repo)
     while full_run:
         try:
             selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
                                                read_history=listed_history)
             if run is not None:
-                import_serials = [serial for serial in run.listed if not run.holds or not run.is_held(
-                    detail.metadata if (detail := run.detail(serial)) else {"행정규칙일련번호": serial})]
+                import_serials = [serial for serial in current_serials if serial not in run.held_serials]
                 attachment_failures = _decide(run, repo, import_serials, selection, unpublished, attachment_preparation)
             break
         except Hold as exc:

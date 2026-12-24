@@ -209,9 +209,11 @@ class SourceRun:
         self.observed = {}
         self.missing = set()
         self.details = {}  # The Detail of each serial that this collection has read. See remember().
-        self.holds = []  # See hold().
-        self.waiting = []  # The items of the last selection with a revision that no list has now.
-        self.listed = []  # The serials of the lists.
+        self.rows = []  # The rows of the lists.
+        self.unclear = []  # The rules without a decision: their IDs, the serials of the answers, and the reason.
+        self.holds = []  # The rules that restore_held() puts back, with one item for all connected IDs.
+        self.answers = {}  # The Detail of each answer of the source, by serial. See restore_held().
+        self.dropped = set()  # The serials of the answers about held rules. They do not reach the cache.
         self.forget_decisions()
 
     def forget_decisions(self) -> None:
@@ -287,81 +289,112 @@ class SourceRun:
 
     @property
     def held_ids(self) -> set[str]:
-        return {identity for item in self.holds for identity in item["ids"]}
+        return {identity for item in self.holds for identity in item['ids']}
+
+    @property
+    def held_serials(self) -> set[str]:
+        return {serial for item in self.holds for serial in item['serials']}
 
     def is_held(self, entry: dict) -> bool:
-        """Tell whether a list row or a detail is about a held rule."""
-        return admrule_identity(entry) in self.held_ids or any(entry.get('행정규칙일련번호') in item['serials'] for item in self.holds)
+        """Tell whether a list row is about a held rule."""
+        return bool(self.holds) and (admrule_identity(entry) in self.held_ids or entry.get('행정규칙일련번호') in self.held_serials)
 
     def hold(self, exc: Hold, repo: Path) -> None:
-        """Put the rules of ``exc`` back to their published documents, or stop the update (#190).
-
-        Each answer must be valid by itself, and the cached detail must still give the published document.
-        """
-        from core.publication import publication_state
-        from .import_admrules import _current_documents
-
+        """Hold the rules of ``exc``, or stop the update."""
         if exc.retry and self.collections == 1:
             raise exc  # The lists and the details can come from two versions of the source. Collect them again.
+        before = self.held_ids, self.held_serials
+        self.unclear.append((exc.identities, exc.serials, str(exc)))
+        self.restore_held(repo, exc)
+        if before == (self.held_ids, self.held_serials):
+            raise RebuildRequired(f'The update cannot hold a rule: {exc}') from exc
+
+    def restore_held(self, repo: Path, cause: Hold | None = None) -> None:
+        """Put each unclear rule back to its published document, or stop the update (#190).
+
+        A hold has all rule IDs and serials that the lists, the details and the documents connect. Each answer about
+        them must be valid by itself, and a cached detail must still give each published document.
+        """
+        from core.publication import publication_state, read_blob
+        from .import_admrules import _current_documents
+
         state = publication_state(repo)
         evidence = revision_evidence(state)
         documents = [(identity, path, fields, str(fields.get('행정규칙일련번호') or '')) for identity, path, fields in _current_documents(repo)]
-        serials = set(exc.serials)
-        identities = set(exc.identities) | {identity for identity, _, _, serial in documents if serial in serials}
-        if exc.identities <= self.held_ids:
-            raise RebuildRequired(f'The update cannot hold a rule: {exc}') from exc
-        for item in [item for item in self.holds if item['ids'] & identities or item['serials'] & serials]:
-            self.holds.remove(item)  # One hold for all IDs of one rule.
-            identities |= item['ids']
-            serials |= item['serials']
-        documents = [document for document in documents if document[0] in identities]
-        serials |= {serial for *_, serial in documents}  # The source can give them the ID of another rule now.
-        for serial in exc.serials:
-            raw = cache.get_validated_detail(serial)
-            metadata = checked_metadata(raw) if raw is not None else {}
-            if not metadata.get('행정규칙ID'):
-                raise RebuildRequired(f'Invalid source detail: {serial}') from exc
-            if not is_repeal_revision(metadata) and not has_current_content(raw) and any(
-                    fields.get('본문출처') in CONTENT_SOURCES for _, _, fields, _ in documents):
-                raise RebuildRequired(f"Current admrule body regression: {metadata['행정규칙ID']}/{serial}") from exc
-        waiting = {serial: detail.metadata['발령일자'] for serial in {*self.listed, *serials} if serial not in evidence
-                   and (detail := self.detail(serial)) and (serial in serials or detail.metadata['행정규칙ID'] in identities)}
-        serials |= waiting.keys()
-        for serial in [serial for serial in self.observed
-                       if serial in serials or self.detail(serial).metadata['행정규칙ID'] in identities]:
-            del self.observed[serial]
-            self.details.pop(serial, None)
-            response, kept = self.directory / f'{serial}.xml', self.directory / f'{serial}.held.xml'
-            if not kept.exists():  # An earlier hold in this run can have put the accepted detail in the response file.
-                response.rename(kept)
-        for identity, path, _, serial in documents:
-            accepted = cache.CACHE_DIR / 'accepted' / f'{serial}.xml'
-            blob = state.paths[path.encode()]
-            if ((detail := self.detail(serial)) is None or detail.blob != blob) and accepted.exists():
-                self.details.pop(serial, None)
-                self.capture(serial, accepted.read_bytes())  # A full fetch replaced the detail. The publication restores it.
-                detail = self.detail(serial)
-            if detail is None or detail.blob != blob:
-                raise RebuildRequired(f'Cannot hold admrule {identity}/{serial}: no cached detail gives its document') from exc
-        self.holds.append(dict(ids=identities, serials=serials, reason=str(exc), waiting=waiting,
-                               rules={identity: serial for identity, _, _, serial in documents},
-                               bodies={identity for identity, _, fields, _ in documents if fields.get('본문출처') in CONTENT_SOURCES},
-                               name=next((fields['행정규칙명'] for _, _, fields, _ in documents), '')))
-        if len(self.holds) > HELD_RULE_LIMIT:
-            raise RebuildRequired(f'Too many held administrative rules: count={len(self.holds)} limit={HELD_RULE_LIMIT}') from exc
+        # An answer is a detail of this run, or a cached detail of a revision that history does not have.
+        listed = {row['행정규칙일련번호'] for row in self.rows}
+        asked = {serial for _, serials, _ in self.unclear for serial in serials}
+        for serial in {*listed, *asked, *self.observed} - self.answers.keys():
+            if (serial in self.observed or serial in asked or serial not in evidence) and (detail := self.detail(serial)):
+                self.answers[serial] = detail
+        links = {}
+        pairs = [(admrule_identity(row), row['행정규칙일련번호']) for row in self.rows]
+        pairs += [(identity, serial) for identity, _, _, serial in documents if serial]
+        pairs += [(admrule_identity(detail.metadata), serial) for serial, detail in self.answers.items()]
+        for identity, serial in pairs:
+            links.setdefault(('id', identity), set()).add(('serial', serial))
+            links.setdefault(('serial', serial), set()).add(('id', identity))
+        self.holds, groups = [], []
+        for identities, serials, reason in self.unclear:
+            group, reasons = {*(('id', identity) for identity in identities), *(('serial', serial) for serial in serials)}, [reason]
+            todo = list(group)
+            while todo:
+                found = links.get(todo.pop(), set()) - group
+                group |= found
+                todo += found
+            for other in [other for other in groups if other[0] & group]:
+                groups.remove(other)
+                group |= other[0]
+                reasons = other[1] + reasons
+            groups.append((group, reasons))
+        if len(groups) > HELD_RULE_LIMIT:
+            raise RebuildRequired(f'Too many held administrative rules: count={len(groups)} limit={HELD_RULE_LIMIT}') from cause
+        for group, reasons in groups:
+            identities, serials = ({value for kind, value in group if kind == wanted} for wanted in ('id', 'serial'))
+            own = [document for document in documents if document[0] in identities]
+            bodies = {identity for identity, _, fields, _ in own if fields.get('본문출처') in CONTENT_SOURCES}
+            for serial in sorted(serials & self.answers.keys()):
+                metadata = self.answers[serial].metadata
+                if serial in self.observed and serial not in self.dropped:
+                    checked_metadata(self.read(serial))
+                    self.dropped.add(serial)
+                    del self.observed[serial]
+                    self.details.pop(serial, None)
+                    (self.directory / f'{serial}.xml').rename(self.directory / f'{serial}.held.xml')  # The evidence of the hold.
+                if not metadata['행정규칙ID']:
+                    raise RebuildRequired(f'Invalid source detail: {serial}') from cause
+                if not self.answers[serial].has_content and not is_repeal_revision(metadata) and (bodies or any(
+                        document_fields(read_blob(repo, blob), cached=False).get('본문출처') in CONTENT_SOURCES
+                        for identity in identities for _, blob in state.originals.get((identity, serial), ()))):
+                    raise RebuildRequired(f"Current admrule body regression: {metadata['행정규칙ID']}/{serial}") from cause
+            for identity, path, _, serial in own:
+                accepted = cache.CACHE_DIR / 'accepted' / f'{serial}.xml'
+                blob = state.paths[path.encode()]
+                if ((detail := self.detail(serial)) is None or detail.blob != blob) and accepted.exists():
+                    self.dropped.add(serial)  # From here, the detail in the run is not an answer of the source.
+                    self.details.pop(serial, None)
+                    self.capture(serial, accepted.read_bytes())  # A full fetch replaced the detail. The publication restores it.
+                    detail = self.detail(serial)
+                if detail is None or detail.blob != blob:
+                    raise RebuildRequired(f'Cannot hold admrule {identity}/{serial}: no cached detail gives its document') from cause
+            self.holds.append(dict(
+                ids=identities, serials=serials, reason='; '.join(dict.fromkeys(reasons)), bodies=bodies,
+                rules={identity: serial for identity, _, _, serial in own}, name=next((fields['행정규칙명'] for _, _, fields, _ in own), ''),
+                unpublished={serial: self.answers[serial].metadata['발령일자'] for serial in sorted(serials & self.answers.keys()) if serial not in evidence}))
 
-    def held_state(self, previous: list[dict], observed_on: str) -> tuple[dict, set, list[dict]]:
-        """Return the selection and the bodies of the held rules, and their record for the next update."""
-        rules, bodies, record = {}, set(), []
+    def held_state(self, previous: dict, observed_on: str) -> tuple[list[dict], list[dict]]:
+        """Return the records of the held rules, and of the revisions that this run releases.
+
+        A process that stops between the write of the snapshot and the commits loses neither.
+        """
+        held, before = [], previous.get('held', [])
         for item in self.holds:
-            rules.update(item['rules'])
-            bodies |= item['bodies']
-            before = [old for old in previous if item['ids'] & set(old['ids'])]
-            record.append(dict(ids=sorted(item['ids']), rules=item['rules'], name=item['name'], reason=item['reason'],
-                               unpublished={**{serial: issued for old in self.waiting if old in before for serial, issued in old['unpublished'].items()},
-                                            **item['waiting']},
-                               since=min([old['since'] for old in before], default=observed_on)))
-        return rules, bodies, record + [old for old in self.waiting if not self.held_ids & set(old['ids'])]
+            since = min([old['since'] for old in before if item['ids'] & set(old['ids'])], default=observed_on)
+            held.append(dict(ids=sorted(item['ids']), rules=item['rules'], name=item['name'], reason=item['reason'],
+                             unpublished=item['unpublished'], since=since))
+        released = [old | {'unpublished': rest} for old in before if (rest := {
+            serial: issued for serial, issued in old['unpublished'].items() if serial not in self.held_serials | self.missing})]
+        return held, released
 
     def verify_target(self, serial: str) -> None:
         """Reject a response that cannot correct a current document."""

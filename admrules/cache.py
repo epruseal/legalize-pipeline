@@ -65,10 +65,9 @@ def keep_accepted(serial_no: str, content: bytes) -> None:
 
     The first one since the last daily update is the one of the published document. That update removes the folder.
     """
-    path = _detail_path(str(serial_no))
-    accepted = CACHE_DIR / "accepted" / path.name
-    if not accepted.exists() and path.exists() and (previous := path.read_bytes()) != content:
-        accepted.parent.mkdir(exist_ok=True)
+    accepted = CACHE_DIR / "accepted" / _detail_path(str(serial_no)).name
+    if not accepted.exists() and (previous := get_detail(serial_no)) not in (None, content):
+        accepted.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_bytes(accepted, previous)
 
 

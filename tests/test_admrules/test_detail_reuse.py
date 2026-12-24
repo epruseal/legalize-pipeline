@@ -193,7 +193,7 @@ def test_damaged_attachment_of_a_new_rule_stops_before_a_request(settled, monkey
 
 
 def test_refreshed_detail_is_checked_in_its_own_request(settled, monkeypatch):
-    """A response with another ID starts the collection again, also when a later request fails."""
+    """A failed request stops the update. A response with another ID must not hide it (#190)."""
     from admrules import api_client
 
     def request(serial, *, refresh=False, listing=None):
@@ -205,7 +205,7 @@ def test_refreshed_detail_is_checked_in_its_own_request(settled, monkeypatch):
     _, token = started(settled.repo)
     documents = {identity: (path, {}) for identity, path, _ in _current_documents(settled.repo)}  # No rule needs a body.
     try:
-        with pytest.raises(api_client.SourceChanged, match="identity mismatch: 123/1"):
+        with pytest.raises(RuntimeError, match="second request failed"):
             snapshot._refresh_changed_details({"123": "1", "502": "2"}, settled.repo, documents, set(), 1, set(), {"123", "502"})
     finally:
         source_run.active.reset(token)

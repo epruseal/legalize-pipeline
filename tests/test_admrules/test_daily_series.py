@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from admrules import api_client, cache, fetch_cache, snapshot, source_run, update
-from admrules.api_client import SourceChanged
+from admrules.api_client import Hold, SourceChanged
 from admrules.converter import xml_to_markdown
 from admrules.fetch_cache import NoResultError
 from admrules.import_admrules import import_from_cache
@@ -39,6 +39,7 @@ def rev(id="A", *, day=None, effective=None, state="current", repeal=False, name
     ``wrong`` is a defect in the detail: a second rule ID, no rule ID, an unknown status, or two statuses.
     With "date", "owner" and "live", the detail is valid, but it has another issue date or another rule ID than the
     list, or the status Y. With "발령일자" and "시행일자", the list and the detail do not have that date.
+    With "detail:X", the detail has the rule ID of case X. With "both:X", the list has it too.
     The states are: current (listed, Y), past (not listed, N), hidden (not listed, Y), stale (listed, N),
     lost (not current, and in the history list without a detail).
     """
@@ -284,6 +285,7 @@ class World:
                 yield title, key, self.serials[title, key], item
 
     def identity(self, title, item):
+        title = item.wrong.partition("both:")[2] or title
         return str(5000 + 10 * list(self.plans).index(title) + "ACD".index(item.id))
 
     def source(self, serial) -> bytes:
@@ -305,6 +307,7 @@ class World:
             raw = re.sub("(<현행여부>).", r"\1?", raw)
         if item.wrong == "two":
             raw = raw.replace("</현행여부>", "</현행여부><현행여부>Y</현행여부>")
+        title = item.wrong.partition("detail:")[2] or title
         identity = {"empty": "", "owner": f"{self.identity(title, item)}9"}.get(
             item.wrong, self.identity(title, item))
         return (raw.replace(">123<", f">{identity}<").replace("<소관부처명>금융감독원", f"<소관부처명>{item.org}")
@@ -497,6 +500,9 @@ HOLDS = {
                      1, "listed detail is a repeal", dict(a=PATH), ("b", False, dict(b=PATH))),
     "폐지의 발령일이 목록과 다름": ({1: dict(a=A, r=repealed(1, wrong="date")), 4: dict(a=PAST, r=repealed(1))},
                        1, "Admrule repeal differs from listing", dict(a=PATH), ("r", False, {})),
+    "발령일을 고친 목록과 상세가 다름": (
+        {1: dict(a=rev(day=0, state="stale", wrong="date"), r=repealed(1)), 4: dict(a=PAST, r=repealed(1))},
+        1, "Current admrule issue date changed", dict(a=PATH), ("r", False, {})),
     "현행 판의 발령일이 목록과 다름": ({1: dict(a=rev(wrong="date"), r=repealed(1)), 4: dict(a=PAST, r=repealed(1))},
                          1, "Current admrule issue date changed", dict(a=PATH), ("r", False, {})),
 }
@@ -513,6 +519,16 @@ STOPS = {
     "상세에 아이디가 없음": (dict(a=rev(name="{} 정정", wrong="empty")), "Invalid source detail", dict(a=A), dict(a=PATH)),
     "새 폐지의 시행일을 모름": (dict(a=A, r=repealed(1, wrong="시행일자")), "a rule with a published repeal", dict(a=A), dict(a=PATH)),
     "새 판의 발령일을 모름": (dict(a=PAST, b=rev(day=1, wrong="발령일자")), "original publication is absent", dict(a=A), dict(a=PATH)),
+    "폐지한 규칙이 본문 없이 돌아옴": (
+        dict(a=rev(body=False), r=repealed(0)), "body regression", dict(a=PAST, r=repealed(0)), {}, dict(a=PAST, r=repealed(0))),
+    "목록의 판은 폐지이고 새 판의 상태를 모름": (
+        dict(a=rev(state="stale", wrong="repeal"), b=rev(day=1, state="past", wrong="status")), "unknown live status", dict(a=A), dict(a=PATH)),
+    "목록의 판은 폐지이고 새 판에 아이디가 둘": (
+        dict(a=rev(state="stale", wrong="repeal"), b=rev(day=1, state="past", wrong="id")), "Invalid source detail", dict(a=A), dict(a=PATH)),
+    "빠진 판은 현행이고 새 판의 상태를 모름": (
+        dict(a=rev(state="hidden"), b=rev(day=1, state="past", wrong="status")), "Invalid source detail", dict(a=A), dict(a=PATH)),
+    "빠진 판은 현행이고 새 판에 본문이 없음": (
+        dict(a=rev(state="hidden"), b=rev(day=1, state="past", body=False)), "body regression", dict(a=A), dict(a=PATH)),
     "무결과인 판이 섞여 현행인 판이 없음": (
         dict(a=rev(state="stale"), b=rev(day=-1, state="past")), "live current=", dict(a=PAST, b=rev(day=-1)), dict(b=PATH),
         dict(a=PAST, b=rev(day=-1, state="past"), c=rev(day=0))),
@@ -597,35 +613,53 @@ def test_a_held_revision_is_published_after_it_left_the_window(tmp_path, monkeyp
         "폐지의 발령일": ({1: dict(a=A, r=repealed(1)), 20: dict(a=PAST, r=repealed(2))}, "r", 20),
         "목록에 없음": ({1: both, 17: dict(a=A, b=rev(day=1, state="hidden")), 20: released}, "b", 20),
         "철회": ({1: both, 18: dict(a=A)}, "", 18),
+        "여러 판 가운데 하나만 빠짐": (
+            {1: both, 2: dict(a=A, b=rev(day=1), c=rev(day=2)), 18: dict(a=A, b=rev(day=1), c=rev(day=2, state="hidden")),
+             20: dict(a=PAST, b=rev(day=1, state="past"), c=rev(day=2))}, "bc", 20),
+        "앞 판이 빠지고 뒤 판이 나옴": (
+            {1: both, 17: dict(a=PAST, b=rev(day=1, state="hidden"), c=rev(day=17)),
+             20: dict(a=PAST, b=rev(day=1, state="past"), c=rev(day=17))}, "bc", 20),
+        "빠지며 발령일을 고침": (
+            {1: dict(a=rev("C", name=NEW), b=rev("C", day=1, effective=9, state="past")),
+             17: dict(a=rev("C", name=NEW), b=rev("C", day=2, effective=9, state="hidden")), 20: dict(a=PAST, b=rev(day=2, effective=9))}, "b", 20),
         "다음 판": ({1: both, 19: dict(**first, b=rev(day=1, state="past"), c=rev(day=19))}, "bc", 19),
     }
     world = World(tmp_path, monkeypatch, {title: plan for title, (plan, *_) in cases.items()} | {"기준": {}})
+    monkeypatch.setattr(source_run, "HELD_RULE_LIMIT", len(cases))
     world.publish_first_day()
     for world.day in (0, 1, 2, 16, 17, 18, 19, 20, 21):
         commits = world.run()
         published = [serial for _, serial, _ in commits if serial]
         expected = [world.serials[title, key] for title, (_, keys, end) in cases.items() for key in keys if end == world.day]
         assert (world.day, sorted(published)) == (world.day, sorted(expected))
-        if world.day == 19:
-            assert published == expected  # The oldest first.
+        order = {serial: number for number, serial in enumerate(published)}  # Each rule publishes the oldest revision first.
+        assert all(order[world.serials[title, "b"]] < order[world.serials[title, "c"]] for title, (_, keys, end) in cases.items()
+                   if keys == "bc" and end == world.day)
         assert (world.day, set(world.held())) == (world.day, {title for title, (*_, end) in cases.items() if 1 <= world.day < end})
         assert world.run() == []
     assert {serial: path for serial, (path, _) in world.documents().items()} == {
         world.serials[title, key]: PATH.format(title)
-        for title, key in {"기간": "b", "발령일": "b", "목록에 없음": "b", "철회": "a", "다음 판": "c", "기준": "a"}.items()}
+        for title, key in {"기간": "b", "발령일": "b", "목록에 없음": "b", "철회": "a", "다음 판": "c", "기준": "a",
+                           "여러 판 가운데 하나만 빠짐": "c", "앞 판이 빠지고 뒤 판이 나옴": "c", "빠지며 발령일을 고침": "b"}.items()}
     assert all(content == xml_to_markdown(world.source(serial)).encode() for serial, (_, content) in world.documents().items())
 
 
-def test_a_full_fetch_does_not_end_a_hold(tmp_path, monkeypatch):
+@pytest.mark.parametrize("retired", [False, True])
+def test_a_full_fetch_does_not_end_a_hold(tmp_path, monkeypatch, retired):
     """A full fetch writes the source detail to the cache. The update puts the detail of the document back."""
-    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=rev("C", name=NEW)), 4: dict(a=A)}, "기준": {},
+    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=rev("C", name=FIXED)), 2: dict(a=rev("C", name=NEW)), 4: dict(a=A)}, "기준": {},
                                          "새 판": {1: dict(a=A, b=rev(day=1)), 4: dict(a=PAST, b=rev(day=1, file="둘"))}})
     world.publish_first_day()
     world.run()
     serial, new = world.serials["규정", "a"], world.serials["새 판", "b"]
     before, documents = cache.get_detail(serial), world.documents()
-    for world.day in (1, 2):  # Before the hold, and while the hold lasts.
+    if retired:  # An earlier full fetch did not find the revision in the lists.
+        cache.prune_details(set(cache.list_cached_serials()) - {serial})
+    for world.day in (1, 2):  # Two full fetches before the hold, and one while it lasts.
         assert api_client.get_admrule_detail(serial, refresh=True) != before
+        if world.day == 1:
+            world.day = 2
+            assert api_client.get_admrule_detail(serial, refresh=True) != before
         api_client.get_admrule_detail(new)
         assert world.run() == [] and set(world.held()) == {"규정", "새 판"}
         assert (cache.get_detail(serial), world.documents()) == (before, documents)
@@ -679,9 +713,10 @@ def test_a_held_rule_is_a_known_absence(tmp_path, monkeypatch):
     assert world.held() == {} and world.documents().keys() == {world.serials["기준", "a"]}
 
 
-def test_a_failed_request_stops_the_update_with_a_held_rule(tmp_path, monkeypatch):
-    """The two requests are in one group. The hold must not hide the failure."""
-    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=rev(name=FIXED, wrong="owner"))}, "기준": {1: dict(a=rev(name=FIXED))}})
+@pytest.mark.parametrize("wrong", ["owner", "detail:기준"])
+def test_a_failed_request_stops_the_update_with_a_held_rule(tmp_path, monkeypatch, wrong):
+    """The two requests are in one group. The hold must not hide the failure, also if it covers both rules."""
+    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=rev(name=FIXED, wrong=wrong))}, "기준": {1: dict(a=rev(name=FIXED))}})
     request = world.request
 
     def failed(url, params):
@@ -698,7 +733,118 @@ def test_a_failed_request_stops_the_update_with_a_held_rule(tmp_path, monkeypatc
         with pytest.raises(RuntimeError, match="the request failed"):
             world.run()
     assert (git(world.repo, "rev-parse", "HEAD"), contents(cache.CACHE_DIR)) == before
-    assert [subject for subject, _, _ in world.run()] == [TREE] and set(world.held()) == {"규정"}
+    assert [subject for subject, _, _ in world.run()] == ([TREE] if wrong == "owner" else []) and set(world.held()) == {"규정"}
+
+
+CONNECTED = {
+    "새 판의 상세가 앞 규칙을 가리킴": {"하나": dict(a=A, b=rev(day=1)), "둘": dict(a=PAST, b=rev(day=1, wrong="detail:하나"))},
+    "새 판의 상세가 뒤 규칙을 가리킴": {"둘": dict(a=PAST, b=rev(day=1, wrong="detail:하나")), "하나": dict(a=A, b=rev(day=1))},
+    "문서의 판이 다른 규칙으로 옮겨짐": {"하나": dict(a=rev(wrong="both:둘"), b=rev(day=1, wrong="owner")), "둘": dict(a=A)},
+    "세 규칙을 이어 가리킴": {
+        "하나": dict(a=PAST, b=rev(day=1, wrong="detail:둘")), "둘": dict(a=PAST, b=rev(day=1, wrong="detail:셋")), "셋": dict(a=A)},
+}
+
+
+@pytest.mark.parametrize("case", CONNECTED)
+def test_connected_rules_wait_together(tmp_path, monkeypatch, case):
+    """An answer about one rule names another rule. The update must not decide about only one of them."""
+    released = {2: dict(a=PAST, b=rev(day=1))}
+    world = World(tmp_path, monkeypatch, {title: {1: change} | released for title, change in CONNECTED[case].items()} | {"기준": {1: dict(a=PAST, b=rev(day=1))}})
+    monkeypatch.setattr(source_run, "HELD_RULE_LIMIT", 1)
+    world.publish_first_day()
+    world.run()
+    world.day, documents = 1, world.documents()
+    own = {world.serials["기준", key] for key in "ab"}
+    for expected in ([world.serials["기준", "b"]], []):
+        assert [serial for _, serial, _ in world.run()] == expected
+        item, = snapshot.load_current_snapshot()["held"]
+        assert {world.identity(title, A) for title in CONNECTED[case]} <= set(item["ids"])
+        assert item["unpublished"] == {world.serials[title, "b"]: day_text(1) for title, change in CONNECTED[case].items() if "b" in change}
+        assert {serial: value for serial, value in world.documents().items() if serial not in own} == {
+            serial: value for serial, value in documents.items() if serial not in own}
+    world.day = 2
+    assert {serial for _, serial, _ in world.run()} == {world.serials[title, "b"] for title in CONNECTED[case]} and not world.held()
+
+
+@pytest.mark.parametrize("key, item", [("b", rev(day=1, effective=9, state="past")), ("r", repealed(1))], ids=["revision", "repeal"])
+def test_a_joined_hold_keeps_the_unpublished_revisions(tmp_path, monkeypatch, key, item):
+    """The first rule has a new revision. Then the answer about the second rule joins the two holds."""
+    world = World(tmp_path, monkeypatch, {
+        "하나": {1: {"a": A if key == "r" else rev(name=NEW, wrong="detail:둘"), key: item}, 20: {"a": PAST, key: item if key == "r" else rev(day=1, effective=9)}},
+        "둘": {1: dict(a=rev(name=NEW, wrong="detail:하나")), 20: dict(a=A)}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1, 2, 16, 17):
+        assert world.run() == []
+        if world.day:
+            held, = snapshot.load_current_snapshot()["held"]
+            assert held["unpublished"] == {world.serials["하나", key]: day_text(1)}
+    world.day = 20
+    assert [serial for _, serial, _ in world.run() if serial] == [world.serials["하나", key]] and not world.held()
+
+
+def test_a_revision_that_no_list_has_counts_for_the_limit(tmp_path, monkeypatch):
+    conflict = dict(a=A, b=rev(day=1))
+    world = World(tmp_path, monkeypatch, {"하나": {1: conflict, 2: dict(a=A, b=rev(day=1, state="hidden"))}, "둘": {3: conflict}, "기준": {}})
+    monkeypatch.setattr(source_run, "HELD_RULE_LIMIT", 1)
+    world.publish_first_day()
+    for world.day in (0, 1, 2):
+        assert world.run() == []
+    assert f"no list has the unpublished revision {world.serials['하나', 'b']}" in world.held()["하나"]["reason"]
+    world.day = 3
+    with pytest.raises(RebuildRequired, match="Too many held administrative rules: count=2 limit=1"):
+        world.run()
+
+
+def test_the_only_other_rule_ends_on_the_day_of_a_hold(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, {"하나": {1: dict(a=A, b=rev(day=1))}, "둘": {1: dict(a=PAST, r=repealed(1))}})
+    world.publish_first_day()
+    world.run()
+    world.day = 1
+    assert [serial for _, serial, _ in world.run()] == [world.serials["둘", "r"]]
+    assert set(world.held()) == {"하나"} and world.documents().keys() == {world.serials["하나", "a"]}
+
+
+@pytest.mark.parametrize("killed", [False, True])
+def test_a_stopped_publication_loses_no_unpublished_revision(tmp_path, monkeypatch, killed):
+    """A killed process leaves the new snapshot in the cache, but no commit. The repeal already left the window."""
+    import shutil
+    from admrules import publication as branch
+
+    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=A, r=repealed(1)), 20: dict(a=PAST, r=repealed(1))},
+                                         "보류": {1: dict(a=A, b=rev(day=1))}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    world.day, before = 20, contents(cache.CACHE_DIR)
+    folders = set((cache.CACHE_DIR / "source-evidence").iterdir())
+
+    def stop(*args):
+        shutil.copytree(cache.CACHE_DIR, tmp_path / "killed")
+        raise RuntimeError("stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(branch, "publish", stop)
+        with pytest.raises(RuntimeError, match="stopped"):
+            world.run()
+    assert contents(cache.CACHE_DIR) == before
+    assert {path for path in (cache.CACHE_DIR / "source-evidence").iterdir() if path.name != "unpublished"} == folders
+    if killed:
+        monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "killed")
+    assert [serial for _, serial, _ in world.run()] == [world.serials["규정", "r"]]
+    assert set(world.held()) == {"보류"} and world.run() == []
+
+
+def test_the_same_disagreement_again_stops_the_update(tmp_path, monkeypatch):
+    """A hold must change the next decision. If it does not, the update must not repeat it."""
+    world = World(tmp_path, monkeypatch, {"규정": {}, "기준": {}})
+    world.publish_first_day()
+
+    def check(*args):
+        raise Hold("no decision", {world.identity("규정", A)}, {world.serials["규정", "a"]}, retry=False)
+
+    monkeypatch.setattr(update, "check_publishable", check)
+    with pytest.raises(RebuildRequired, match="The update cannot hold a rule: no decision"):
+        world.run()
 
 
 @pytest.mark.parametrize("title", STOPS)
