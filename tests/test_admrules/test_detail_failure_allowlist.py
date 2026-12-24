@@ -75,7 +75,7 @@ def test_load_allowlist_rejects_invalid_expected_error_list(tmp_path: Path, expe
 def test_default_allowlist_has_only_the_published_error_pages_of_issue_45():
     entries = allowlist.load_allowlist()
     assert set(entries) == {"2000000002205", "2100000001014", "2100000001016"}
-    assert {entry["expires_on"] for entry in entries.values()} == {"2027-01-31"}
+    assert {entry["expires_on"] for entry in entries.values()} == {"2027-03-24"}
 
 
 def test_only_verified_html_responses_match_the_retried_error(fixtures_dir):

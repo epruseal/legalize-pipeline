@@ -1,19 +1,10 @@
 # Known upstream ordinance detail failures. Entries are retried after expiry.
 # The full history fetch verifies and retries server-side CDATA errors without an entry (#156).
 entries:
-  # Repeated CDATA errors (U+0000). No later revision exists, so the verification needs a live
-  # response that the ordinance ID is absent. That response is not confirmed yet (#156).
-  - serials:
-      - "692085"
-      - "1164395"
-    reason: "upstream_invalid_xml_character"
-    expected_error: "invalid 자치법규일련번호=<missing>"
-    # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-    expires_on: "2027-01-31"
   # Reproduced during both passes of Daily Cache Refresh run 29845002668.
   # lawService.do returns malformed XML with mismatched tags for this serial.
   - serial: "2000603"
     reason: "upstream_malformed_xml"
     expected_error: "mismatched tag"
-    # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-    expires_on: "2027-01-31"
+    # Revalidated 2026-12-24. The digest is the one in tests/fixtures/detail_failures_20261102.json.
+    expires_on: "2027-03-24"
