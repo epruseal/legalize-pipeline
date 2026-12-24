@@ -539,3 +539,40 @@ def test_get_law_detail_preserves_items_in_both_upstream_layouts(nested: bool):
     markdown = law_to_markdown(detail)
     assert "    가\\. 첫째 요건" in markdown
     assert "    나\\. 둘째 요건" in markdown
+
+
+_IN_FORCE = "[부칙 단서에 따라 2029.12.31까지는 아래의 내용으로 시행됨."
+
+
+@pytest.mark.parametrize("note", [
+    # Upstream breaks the lines in one CDATA section or puts each line in its own section.
+    f"<![CDATA[[전문개정 2023.1.2]\n\t\t\n\t\t{_IN_FORCE}\n　< 아 래 >\n　제3조(적용 대상) 가·나]]]>",
+    f"<![CDATA[[전문개정 2023.1.2]]]>\n\t\t<![CDATA[]]>\n\t\t<![CDATA[{_IN_FORCE}]]>\n"
+    "\t\t<![CDATA[　< 아 래 >]]>\n\t\t<![CDATA[　제3조(적용 대상) 가·나]]]>",
+], ids=["one section", "one section for each line"])
+def test_text_in_force_follows_the_article(note):
+    xml = _items_xml(True).decode().replace("<항>", f"<조문참고자료>{note}</조문참고자료><항>", 1)
+    law_cache.put_detail("37612", xml.encode())
+
+    markdown = law_to_markdown(api_client.get_law_detail("37612"))
+
+    article = markdown.split("##### 제3조 (적용 대상)\n", 1)[1]
+    assert article.index("나\\. 둘째 요건") < article.index("[전문개정 2023.1.2]")
+    assert article.rstrip().endswith(
+        f"[전문개정 2023.1.2]\n\n{_IN_FORCE}\n\n< 아 래 >\n\n제3조(적용 대상) 가ㆍ나]")
+
+
+@pytest.mark.parametrize("note", [
+    "[본조신설 2015.5.18]",
+    "[시행일] 제3조제1항의 개정규정은 다음 각 호의 구분에 따른 날부터 시행한다.",
+    "[헌법불합치, 2017헌바479, 2021.6.24, 위 조항은 2023.6.30을 시한으로 개정될 때까지 계속 적용된다.]",
+    "[법률 제8372호 부칙 제3조에 의하여 2007년 6월 30일까지 유효함]",
+])
+def test_other_article_notes_stay_out_of_the_document(note):
+    plain = _items_xml(True)
+    law_cache.put_detail("1", plain)
+    law_cache.put_detail("2", plain.decode().replace("<항>", f"<조문참고자료><![CDATA[{note}]]></조문참고자료><항>", 1).encode())
+
+    without, with_note = (law_to_markdown(api_client.get_law_detail(mst)) for mst in ("1", "2"))
+
+    assert with_note == without.replace("법령MST: 1\n", "법령MST: 2\n")

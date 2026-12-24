@@ -418,6 +418,7 @@ def get_law_detail(
             "조문여부": jo.findtext("조문여부", ""),
             "조문제목": jo.findtext("조문제목", ""),
             "조문내용": jo.findtext("조문내용", ""),
+            _REF_NAME: jo.findtext(_REF_NAME, ""),
         }
         # Parse 항 (paragraphs)
         paragraphs = []
