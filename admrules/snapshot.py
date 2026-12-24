@@ -295,6 +295,8 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         for item in run.holds:
             rules.update(item["rules"])
             required |= item["bodies"]
+        # The next update must check the same withdrawn revisions again.
+        excluded += [entry for entry in (previous or {}).get("excluded", []) if entry["id"] in run.held_ids]
     snapshot = {"schema_version": 1, "observed_on": observed_on.isoformat(),
                 "rules": rules, "excluded": excluded, "supplemental": supplemental, "conflicts": conflicts,
                 "required_body_ids": sorted(required), "refreshed_details": refreshed}

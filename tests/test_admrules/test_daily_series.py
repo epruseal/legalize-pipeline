@@ -714,6 +714,22 @@ def test_a_held_rule_is_a_known_absence(tmp_path, monkeypatch):
     assert world.held() == {} and world.documents().keys() == {world.serials["기준", "a"]}
 
 
+def test_a_hold_keeps_the_last_selection_of_a_rule_without_a_document(tmp_path, monkeypatch):
+    """The source withdrew the revision on day 2. On day 3 its detail returns, but with another rule ID."""
+    world = World(tmp_path, monkeypatch, {"규정": {
+        1: dict(a=PAST, b=rev(day=1)), 2: dict(a=PAST), 3: dict(a=rev(state="stale"), b=rev(day=1, state="hidden", wrong="owner")),
+        5: dict(a=PAST, b=rev(day=1))}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1, 2):
+        world.run()
+    documents = world.documents()
+    for world.day in (3, 3, 4):
+        assert world.run() == [] and set(world.held()) == {"규정"} and world.documents() == documents
+    world.day = 5
+    world.run()
+    assert world.documents().keys() == {world.serials["규정", "b"], world.serials["기준", "a"]} and not world.held()
+
+
 @pytest.mark.parametrize("wrong", ["owner", "detail:기준"])
 def test_a_failed_request_stops_the_update_with_a_held_rule(tmp_path, monkeypatch, wrong):
     """The two requests are in one group. The hold must not hide the failure, also if it covers both rules."""
