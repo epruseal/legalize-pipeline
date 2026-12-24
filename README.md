@@ -704,7 +704,7 @@ KORDOC_BIN=/path/to/kordoc                          # 기본값: PATH의 kordoc
 `ordinances.update`는 이 기록과 ID가 같은 과거 판본에 상세 XML이 없으면 건너뛰고, 일련번호와 건수를 로그와 통계(`unresolved`)에 남깁니다. 현행 판본이거나 ID가 다르면 정상으로 조회하므로 실패가 드러납니다.
 이미 게시한 법규의 과거 판본은 원문을 받은 뒤 재빌드로 게시합니다.
 
-형식이 다른 오류와 아직 확인하지 못한 판본은 `ordinances/data/known_detail_failures.yaml`에 만료일과 함께 둡니다.
+형식이 다른 오류는 `ordinances/data/known_detail_failures.yaml`에 만료일과 함께 둡니다.
 
 ### 게시
 

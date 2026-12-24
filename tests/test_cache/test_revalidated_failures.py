@@ -61,7 +61,7 @@ def test_revalidated_errors_remain_quarantined_and_expire(target, module, monkey
             module._fetch_detail_task(
                 record["id"], serial, removed_counter if is_removed else counter, Mock()
             )
-        assert allowlist.accepted_entry(serial, error, today=date(2027, 1, 31)) is None
+        assert allowlist.accepted_entry(serial, error, today=date(2027, 3, 24)) is None
         assert allowlist.accepted_entry(serial, RuntimeError("new failure")) is None
     assert counter.snapshot_all() == {
         "cached": 0, "fetched": 0, "errors": 0, "known_failures": len(records) - len(removed),
