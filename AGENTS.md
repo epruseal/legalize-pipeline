@@ -53,7 +53,7 @@ laws/                  # 법령 파이프라인 (python -m laws.update)
   rebuild.py           # Git 히스토리 재구성 (orphan branch)
   update.py            # 증분 업데이트 (최근 N일)
   current_list.py      # 현행 목록과 게시 이력 비교 (update가 사용)
-  holds.py             # 앞 판을 받지 못한 법령의 뒤 판 보류 (update가 사용)
+  holds.py             # 앞 판을 받지 못한 법령의 뒤 판 보류 (update와 두 점검이 사용)
   generate_metadata.py # metadata.json, stats.json 생성
   validate.py          # 유효성 검증 (frontmatter, Unicode, 파일 일치)
   attachments.py       # 첨부 원문 수집과 변환 명령 (python -m laws.attachments fetch|convert|status|prepare-new)
@@ -103,6 +103,7 @@ CI에서는 `LEGALIZE-KR-WORKSPACE-ROOT/` 아래에 로컬과 같은 sibling che
     ordinance/_no_result_serials.txt   # 상세 API 영구 404 음성 캐시
     .checkpoint.json                    # 법령 처리 상태
     .failed_msts.json                   # 법령 실패 ledger
+    .held_msts.json                     # 마지막 laws.update가 보류한 판의 MST와 이유
 ```
 
 ## Pipeline Architecture
