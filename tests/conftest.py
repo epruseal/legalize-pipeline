@@ -215,19 +215,21 @@ def _law_repository_paths():
 
 @pytest.fixture(autouse=True)
 def _isolate_shared_state(tmp_path, monkeypatch, _law_repository_paths):
-    """Keep the shared ledgers, the attachment cache and legalize-kr out of every test's reach.
+    """Keep the shared ledgers, the law and attachment caches and legalize-kr out of every test's reach.
 
     All are reached indirectly from many code paths, so relying on each test to
     stub them lets one omission corrupt developer state: a phantom day's
     consumption blocks that day's fetch on the headroom guardrail, a stray
     failure entry is reported as a new regression by the CI delta gate, and a
     stray checkpoint entry marks a law as already imported. Every update with
-    attachment preparation creates the attachment cache folder. Reads of the
+    attachment preparation creates the attachment cache folder, and every law
+    update replaces its record of the held versions in the law cache. Reads of the
     developer's legalize-kr make the result depend on its documents, so the law
     repository is a path under tmp_path that does not exist. No test uses this
     name, so a test still fails when the code ignores the repository it passes.
     """
     import core.quota_budget as quota_budget
+    import laws.cache as law_cache
     import laws.checkpoint as law_checkpoint
     import laws.failures as law_failures
 
@@ -235,6 +237,7 @@ def _isolate_shared_state(tmp_path, monkeypatch, _law_repository_paths):
         monkeypatch.setattr(module, name, tmp_path / "unset-legalize-kr" / relative)
     monkeypatch.setattr(quota_budget, "STATE_FILE", tmp_path / "quota.json")
     monkeypatch.setenv("LEGALIZE_ATTACHMENT_CACHE_DIR", str(tmp_path / "attachments"))
+    monkeypatch.setattr(law_cache, "CACHE_DIR", tmp_path / "unset-law-cache")
     monkeypatch.setattr(law_checkpoint, "CHECKPOINT_FILE", tmp_path / "law_checkpoint.json")
     monkeypatch.setattr(law_failures, "FAILED_FILE", tmp_path / "failed_msts.json")
     monkeypatch.setattr(law_failures, "LOCK_FILE", tmp_path / "failed_msts.lock")
