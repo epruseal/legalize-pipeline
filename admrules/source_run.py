@@ -25,7 +25,7 @@ from .api_client import Hold
 from .config import CONTENT_SOURCES, VALID_ADMRULE_TYPES
 from .converter import admrule_identity, get_admrule_path, has_current_content, is_repeal_revision, xml_to_markdown
 from .detail_xml import parse_detail
-from .publication import identity as branch_identity
+from .publication import CheckoutIncomplete, identity as branch_identity
 from .snapshot import RebuildRequired, _repeal_facts
 
 active: ContextVar['SourceRun | None'] = ContextVar('admrule_update', default=None)
@@ -616,12 +616,14 @@ class SourceRun:
                 backups[target] = backup
                 atomic_write_bytes(target, self.snapshot.read_bytes())
             yield
-        except BaseException:
-            for target, backup in reversed(backups.items()):
-                if backup.exists():
-                    backup.replace(target)
-                else:
-                    target.unlink(missing_ok=True)
+        except BaseException as exc:
+            # If the commits are on the branch, the old snapshot does not have the last record of the held rules (#190).
+            if not (self.holds and isinstance(exc, CheckoutIncomplete)):
+                for target, backup in reversed(backups.items()):
+                    if backup.exists():
+                        backup.replace(target)
+                    else:
+                        target.unlink(missing_ok=True)
             if self.targets or self.holds:
                 # The receipts stay if the branch can have their commits (CheckoutIncomplete), or if Git cannot tell.
                 # Compare the name of the branch too. Another branch can still have the old commit.

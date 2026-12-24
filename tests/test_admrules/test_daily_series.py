@@ -947,6 +947,32 @@ def test_a_wrong_decision_about_a_hold_does_not_reach_the_branch(tmp_path, monke
         world.serials["기준", "b"], *([world.serials["하나", "b"]] if broken == "record" else [])}
 
 
+def test_an_error_after_the_branch_advanced_keeps_the_new_record(tmp_path, monkeypatch):
+    """The commits of the day are on the branch. The old snapshot does not have the revision that leaves the window next."""
+    from admrules import publication as branch
+
+    late = rev(day=-12, state="past")
+    world = World(tmp_path, monkeypatch, {
+        "규정": {1: dict(a=A, b=rev(day=1)), 2: dict(a=A, b=rev(day=1, state="hidden"), c=late), 3: dict(a=PAST, b=rev(day=1), c=late)},
+        "기준": {2: dict(a=PAST, b=rev(day=2))}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    world.day, publish = 2, branch.publish
+
+    def fail(*args):
+        publish(*args)
+        raise branch.CheckoutIncomplete("the last status failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(branch, "publish", fail)
+        with pytest.raises(branch.CheckoutIncomplete):
+            world.run()
+    assert world.documents().keys() == {world.serials["규정", "a"], world.serials["기준", "b"]}
+    world.day = 3
+    assert {serial for _, serial, _ in world.run() if serial} == {world.serials["규정", "b"], world.serials["규정", "c"]}
+
+
 def test_the_same_disagreement_again_stops_the_update(tmp_path, monkeypatch):
     """A hold must change the next decision. If it does not, the update must not repeat it."""
     world = World(tmp_path, monkeypatch, {"규정": {}, "기준": {}})
