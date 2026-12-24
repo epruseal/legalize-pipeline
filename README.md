@@ -344,6 +344,7 @@ LEGALIZE-KR-WORKSPACE-ROOT/
       convert.json                # 변환 기록 (원문 sha256, 변환기 버전, 실패 사유)
     .checkpoint.json              # 법령 처리 상태
     .failed_msts.json             # 법령 실패 ledger
+    .held_msts.json               # 마지막 laws.update가 보류한 판의 MST와 이유
 ```
 
 > **참고**: `WORKSPACE_ROOT`는 메타 워크스페이스 루트입니다. 법령 저장소는

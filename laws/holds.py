@@ -1,11 +1,34 @@
 """Stop a newer version of a law when an older version is unavailable (#215)."""
 
+import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
-from . import current_list
+from core.atomic_io import atomic_write_text
+from . import cache, current_list
 from .api_client import normalize_history_law_name
 from .converter import revision_order
+
+HELD_FILE = ".held_msts.json"  # the MSTs that the last complete run held, with the reasons
+
+
+def clear_held() -> None:
+    (cache.CACHE_DIR / HELD_FILE).unlink(missing_ok=True)
+
+
+def save_held(msts: dict[str, str]) -> None:
+    cache.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(cache.CACHE_DIR / HELD_FILE, json.dumps(msts, ensure_ascii=False, indent=2))
+
+
+def load_held(cache_dir: Path) -> dict[str, str]:
+    """Return the held MSTs. Without a usable file no version is held, so that the audit fails (#226)."""
+    try:
+        held = json.loads((cache_dir / HELD_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return held if isinstance(held, dict) else {}
 
 
 def row_order(row: dict) -> tuple | None:
