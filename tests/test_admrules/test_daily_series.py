@@ -973,6 +973,20 @@ def test_an_error_after_the_branch_advanced_keeps_the_new_record(tmp_path, monke
     assert {serial for _, serial, _ in world.run() if serial} == {world.serials["규정", "b"], world.serials["규정", "c"]}
 
 
+def test_a_released_revision_can_go_to_the_recovery_ledger(tmp_path, monkeypatch):
+    """The new detail gives an issue date before the date of the document. The import then defers the revision."""
+    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=A, b=rev(day=1)), 2: dict(a=PAST, b=rev(day=1, state="past", wrong="date"), r=repealed(2))}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    world.day = 2
+    publication._SESSION_RECORDS.clear()
+    stats = update.run(repo=world.repo, workers=1, commit=True)
+    assert stats["recovery_pending"] == 1 and "held" not in stats
+    assert set(pending(world.repo)) == {"admrules:" + world.serials["규정", "b"]}
+    assert world.documents().keys() == {world.serials["기준", "a"]}
+
+
 def test_the_same_disagreement_again_stops_the_update(tmp_path, monkeypatch):
     """A hold must change the next decision. If it does not, the update must not repeat it."""
     world = World(tmp_path, monkeypatch, {"규정": {}, "기준": {}})
