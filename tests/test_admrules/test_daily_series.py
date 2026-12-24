@@ -775,13 +775,14 @@ def test_a_joined_hold_keeps_the_unpublished_revisions(tmp_path, monkeypatch, ke
 
 
 def test_a_revision_that_no_list_has_counts_for_the_limit(tmp_path, monkeypatch):
-    conflict = dict(a=A, b=rev(day=1))
-    world = World(tmp_path, monkeypatch, {"하나": {1: conflict, 2: dict(a=A, b=rev(day=1, state="hidden"))}, "둘": {3: conflict}, "기준": {}})
+    """Two such revisions of one rule are one hold."""
+    conflict, gone = dict(a=A, b=rev(day=1), c=rev(day=1)), rev(day=1, state="hidden")
+    world = World(tmp_path, monkeypatch, {"하나": {1: conflict, 2: dict(a=A, b=gone, c=gone)}, "둘": {3: conflict}, "기준": {}})
     monkeypatch.setattr(source_run, "HELD_RULE_LIMIT", 1)
     world.publish_first_day()
     for world.day in (0, 1, 2):
         assert world.run() == []
-    assert f"no list has the unpublished revision {world.serials['하나', 'b']}" in world.held()["하나"]["reason"]
+    assert all(f"no list has the unpublished revision {world.serials['하나', key]}" in world.held()["하나"]["reason"] for key in "bc")
     world.day = 3
     with pytest.raises(RebuildRequired, match="Too many held administrative rules: count=2 limit=1"):
         world.run()
