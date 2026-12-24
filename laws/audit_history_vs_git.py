@@ -15,6 +15,7 @@ from typing import Any
 from . import cache
 from .config import LAW_REPO
 from .converter import normalize_law_name
+from .holds import load_held
 
 DEFAULT_RECENT_DAYS = 365
 MST_RE = re.compile(r"법령MST:\s*(\d+)")
@@ -103,6 +104,7 @@ class AuditReport:
     long_term_missing: list[MissingHistoryMst]
     recent_days: int
     cutoff_date: str
+    held: dict[str, str]  # MSTs with a valid detail that the last update held, with the reasons
 
 
 def _sort_mst_key(value: str) -> tuple[int, str]:
@@ -455,6 +457,7 @@ def audit(
 
     missing_with_detail.sort(key=_sort_missing_key)
     missing_without_detail.sort(key=_sort_missing_key)
+    held = load_held(cache_dir)
     recent_cache_ahead.sort(key=_sort_missing_key)
     long_term_missing.sort(key=_sort_missing_key)
 
@@ -475,6 +478,7 @@ def audit(
         long_term_missing=long_term_missing,
         recent_days=recent_days,
         cutoff_date=cutoff.strftime("%Y%m%d"),
+        held={record.mst: held[record.mst] for record in missing_with_detail if record.mst in held},
     )
 
 
@@ -501,11 +505,10 @@ def failure_reasons(
             "git_msts_missing_from_history="
             f"{len(report.git_msts_missing_from_history)}"
         )
-    if fail_on_any_valid_missing and report.missing_in_git_with_valid_detail:
-        reasons.append(
-            "missing_in_git_with_valid_detail="
-            f"{len(report.missing_in_git_with_valid_detail)}"
-        )
+    # The update held these versions on purpose. They must not stop the push of the other laws (#226).
+    unexplained = len(report.missing_in_git_with_valid_detail) - len(report.held)
+    if fail_on_any_valid_missing and unexplained:
+        reasons.append(f"missing_in_git_with_valid_detail={unexplained}")
     if fail_on_long_term_missing and report.long_term_missing:
         reasons.append(f"long_term_missing={len(report.long_term_missing)}")
     if fail_on_commit_metadata_mismatch and report.commit_metadata_mismatches:
@@ -544,7 +547,7 @@ def main() -> None:
     parser.add_argument(
         "--fail-on-any-valid-missing",
         action="store_true",
-        help="Exit non-zero when any valid-detail history MST is absent from Git",
+        help="Exit non-zero when a valid-detail history MST is absent from Git and the last update did not hold it",
     )
     parser.add_argument(
         "--fail-on-git-msts-missing-from-history",
@@ -595,6 +598,9 @@ def main() -> None:
     print(f"commit_metadata_mismatches={len(report.commit_metadata_mismatches)}")
     print(f"recent_cache_ahead={len(report.recent_cache_ahead)}")
     print(f"long_term_missing={len(report.long_term_missing)}")
+    print(f"held={len(report.held)}")
+    for mst, reason in report.held.items():
+        print(f"Held MST={mst}: {reason}")
     if reasons:
         raise SystemExit("audit failed: " + ", ".join(reasons))
 

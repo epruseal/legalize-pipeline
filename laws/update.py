@@ -33,7 +33,7 @@ from .converter import (
 )
 from .failures import clear_failed
 from .git_engine import commit_law
-from .holds import Failure, blocking_reason, is_newer, row_order
+from .holds import Failure, blocking_reason, clear_held, is_newer, row_order, save_held
 from core.git_engine import commit_exists, require_own_repository
 from core.listing import ListCount
 from .import_laws import OlderRevision, RebuildRequired, PublicationWriteError, PathCollision, build_commit_msg, migrate_law_path, pending_law_metadata, require_monotonic_revision
@@ -214,6 +214,8 @@ def update(
     compare_current: bool = False,
 ) -> int:
     """Query API for recently amended laws and import their latest versions."""
+    if not dry_run:
+        clear_held()  # A run that stops leaves no file, so that the audit fails.
     from core.compiler_handoff import require_compiler_handoff
     require_compiler_handoff(KR_DIR.parent, "laws", manifest=compiler_manifest, attachments=compiler_attachments,
                              planned_rendering=effective_rendering(prepare=attachment_preparation is not None))
@@ -368,6 +370,7 @@ def update(
             seen_msts = {law.get("법령일련번호", "") for law in all_laws}
             all_laws.extend(version.row for mst, version in comparison.versions.items() if mst not in seen_msts)
     held = comparison.held if comparison else {}
+    held_msts: dict[str, str] = {}
     selected = comparison.versions if comparison else {}
 
     # Checkpoints are only a cursor for the search window. Commit existence
@@ -402,7 +405,7 @@ def update(
         try:
             blocked = version and (held.get(law_id) or blocking_reason(failures, law_id, name))
             if blocked:
-                held[law_id] = blocked
+                held[law_id] = held_msts[mst] = blocked
                 logger.warning("Hold MST=%s law_id=%s (%s): %s", mst, law_id, name, blocked)
                 continue
             if version and not dry_run:
@@ -438,7 +441,7 @@ def update(
                 continue
             if blocked:
                 # A newer version would make the unavailable version impossible to append.
-                held[law_id] = blocked
+                held[law_id] = held_msts[mst] = blocked
                 logger.warning("Hold MST=%s law_id=%s (%s): %s", mst, law_id, fetched_name, blocked)
                 continue
             selected_candidates = True
@@ -571,6 +574,7 @@ def update(
         logger.error("Unpublished versions without a detail: MST %s", ", ".join(lost))
     logger.info(f"Update done: committed={committed}, errors={errors}, held={len(held)}")
     if not dry_run:
+        save_held(held_msts)
         require_resolved(KR_DIR.parent, committed=committed)
     if list_error is not None:
         raise list_error

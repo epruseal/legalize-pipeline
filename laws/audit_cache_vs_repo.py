@@ -11,7 +11,7 @@ import json
 import logging
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,7 @@ from . import cache
 from .config import LAW_REPO
 from .converter import entry_sort_key, plan_current_law_paths, revision_order
 from .generate_metadata import parse_frontmatter
+from .holds import load_held
 
 logger = logging.getLogger(__name__)
 DEFAULT_PATH_DRIFT_ALLOWLIST = Path(__file__).parent / "data" / "known_path_drift.yaml"
@@ -94,6 +95,7 @@ class AuditReport:
     detail_not_in_history: list[str]
     path_drift: list[PathDrift]
     missing_content: list[MissingContent]
+    held: dict[str, str] = field(default_factory=dict)  # unpublished MSTs that the last update held, with the reasons
 
 
 def _sort_mst_key(value: str) -> tuple[int, str]:
@@ -242,6 +244,14 @@ def audit(cache_dir: Path | None = None, repo_dir: Path | None = None) -> AuditR
         if meta is not None:
             entries.append((mst, meta))
 
+    # The update held these versions on purpose. Compare the repository as if the cache did not have them (#226).
+    from core.publication import published
+    valid_entries = len(entries)
+    record = load_held(cache_dir)
+    held = {mst: record[mst] for mst, meta in entries
+            if mst in record and not published(repo_dir, "laws", meta["법령ID"], mst)}
+    entries = [item for item in entries if item[0] not in held]
+
     entries.sort(
         key=lambda item: entry_sort_key(
             item[1].get("공포일자", ""),
@@ -324,7 +334,7 @@ def audit(cache_dir: Path | None = None, repo_dir: Path | None = None) -> AuditR
         history_names=history_names,
         historical_msts=len(mst_to_amendment),
         detail_msts=len(detail_msts),
-        entries_parsed_valid_meta=len(entries),
+        entries_parsed_valid_meta=valid_entries,
         final_paths=len(final_by_path),
         empty_history=empty_history,
         malformed_history=malformed_history,
@@ -333,6 +343,7 @@ def audit(cache_dir: Path | None = None, repo_dir: Path | None = None) -> AuditR
         detail_not_in_history=sorted(detail_not_in_history, key=_sort_mst_key),
         path_drift=path_drift,
         missing_content=missing_content,
+        held=held,
     )
 
 
@@ -446,6 +457,9 @@ def main() -> None:
     print(f"path_drift={len(report.path_drift)}")
     print(f"missing_content={len(report.missing_content)}")
     print(f"detail_not_in_history={len(report.detail_not_in_history)}")
+    print(f"held={len(report.held)}")
+    for mst, reason in report.held.items():
+        print(f"Held MST={mst}: {reason}")
     if reasons:
         raise SystemExit("audit failed: " + ", ".join(reasons))
 
