@@ -644,33 +644,25 @@ def test_a_held_revision_is_published_after_it_left_the_window(tmp_path, monkeyp
     assert all(content == xml_to_markdown(world.source(serial)).encode() for serial, (_, content) in world.documents().items())
 
 
-@pytest.mark.parametrize("retired", [False, True])
-def test_a_full_fetch_does_not_end_a_hold(tmp_path, monkeypatch, retired):
-    """A full fetch writes the source detail to the cache. The update puts the detail of the document back."""
-    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=rev("C", name=FIXED)), 2: dict(a=rev("C", name=NEW)), 4: dict(a=A)}, "기준": {},
-                                         "새 판": {1: dict(a=A, b=rev(day=1)), 4: dict(a=PAST, b=rev(day=1, file="둘"))}})
+def test_a_full_fetch_and_a_hold(tmp_path, monkeypatch):
+    """A full fetch does not end a hold. If it replaced the detail of the held document, the update stops."""
+    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=rev("C", name=NEW)), 3: dict(a=A)}, "기준": {},
+                                         "새 판": {1: dict(a=A, b=rev(day=1)), 3: dict(a=PAST, b=rev(day=1, file="둘"))}})
     world.publish_first_day()
     world.run()
     serial, new = world.serials["규정", "a"], world.serials["새 판", "b"]
     before, documents = cache.get_detail(serial), world.documents()
-    if retired:  # An earlier full fetch did not find the revision in the lists.
-        cache.prune_details(set(cache.list_cached_serials()) - {serial})
-    for world.day in (1, 2):  # Two full fetches before the hold, and one while it lasts.
-        assert api_client.get_admrule_detail(serial, refresh=True) != before
-        if world.day == 1:
-            world.day = 2
-            assert api_client.get_admrule_detail(serial, refresh=True) != before
-        api_client.get_admrule_detail(new)
-        assert world.run() == [] and set(world.held()) == {"규정", "새 판"}
-        assert (cache.get_detail(serial), world.documents()) == (before, documents)
-        assert not (cache.CACHE_DIR / "accepted").exists()
-    world.day = 3
-    cache.put_detail(serial, world.source(serial))  # Without the copy, no detail gives the document.
+    world.day = 1
+    api_client.get_admrule_detail(new)
+    assert world.run() == [] and set(world.held()) == {"규정", "새 판"}
+    assert (cache.get_detail(serial), world.documents()) == (before, documents)
+    world.day = 2
+    assert api_client.get_admrule_detail(serial, refresh=True) != before
     state = contents(cache.CACHE_DIR)
     with pytest.raises(RebuildRequired, match="no cached detail gives its document"):
         world.run()
     assert contents(cache.CACHE_DIR) == state
-    world.day = 4
+    world.day = 3
     assert [serial for _, serial, _ in world.run()] == [new] and world.held() == {}
     assert cache.get_detail(serial) == before and world.documents()[serial] == documents[serial]
     # The list does not show that the source changed the new revision after the full fetch.

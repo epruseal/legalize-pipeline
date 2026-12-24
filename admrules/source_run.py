@@ -213,7 +213,6 @@ class SourceRun:
         self.unclear = []  # The rules without a decision: their IDs, the serials of the answers, and the reason.
         self.holds = []  # The rules that restore_held() puts back, with one item for all connected IDs.
         self.answers = {}  # The Detail of each answer of the source, by serial. See restore_held().
-        self.dropped = set()  # The serials of the answers about held rules. They do not reach the cache.
         self.forget_decisions()
 
     def forget_decisions(self) -> None:
@@ -355,10 +354,9 @@ class SourceRun:
             bodies = {identity for identity, _, fields, _ in own if fields.get('본문출처') in CONTENT_SOURCES}
             for serial in sorted(serials & self.answers.keys()):
                 metadata = self.answers[serial].metadata
-                if serial in self.observed and serial not in self.dropped:
+                if serial in self.observed:
                     checked_metadata(self.read(serial))
-                    self.dropped.add(serial)
-                    del self.observed[serial]
+                    del self.observed[serial]  # The cache keeps the detail of the document.
                     self.details.pop(serial, None)
                     (self.directory / f'{serial}.xml').rename(self.directory / f'{serial}.held.xml')  # The evidence of the hold.
                 if not metadata['행정규칙ID']:
@@ -368,14 +366,7 @@ class SourceRun:
                         for identity in identities for _, blob in state.originals.get((identity, serial), ()))):
                     raise RebuildRequired(f"Current admrule body regression: {metadata['행정규칙ID']}/{serial}") from cause
             for identity, path, _, serial in own:
-                accepted = cache.CACHE_DIR / 'accepted' / f'{serial}.xml'
-                blob = state.paths[path.encode()]
-                if ((detail := self.detail(serial)) is None or detail.blob != blob) and accepted.exists():
-                    self.dropped.add(serial)  # From here, the detail in the run is not an answer of the source.
-                    self.details.pop(serial, None)
-                    self.capture(serial, accepted.read_bytes())  # A full fetch replaced the detail. The publication restores it.
-                    detail = self.detail(serial)
-                if detail is None or detail.blob != blob:
+                if (detail := self.detail(serial)) is None or detail.blob != state.paths[path.encode()]:
                     raise RebuildRequired(f'Cannot hold admrule {identity}/{serial}: no cached detail gives its document') from cause
             self.holds.append(dict(
                 ids=identities, serials=serials, reason='; '.join(dict.fromkeys(reasons)), bodies=bodies,
@@ -592,7 +583,6 @@ class SourceRun:
                 if path.name not in receipts and not path.name.endswith('.held.xml'):
                     path.unlink()  # The active cache has it now.
         shutil.rmtree(self._unpublished(), ignore_errors=True)
-        shutil.rmtree(cache.CACHE_DIR / 'accepted', ignore_errors=True)  # The active cache agrees with the documents again.
 
 
 def read_detail(serial: str) -> Detail | None:

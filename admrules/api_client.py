@@ -232,7 +232,6 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
     if run:
         run.capture(serial_no, raw)
     else:
-        cache.keep_accepted(serial_no, raw)
         cache.put_detail(serial_no, raw)
     return raw
 

@@ -60,17 +60,6 @@ def put_detail(serial_no: str, content: bytes) -> None:
     atomic_write_bytes(path, content)
 
 
-def keep_accepted(serial_no: str, content: bytes) -> None:
-    """Keep the detail that ``content`` replaces. A daily update can need it to hold the rule (#190).
-
-    The first one since the last daily update is the one of the published document. That update removes the folder.
-    """
-    accepted = CACHE_DIR / "accepted" / _detail_path(str(serial_no)).name
-    if not accepted.exists() and (previous := get_detail(serial_no)) not in (None, content):
-        accepted.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_bytes(accepted, previous)
-
-
 def list_cached_serials() -> list[str]:
     from .source_run import active
     run = active.get()
