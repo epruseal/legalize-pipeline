@@ -478,7 +478,13 @@ build HEAD와 현재 HEAD가 같으면 게시 근거 캐시를 재사용합니�
 
 ## 시행일 기준본 일일 증분
 
-`python -m core.enforcement_update`는 compiler 시행일 빌드(`--commit-date-basis enforcement`)의 bare 저장소를 매일 갱신합니다. 공포일과 발령일 update는 시행일 저장소를 계속 거부합니다. 해석은 compiler binary만 합니다. pipeline은 새 시행일 규칙을 만들지 않습니다.
+> **운영은 이 명령을 쓰지 않습니다.** 운영은 시행일 기준 법령과 행정규칙 저장소를 매일 compiler로 전체 다시 빌드합니다(#64). 이 명령에는 다음 한계가 그대로 남아 있습니다.
+>
+> - 원천이 이미 게시한 행정규칙의 `행정규칙ID`를 바꾸거나(#179) `현행여부`와 `생성일자`를 함께 바꾸면(#196) 갱신을 거부합니다.
+> - 법령의 제명이 바뀐 새 판이 들어와도 갱신을 거부합니다(#198).
+> - 별표를 넣은 저장소에서는 하루치 갱신이 하루 안에 끝나지 않을 수 있습니다(#195).
+
+`python -m core.enforcement_update`는 compiler 시행일 빌드(`--commit-date-basis enforcement`)의 bare 저장소에 캐시의 새 원천을 더합니다. 전체가 아니라 영향을 받는 문서만 빌드하고, 바뀐 판본부터 뒤의 이력을 다시 만듭니다. 공포일과 발령일 update는 시행일 저장소를 계속 거부합니다. 해석은 compiler binary만 합니다. pipeline은 새 시행일 규칙을 만들지 않습니다.
 
 ```bash
 # 공포일 또는 발령일 update가 캐시를 갱신한 뒤 오프라인으로 실행합니다.
