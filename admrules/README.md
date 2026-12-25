@@ -88,6 +88,10 @@ With `--commit`, it also reserves the paths of the files that `HEAD` has and the
 A new rule with the same name gets a suffix, also when the owner of the path leaves it in the same import.
 A rebuild in a repository without a commit does not reserve the paths of an earlier render.
 Before you use `--commit`, make the documents of the work tree the same as in `HEAD`.
+An uncommitted render can also make a later rebuild in the same folder report `FileNotFoundError` (#171).
+This occurs when an ID takes the path of another ID, and the same run then renames or repeals the first ID.
+The run counts an error and does not publish the affected revisions of the other ID.
+Start the rebuild again in a fresh Git repository.
 The output of an import without `--commit` can hide a newer document or another rule of `HEAD`.
 The import does not publish a revision that would replace the hidden document, or a revision of the hidden rule at another path.
 It counts an error. Make the documents the same as in `HEAD`, then run the same command again.
