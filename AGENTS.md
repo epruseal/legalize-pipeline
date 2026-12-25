@@ -153,7 +153,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 | 유효성 검증 | `python -m laws.validate` | frontmatter, Unicode, 정합성 |
 | 판례 캐시 수집 | `python -m precedents.fetch_cache` | API → .cache/precedent/ (병렬) |
 | 판례 변환 | `python -m precedents.import_precedents` | 캐시 → Markdown 변환 |
-| 시행일 증분 | `python -m core.enforcement_update --corpus laws\|admrules` | compiler 시행일 기준본을 부분 빌드와 접미 재생으로 갱신 (README 참조) |
+| 시행일 증분 | `python -m core.enforcement_update --corpus laws\|admrules` | compiler 시행일 기준본을 부분 빌드와 접미 재생으로 갱신 (README 참조). 운영은 쓰지 않음, 매일 전체 재빌드(#64) |
 | 행정규칙 원본 복원 | `python -m core.enforcement_update --corpus admrules --originals DIR --restore-originals` | 게시 원본 보관소를 채우고 상태 ref만 갱신 (README "행정규칙 게시 원본 보관소") |
 | 행정규칙 원본 보존 재빌드 입력 | `python -m core.enforcement_update --corpus admrules --repo BARE --cache DIR --originals DIR --assemble-input NEW_DIR` | 게시 원천은 보관 원본, 그 밖은 캐시 바이트로 전체 빌드 입력 폴더를 만듦 (README "행정규칙 게시 원본 보관소") |
 
