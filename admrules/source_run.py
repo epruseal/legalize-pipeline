@@ -203,6 +203,7 @@ class SourceRun:
 
         # Serials with a reissued rule ID (#116). Keep only this summary, not the publication state.
         self.reissued = {} if repo is None else find_reissued(repo, state, revision_evidence(state))
+        self.cycled_on = None  # The last day whose part of the current details was complete. See refresh_in_turn().
         self.collections = 0  # The update counts each collection of the source.
         self.restart()
 
@@ -219,7 +220,6 @@ class SourceRun:
         self.rows = []  # The rows of the lists.
         self.unclear = []  # The rules without a decision: their IDs, the serials of the answers, and the reason.
         self.holds = []  # The rules that restore_held() puts back, with one item for all connected IDs.
-        self.cycled_on = None  # The day of refresh_in_turn(), if this collection requested the complete part.
         self.answers = {}  # The Detail of each answer of the source, by serial. See restore_held().
         self.forget_decisions()
 
@@ -474,6 +474,7 @@ class SourceRun:
         from core.publication import publication_state, read_blob
         from .identity_reissue import edition
 
+        self.reregistered = {}  # An earlier call can have used an older detail.
         state = publication_state(repo)
         originals, evidence = {serial for _, serial in state.originals}, revision_evidence(state)
         candidates = [(serial, detail) for serial in dict.fromkeys(serials) if serial not in originals

@@ -2,7 +2,7 @@
 
 import argparse
 from contextvars import copy_context
-from datetime import date
+from datetime import date, timedelta
 import logging
 from collections.abc import Collection, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -14,13 +14,14 @@ from zlib import crc32
 from core.attachments import add_rendering_argument, apply_rendering_argument
 from core.counter import Counter
 from core.quota_budget import ensure_headroom
+from core.quota_run import current_run
 
 from . import cache, checkpoint, detail_failure_allowlist
 from .api_client import NoResultError, SourceChanged, UpstreamXMLFailure, get_admrule_detail, live_detail, search_admrules
 from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, VALID_ADMRULE_TYPES
 from .detail_xml import parse_detail
 from .git_engine import committed_serials
-from .snapshot import RebuildRequired, _listed_repeal, _source_date
+from .snapshot import _source_date
 from .source_run import active, check_daily_limit
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,7 @@ CYCLE_DAYS = 60  # The daily updates request each current detail again once in t
 SETTLE_DAYS = 14  # They also request a new revision again this number of days after its issue date.
 CATCH_UP_DAYS = 7  # One run requests the parts of at most this number of days, also after a longer interruption.
 CYCLE_FAILURES = 5  # Requests that fail in a row. Then the run requests no more, because the source does not work.
+CYCLE_RESERVE = 1000  # The cycle keeps this number of requests of the daily limit for the other steps.
 
 
 class _ListChanged(SourceChanged):
@@ -264,10 +266,14 @@ def refresh_in_turn(repo: Path, current: list[dict], today: date) -> None:
     from .source_run import Detail, can_correct, check_refetch_budget, checked_metadata
     from .validate import validate_text
 
-    run, state = active.get(), publication_state(repo)
-    previous = (load_current_snapshot() or {}).get("cycled_on")
-    last = date.fromisoformat(previous).toordinal() if previous else today.toordinal() - 1
-    days = range(max(last, today.toordinal() - CATCH_UP_DAYS) + 1, today.toordinal() + 1)
+    if current_run() is not None:
+        logger.info("Request no part of the current admrule details in a run with a request reservation")
+        return
+    run, state, previous = active.get(), publication_state(repo), load_current_snapshot() or {}
+    # A snapshot from before #192 has no day of a part.
+    last = date.fromisoformat(previous.get("cycled_on") or previous.get("observed_on") or f"{today - timedelta(days=1)}")
+    run.cycled_on = last.isoformat()
+    days = range(max(last.toordinal(), today.toordinal() - CATCH_UP_DAYS) + 1, today.toordinal() + 1)
     parts = {day % CYCLE_DAYS for day in days}
 
     def is_due(row: dict) -> bool:
@@ -275,50 +281,56 @@ def refresh_in_turn(repo: Path, current: list[dict], today: date) -> None:
         return (crc32(row["행정규칙일련번호"].encode()) % CYCLE_DAYS in parts
                 or issued is not None and issued.toordinal() + SETTLE_DAYS in days)
 
-    due = {row["행정규칙일련번호"]: row for row in current if row.get("현행연혁구분") == "현행" and not _listed_repeal(row)
+    due = {row["행정규칙일련번호"]: row for row in current if row.get("현행연혁구분") == "현행"
            and row["행정규칙일련번호"] not in run.observed and is_due(row)}
     evidence, published = revision_evidence(state), {serial: set() for serial in due}
     for identity, serial in state.originals:
         if serial in published:
             published[serial].add(identity)
     run.find_reregistered(repo, due)
-    try:
-        check_refetch_budget(2 * len(due))  # Keep the same number of requests for the other steps.
-    except RuntimeError as exc:
-        logger.warning("Request no part of the current admrule details: %s", exc)
-        return
+
+    def is_usable(row: dict, fresh: Detail, raw: bytes) -> bool:
+        """Tell whether the other steps can use the answer. If the lists show the change, they request it themselves."""
+        serial, metadata, content = fresh.serial, checked_metadata(raw), fresh.render().decode()
+        cached, identities = run.detail(serial), published[serial]
+        return (fresh.has_content and can_correct(metadata, row["행정규칙ID"]) and not validate_text(content)
+                and _source_date(metadata, "발령일자") == _source_date(row, "발령일자")
+                # The document must not lose its annex titles or its ministry.
+                and (b"\0" not in raw or b"\0" in cache.get_detail(serial))
+                and bool(metadata["소관부처명"].strip() or not cached.metadata["소관부처명"].strip())
+                # If history has this revision with another rule ID or another serial, these fields connect them.
+                and (identities == {row["행정규칙ID"]} or edition(content.encode()) == edition(cached.render())))
+
     changed = kept = errors = failures = 0
     # Each day has another order. Thus details that always fail cannot always hide the same details behind them.
     for serial in sorted(due, key=lambda serial: crc32(f"{today} {serial}".encode())):
-        row, cached, identities = due[serial], run.detail(serial), published[serial]
-        if serial in evidence and len(identities) != 1 and serial not in run.reissued.keys() | run.reregistered.keys():
+        if serial in evidence and len(published[serial]) != 1 and serial not in run.reissued.keys() | run.reregistered.keys():
             logger.warning("Keep the cached admrule detail %s: history does not give it one rule ID", serial)
             kept += 1
             continue
         try:
+            check_refetch_budget(CYCLE_RESERVE)
+        except RuntimeError as exc:
+            logger.warning("Stop the requests of this part. The next run requests it again: %s", exc)
+            break
+        try:
             _root, raw = live_detail(serial)
-            fresh, metadata = Detail(serial, raw), checked_metadata(raw)
-            content = fresh.render()
             failures = 0
+            fresh = Detail(serial, raw)
+            usable = is_usable(due[serial], fresh, raw)
         except Exception as exc:
             logger.warning("Keep the cached admrule detail %s: %s", serial, exc)
             errors += 1
-            failures = 0 if isinstance(exc, (NoResultError, RebuildRequired)) else failures + 1
+            failures = 0 if isinstance(exc, NoResultError) else failures + 1
             if failures == CYCLE_FAILURES:
                 logger.warning("Stop after %s failures in a row. The next run requests this part again", failures)
                 break
             continue
-        # The other steps can stop or hold the update for such an answer. If the lists show the change, they request it.
-        # A NUL title would remove the title from the document.
-        if (b"\0" in raw or not fresh.has_content or not can_correct(metadata, row["행정규칙ID"])
-                or _source_date(metadata, "발령일자") != _source_date(row, "발령일자") or validate_text(content.decode())
-                # History has this revision with another rule ID or another serial. These fields connect them.
-                or identities != {row["행정규칙ID"]} and (not edition(content) or edition(content) != edition(cached.render()))):
+        if not usable:
             logger.warning("Keep the cached admrule detail %s: the update cannot use the answer", serial)
             kept += 1
-            continue
-        if raw != cache.get_detail(serial):
-            changed += fresh.blob != cached.blob
+        elif raw != cache.get_detail(serial):
+            changed += fresh.blob != run.detail(serial).blob
             run.capture(serial, raw)
     else:
         run.cycled_on = today.isoformat()

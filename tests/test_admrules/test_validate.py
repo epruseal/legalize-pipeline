@@ -312,6 +312,8 @@ def test_validate_frontmatter_rejects_non_dict_and_bad_attachment_url(tmp_path: 
   - raw
   - 별표구분: 별표
     파일링크: https://example.com/file.hwp
+  - 별표구분: 별표
+    파일링크: https://[/file.hwp
 ---
 
 본문
@@ -321,6 +323,7 @@ def test_validate_frontmatter_rejects_non_dict_and_bad_attachment_url(tmp_path: 
     errors = validate_frontmatter(path)
     assert any("첨부파일[0] must be a dict" in error for error in errors)
     assert any("첨부파일[1].파일링크 must be a law.go.kr URL" in error for error in errors)
+    assert any("첨부파일[2].파일링크 must be a law.go.kr URL" in error for error in errors)
 
 
 def test_validate_frontmatter_accepts_site_relative_attachment_url(tmp_path: Path):

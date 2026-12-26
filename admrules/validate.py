@@ -38,7 +38,10 @@ FORBIDDEN_FRONTMATTER_FIELDS = {
 def _is_law_go_kr_url(url: str) -> bool:
     if url.startswith("/"):
         return True
-    host = urlparse(url).hostname or ""
+    try:
+        host = urlparse(url).hostname or ""
+    except ValueError:
+        return False
     return host == "law.go.kr" or host.endswith(".law.go.kr")
 
 

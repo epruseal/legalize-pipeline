@@ -1,12 +1,14 @@
 """Request the current details again in turn, also when no list shows a change (#192)."""
 
+import json
 import re
 from datetime import timedelta
+from types import SimpleNamespace
 from zlib import crc32
 
 import pytest
 
-from admrules import api_client, cache, fetch_cache, identity_reissue, snapshot, update
+from admrules import api_client, cache, fetch_cache, identity_reissue, snapshot, source_run, update, validate
 from admrules import publication as publish_module
 from admrules.converter import xml_to_markdown
 from core import publication, quota_budget
@@ -70,14 +72,24 @@ def test_each_current_detail_is_requested_once_in_a_cycle(tmp_path, monkeypatch,
     assert dict(publication.publication_state(world.repo).originals) == originals
 
 
-def test_a_new_revision_is_requested_again_after_two_weeks(tmp_path, monkeypatch):
+def test_the_organization_code_of_a_normal_revision_is_corrected(tmp_path, monkeypatch):
+    """The list does not show the code. A normal revision needs no comparison of the edition fields."""
+    world = start(tmp_path, monkeypatch, {}, 1)
+    world.day, serial = 1, world.serials["둘", "a"]
+    change(world, monkeypatch, serial, lambda raw: raw.replace("1160100", "1160101"))
+    assert [subject for subject, _, _ in world.run()] == [TREE]
+    assert "1160101" in world.documents()[serial][1].decode()
+
+
+@pytest.mark.parametrize("late", [15, 17])  # On days 15 and 16 of the second case, no update runs.
+def test_a_new_revision_is_requested_again_after_two_weeks(tmp_path, monkeypatch, late):
     new = dict(a=PAST, b=rev(day=1))
     world = start(tmp_path, monkeypatch, {"둘": {1: new, 2: dict(a=PAST, b=rev(day=1, file="다른 서식"))}}, 10**6)
     serial, runs = world.serials["둘", "b"], {}
-    for world.day in (1, 2, 14, 15, 16):
+    for world.day in (1, 2, 14, late, late + 1):
         runs[world.day] = ([subject for subject, _, _ in world.run()], list(world.calls))
     assert runs.pop(1)[1] == [serial]
-    assert runs == {2: ([], []), 14: ([], []), 15: ([TREE], [serial]), 16: ([], [])}
+    assert runs == {2: ([], []), 14: ([], []), late: ([TREE], [serial]), late + 1: ([], [])}
     assert world.documents()[serial][1] == xml_to_markdown(world.source(serial)).encode()
 
 
@@ -133,10 +145,18 @@ def test_a_repeated_collection_uses_only_its_own_answers(tmp_path, monkeypatch):
 def test_a_small_rest_of_the_daily_limit_is_for_the_other_steps(tmp_path, monkeypatch, caplog):
     world = start(tmp_path, monkeypatch, {}, 1)
     world.day = 1
-    monkeypatch.setattr(quota_budget, "DEFAULT_DAILY_BUDGET", 2 * len(TITLES))  # The other 30% is a reserve.
-    assert world.run() == [] and world.calls == []
-    assert "Request no part of the current admrule details" in caplog.text
-    monkeypatch.setattr(quota_budget, "DEFAULT_DAILY_BUDGET", 100 * len(TITLES))
+    monkeypatch.setattr(quota_budget, "DEFAULT_DAILY_BUDGET", 2000)  # 30% of it stays, thus 1400 requests are possible.
+    request = world.request
+
+    def charged(url, params):
+        source_run.charge_attempt()
+        return request(url, params)
+
+    monkeypatch.setattr(api_client, "_request", charged)
+    quota_budget.record_requests(1400 - fetch_cache.CYCLE_RESERVE - 2, corpus="laws")
+    assert world.run() == [] and len(world.calls) == 3
+    assert "Stop the requests of this part" in caplog.text
+    monkeypatch.setattr(quota_budget, "DEFAULT_DAILY_BUDGET", 100000)
     world.run()
     assert set(world.calls) == serials(world)
 
@@ -153,6 +173,8 @@ DEFECTS = {
     "no name": ("<행정규칙명>여섯<", "<행정규칙명> <"),
     "unknown type": ("<행정규칙종류>세칙<", "<행정규칙종류>없는 종류<"),
     "organization code": ("1160100", "116-0100"),
+    "no ministry": ("<소관부처명>금융감독원", "<소관부처명>"),
+    "invalid link": ("<별표서식파일링크>/", "<별표서식파일링크>https://[/"),
     "link to another site": ("<별표서식파일링크>/", "<별표서식파일링크>https://example.org/"),
 }
 
@@ -188,6 +210,14 @@ def test_an_answer_that_no_list_explains_changes_nothing(tmp_path, monkeypatch, 
     assert f"Keep the cached admrule detail {serial}" in caplog.text
     assert world.documents()[serial] == before[serial]
     assert (cache.CACHE_DIR / f"{serial}.xml").read_bytes() == cached
+
+
+def test_an_error_in_a_check_of_one_answer_does_not_stop_the_update(tmp_path, monkeypatch, caplog):
+    world = start(tmp_path, monkeypatch, {"다섯": {1: dict(a=OTHER)}}, 1)
+    world.day, serial, check = 1, world.serials["여섯", "a"], validate.validate_text
+    monkeypatch.setattr(validate, "validate_text", lambda text: 1 / 0 if serial in text else check(text))
+    assert [subject for subject, _, _ in world.run()] == [TREE]
+    assert f"Keep the cached admrule detail {serial}: division by zero" in caplog.text
 
 
 @pytest.mark.parametrize("case", ["another rule ID", "smaller serial", "reissued rule ID", "two rule IDs"])
@@ -228,6 +258,80 @@ def test_a_revision_that_history_has_in_another_form_does_not_hold_the_update(tm
         assert "서식 둘" in world.documents()[serial][1].decode()
 
 
+def test_a_change_of_a_registered_again_revision_in_the_list_still_holds_the_rule(tmp_path, monkeypatch):
+    """The cached detail agrees with the publication, but the new detail does not. The cycle must not hide this."""
+    first = dict(a=PAST, c=rev(day=0))
+    world = start(tmp_path, monkeypatch, {"둘": {0: first, 1: dict(a=PAST, b=rev(day=0)), 2: dict(a=PAST, b=rev(day=0, name="{} 새 이름"))}}, 1)
+    world.day = 1
+    world.run()
+    documents = world.documents()
+    world.day = 2
+    assert world.run() == [] and set(world.held()) == {"둘"}
+    assert world.documents() == documents
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_the_first_part_is_not_lost(tmp_path, monkeypatch, published):
+    """A snapshot from before #192 has only the day of the last update."""
+    world = start(tmp_path, monkeypatch, {})
+    world.run()
+    path = cache.CACHE_DIR / snapshot.SNAPSHOT_NAME
+    path.write_text(json.dumps({key: value for key, value in json.loads(path.read_text()).items() if key != "cycled_on"}))
+    world.day = 1
+    with monkeypatch.context() as patch:
+        if published:
+            patch.setattr(fetch_cache, "CYCLE_RESERVE", 10**9)
+            world.run()
+            assert world.calls == []
+        else:
+            patch.setattr(publish_module, "publish", lambda *args: 1 / 0)
+            with pytest.raises(ZeroDivisionError):
+                world.run()
+            assert "cycled_on" not in snapshot.load_current_snapshot()
+    world.day = 2
+    world.run()
+    assert set(world.calls) == part(world, 1) | part(world, 2)
+
+
+def test_the_necessary_details_come_first_and_once(tmp_path, monkeypatch):
+    world = start(tmp_path, monkeypatch, {"둘": {0: dict(a=PAST, b=rev(day=0))}, "셋": {1: dict(a=PAST, b=rev(day=1))}}, 1)
+    world.run()
+    world.day, absent, new = 1, world.serials["둘", "a"], world.serials["셋", "b"]
+    (cache.CACHE_DIR / f"{absent}.xml").unlink()
+    rows = world.rows
+    # The current list also has rows of past revisions.
+    past = [row for row in rows("00000000~99999999") if row["행정규칙일련번호"] == world.serials["셋", "a"]]
+    monkeypatch.setattr(update, "fetch_all_current", lambda date_range=None, **kw: rows(date_range, **kw) + ([] if date_range else past))
+    seen = []
+    turn = fetch_cache.refresh_in_turn
+    monkeypatch.setattr(update, "refresh_in_turn", lambda *args: (seen.extend(world.calls), turn(*args)))
+    world.run()
+    assert seen == [new, absent]
+    assert sorted(world.calls) == sorted({*seen, *(serial for serial in serials(world) if serial != world.serials["셋", "a"]),
+                                          world.serials["둘", "b"]})
+
+
+def test_an_isolated_run_requests_no_part(tmp_path, monkeypatch):
+    world = start(tmp_path, monkeypatch, {}, 1)
+    world.day = 1
+    monkeypatch.setattr(fetch_cache, "current_run", lambda: object())
+    world.run()
+    assert world.calls == [] and "cycled_on" not in snapshot.load_current_snapshot()
+
+
+def test_a_detail_that_already_has_nul_titles_is_corrected(tmp_path, monkeypatch):
+    old, nul = DEFECTS["NUL title"]
+    world = start(tmp_path, monkeypatch, {}, 1)
+    serial = world.serials["둘", "a"]
+    change(world, monkeypatch, serial, lambda raw: raw.replace(old, nul))
+    cache.put_detail(serial, world.source(serial).decode().replace(old, nul).encode())
+    world.run()
+    change(world, monkeypatch, serial, lambda raw: raw.replace(old, nul).replace("금융감독원", "금융위원회"))
+    world.day = 1
+    assert [subject for subject, _, _ in world.run()] == [TREE]
+    assert "금융위원회" in world.documents()[serial][0]
+
+
 @pytest.mark.parametrize("source_works", [True, False])
 def test_failures_in_a_row_end_the_part_of_the_day(tmp_path, monkeypatch, source_works):
     world = start(tmp_path, monkeypatch, {"하나": {1: dict(a=PAST, b=rev(day=1))}}, 1)
@@ -248,6 +352,31 @@ def test_failures_in_a_row_end_the_part_of_the_day(tmp_path, monkeypatch, source
     assert [serial for _, serial, _ in world.run()] == [new]
     assert len(asked) == (len(TITLES) - 1 if source_works else 2)
     assert snapshot.load_current_snapshot()["observed_on"] == f"{FIRST + timedelta(days=1):%Y-%m-%d}"
+
+
+def test_answers_without_a_result_are_not_failures(tmp_path, monkeypatch):
+    world = start(tmp_path, monkeypatch, {}, 1)
+    monkeypatch.setattr(fetch_cache, "CYCLE_FAILURES", 2)
+    monkeypatch.setattr(api_client, "_request", lambda url, params: world.calls.append(params["ID"]) or SimpleNamespace(content=NO_RESULT))
+    world.day = 1
+    assert world.run() == [] and set(world.calls) == serials(world)
+
+
+def test_an_incomplete_part_after_a_repeated_collection_is_requested_again(tmp_path, monkeypatch):
+    world = start(tmp_path, monkeypatch, {"셋": {1: dict(a=PAST, b=rev(day=1, wrong="owner"))}}, 1)
+    world.run()
+    last, turn, turns = snapshot.load_current_snapshot()["cycled_on"], fetch_cache.refresh_in_turn, []
+
+    def second_stops(*args):
+        turns.append(args)
+        if len(turns) == 2:
+            monkeypatch.setattr(fetch_cache, "CYCLE_RESERVE", 10**9)
+        turn(*args)
+
+    monkeypatch.setattr(update, "refresh_in_turn", second_stops)
+    world.day = 1
+    world.run()
+    assert len(turns) == 2 and snapshot.load_current_snapshot()["cycled_on"] == last
 
 
 def test_details_that_always_fail_do_not_hide_the_others(tmp_path, monkeypatch):
