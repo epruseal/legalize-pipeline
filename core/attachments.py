@@ -593,7 +593,7 @@ class Fetcher:
     """Download originals with manual redirects, retries and a fixed request gap.
 
     no_response counts the keys that fetch_key tried with this object and that gave network_error.
-    not_found has the keys that gave HTTP 404 to fetch_key with this object.
+    not_found has the time of the first HTTP 404 of each key that gave one to fetch_key with this object.
     """
 
     def __init__(self, session: requests.Session | None = None, *, delay: float = DEFAULT_DELAY,
@@ -604,7 +604,7 @@ class Fetcher:
         self._clock = clock
         self._last_request: float | None = None
         self.no_response = 0
-        self.not_found: set[str] = set()
+        self.not_found: dict[str, str] = {}
 
     def _get(self, url: str):
         if self._last_request is not None:
@@ -728,6 +728,7 @@ def fetch_key(fetcher: Fetcher, root: Path, key: str, *, retry_failed: bool = Fa
     Then the fetcher also sends no request after MAX_NO_RESPONSE, and the result is not_tried. A key with a 404 from
     this fetcher records its 404 instead.
     With wait_after_404, a recorded 404 gives waiting, and a later run tries the key again until PENDING_PERIOD ends.
+    A transient failure keeps that 404 too, without a second try.
     """
     with locked_key(root, key) as directory:
         meta = read_meta(directory, key)
@@ -744,14 +745,14 @@ def fetch_key(fetcher: Fetcher, root: Path, key: str, *, retry_failed: bool = Fa
         result = FetchResult("failed", 1, reason="http_404", http_status=404)
         if not defer_transient or fetcher.no_response < MAX_NO_RESPONSE:
             answer = fetcher.download(url)
+            if answer.reason == "http_404" and not second_try:
+                fetcher.not_found[key] = _now()
+                return "not_found"
             fetcher.no_response += answer.reason == "network_error"
             if not ((second_try or waits) and is_transient_fetch_reason(answer.reason)):
                 result = answer
         elif not second_try:
             return "not_tried"
-        if result.reason == "http_404" and not second_try:
-            fetcher.not_found.add(key)
-            return "not_found"
         record = {"schema": SCHEMA, "key": key, "url": url, "status": result.status,
                   "fetched_at": _now(), "attempts": result.attempts}
         if result.status == "ok":
@@ -771,8 +772,9 @@ def fetch_key(fetcher: Fetcher, root: Path, key: str, *, retry_failed: bool = Fa
         record.update(reason=result.reason, http_status=result.http_status)
         if wait_after_404 and result.reason == "http_404":
             # min() as above. A transient failure before the 404 also started the period.
-            earlier = (meta if waits else pending) or {}
-            record["first_failed_at"] = min(earlier.get("first_failed_at", record["fetched_at"]), record["fetched_at"])
+            times = [record["fetched_at"], fetcher.not_found.get(key)]
+            times += [earlier["first_failed_at"] for earlier in (meta if waits else None, pending) if earlier]
+            record["first_failed_at"] = min(filter(None, times))
         # Remove convert.json before converted.md, so a concurrent build sees no conversion, not a damaged one.
         for name in ("file.bin", "convert.json", "converted.md"):
             _remove(directory / name)

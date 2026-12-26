@@ -178,7 +178,7 @@ def test_404_is_final_after_the_period(env, days, answer):
         env.now = f"2026-12-{day}T00:00:00Z"
         env.requests.clear()
         assert env.run() == 0
-        assert env.requests == ["31", "31"]
+        assert env.requests == (["31", "31"] if env.reasons["31"] == "http_404" else ["31"])  # Only a 404 gets a second try.
         env.reasons["31"] = answer
     assert env.done() == {"501", "601", "701"}
     meta = attachments.read_meta(env.store.dir("31"), "31")
@@ -196,6 +196,67 @@ def test_one_second_before_the_end_of_the_period_the_404_still_waits(env):
     env.now = "2026-12-03T23:59:59Z"
     assert env.run() == 0
     assert env.done() == {"501", "601"}
+
+
+def test_period_starts_at_the_first_404_of_the_run(env, monkeypatch):
+    """The second try can be hours later. The period must not start again then."""
+    env.put("701", ["31"])
+    env.reasons["31"] = "http_404"
+    for first, second in (("01T09:30", "01T09:45"), ("04T09:30", "04T09:31")):
+        times = iter([f"2026-12-{first}:00Z", f"2026-12-{second}:00Z"])
+        monkeypatch.setattr(attachments, "_now", lambda: next(times))
+        assert env.run() == 0
+    assert attachments.read_meta(env.store.dir("31"), "31")["first_failed_at"] == "2026-12-01T09:30:00Z"
+    assert env.done() == {"501", "601", "701"}
+
+
+def test_first_404_in_the_future_does_not_extend_the_period(env):
+    env.put("701", ["31"])
+    env.reasons["31"] = "http_404"
+    env.now = "2030-01-01T00:00:00Z"  # a wrong clock
+    assert env.run() == 0
+    env.now = "2026-12-01T00:00:00Z"
+    assert env.run() == 0
+    assert attachments.read_meta(env.store.dir("31"), "31")["first_failed_at"] == env.now
+
+
+@pytest.mark.parametrize("stop", ["error", "response limit"])
+def test_404_is_recorded_when_its_document_does_not_complete(env, monkeypatch, capsys, stop):
+    """Without a record, the daily build shows the attachment as not tried, and the period does not start."""
+    env.put("701", ["31", "32", "33", None])
+    env.reasons["31"] = "http_404"
+    if stop == "error":
+        env.reasons["32"] = OSError("the disk is full")
+    else:
+        monkeypatch.setattr(attachments, "MAX_NO_RESPONSE", 1)
+        env.reasons["32"] = "network_error"
+    assert env.run() == (stop == "error")
+    assert env.requests == ["31", "32"] + ["31"] * (stop == "error")
+    assert f"errors={int(stop == 'error')} not_tried={int(stop != 'error')}" in capsys.readouterr().out
+    meta = attachments.read_meta(env.store.dir("31"), "31")
+    assert (meta["reason"], meta["first_failed_at"]) == ("http_404", "2026-12-01T00:00:00Z")
+    assert env.done() == {"501", "601"}
+
+
+def test_waiting_404_is_not_tried_after_the_response_limit(env, monkeypatch, capsys):
+    env.put("702", ["32"])
+    env.reasons["32"] = "http_404"
+    assert env.run() == 0
+    before = (env.store.dir("32") / "meta.json").read_bytes()
+    monkeypatch.setattr(attachments, "MAX_NO_RESPONSE", 1)
+    env.put("701", ["31"])
+    env.reasons["31"] = "network_error"
+    env.requests.clear()
+    assert env.run() == 0
+    assert env.requests == ["31"] and (env.store.dir("32") / "meta.json").read_bytes() == before
+    assert "pending=1 errors=0 not_tried=1" in capsys.readouterr().out
+
+
+def test_link_errors_of_a_document_with_a_second_try_are_counted(env, capsys):
+    env.put("701", ["31", None])
+    env.reasons["31"] = ["http_404", None]
+    assert env.run() == 0
+    assert "failures=(링크오류=1)" in capsys.readouterr().out
 
 
 def test_another_answer_ends_the_tries_of_a_404(env):

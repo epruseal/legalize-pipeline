@@ -150,7 +150,8 @@ def _prepare_new(corpus: Corpus, options: PreparationOptions, delay: float) -> i
     outcomes: dict[str, str] = {}  # by key. Documents can share a key, and one try for each run is enough.
     documents: Counter = Counter()
     failures: Counter = Counter()
-    later = []  # The documents with an attachment that gets its second try after the others.
+    not_found: dict[str, str] = {}  # The first document of each key that gets its second try after the others.
+    later = []  # The documents that wait for these second tries.
 
     def finish(source: str, digest: str, keys: list[str], link_errors: int) -> None:
         states = {outcomes[key] for key in keys}
@@ -179,6 +180,8 @@ def _prepare_new(corpus: Corpus, options: PreparationOptions, delay: float) -> i
                     preparer.check(key)
                 for key in new:
                     outcomes[key] = preparer.prepare(key, source, failures)
+                    if outcomes[key] == "not_found":
+                        not_found[key] = source
                     if outcomes[key] == "not_tried":
                         stopped = True
                         break
@@ -192,15 +195,15 @@ def _prepare_new(corpus: Corpus, options: PreparationOptions, delay: float) -> i
                 later.append((source, digest, keys, link_errors))
             else:
                 finish(source, digest, keys, link_errors)
-        for source, digest, keys, link_errors in later:
-            for key in keys:
-                if outcomes[key] == "not_found":
-                    try:
-                        outcomes[key] = preparer.prepare(key, source, failures)
-                    except (AttachmentCacheError, OSError) as exc:
-                        _error(source, exc)
-                        outcomes[key] = "error"
-            finish(source, digest, keys, link_errors)
+        # Also record the 404 of a document that had an error or that the response limit stopped.
+        for key, source in not_found.items():
+            try:
+                outcomes[key] = preparer.prepare(key, source, failures)
+            except (AttachmentCacheError, OSError) as exc:
+                _error(source, exc)
+                outcomes[key] = "error"
+        for document in later:
+            finish(*document)
     states = Counter(outcomes.values())
     details = ", ".join(f"{label}={count}" for label, count in sorted((+failures).items()))
     print(f"new={len(targets)} done={documents['done']} pending={documents['pending']} errors={documents['errors']} "

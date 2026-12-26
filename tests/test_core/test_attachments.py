@@ -283,6 +283,14 @@ def test_404_is_not_recorded_when_the_run_stops_before_all_first_tries(attachmen
     assert _records(attachment_store, "7") == []  # The next run tries it as a new attachment.
 
 
+def test_fetch_command_has_no_response_limit(attachment_store, preparation):
+    keys = [str(number) for number in range(100, 100 + att.MAX_NO_RESPONSE + 1)]
+    preparation.results.update(dict.fromkeys(keys, "network_error"), **{"7": ["http_404", None]})
+    assert att.run_cli(_key_corpus("7", *keys), ["fetch", "--id", "1"]) == 0
+    assert preparation.calls == ["fetch 7", *(f"fetch {key}" for key in keys), "fetch 7"]
+    assert att.read_meta(attachment_store.dir("7"), "7")["status"] == "ok"
+
+
 def test_fetch_command_tries_a_404_once_more_at_the_end(attachment_store, preparation, capsys):
     preparation.results.update({"6": ["http_404", None], "7": ["http_404", "http_503"]})
     assert att.run_cli(_key_corpus("6", "7", "8"), ["fetch", "--id", "1"]) == 0
