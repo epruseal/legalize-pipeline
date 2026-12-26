@@ -18,7 +18,7 @@ from core.recovery import pending
 from . import absent_published_details, source_run
 from .api_client import Hold
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
-from .fetch_cache import fetch_all_current, fetch_details, listed_history, recover_details, retry_source_change
+from .fetch_cache import fetch_all_current, fetch_details, listed_history, recover_details, refresh_in_turn, retry_source_change
 from .import_admrules import import_from_cache, verify_history
 from .snapshot import RebuildRequired, check_publishable, commit_current_tree, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
 
@@ -345,6 +345,8 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         from . import cache
         _require_published_details(cache, revision_evidence(publication_state(repo)))
     if run is not None:
+        # Request no optional detail before the necessary ones.
+        refresh_in_turn(repo, current, datetime.now(ZoneInfo("Asia/Seoul")).date())
         run.rows = entries + current
         run.restore_held(repo)
     while full_run:

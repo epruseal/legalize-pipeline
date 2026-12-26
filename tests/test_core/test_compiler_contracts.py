@@ -20,6 +20,23 @@ def reset_rendering():
     attachments.reset_rendering()
 
 
+def answer_from_cache(monkeypatch, listed=None):
+    """Let the source answer a request with the cached detail. A request for a revision outside ``listed`` fails the test.
+
+    The update requests each listed revision that is not published yet. It also requests the published details in
+    turn (#192).
+    """
+    from admrules import api_client, cache
+
+    def answer(url, params):
+        raw = cache.get_detail(params['ID'])
+        if raw is None or listed is not None and params['ID'] not in {row['행정규칙일련번호'] for row in listed}:
+            pytest.fail(f"unexpected request: {params['ID']}")
+        return SimpleNamespace(content=raw)
+
+    monkeypatch.setattr(api_client, '_request', answer)
+
+
 @pytest.mark.parametrize('corpus', ['laws', 'admrules'])
 def test_rejected_cli_has_no_attachment_cache_write(tmp_path, monkeypatch, corpus):
     from laws import update as laws_update
@@ -341,11 +358,10 @@ def test_all_repeated_serial_candidates_precede_cache_replace(tmp_path, monkeypa
 
 
 def _review_run(tmp_path, monkeypatch, history):
-    from admrules import api_client, cache, update
+    from admrules import cache, update
     repo, store, manifest = compile_baseline(tmp_path, 'admrules', {'123': rule_xml()})
     monkeypatch.setattr(cache, 'CACHE_DIR', store)
-    # The update requests each listed revision that is not published yet. The source has the cached detail.
-    monkeypatch.setattr(api_client, '_request', lambda url, params: SimpleNamespace(content=cache.get_detail(params['ID'])))
+    answer_from_cache(monkeypatch)
     current = [{'행정규칙ID': 'ABC', '행정규칙일련번호': '123', '현행연혁구분': '현행'}]
     monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: current if kw.get('history') is False else history)
     return repo, store, lambda: update.run(repo=repo, commit=True, compiler_manifest=manifest, compiler_attachments='off')
@@ -411,7 +427,7 @@ def test_unmarked_nonselected_publication_is_not_new(tmp_path, monkeypatch, list
 
 @pytest.mark.parametrize('changed', [False, True])
 def test_legacy_missing_id_keeps_verified_serial_fallback(tmp_path, monkeypatch, changed):
-    from admrules import api_client, cache, snapshot, update
+    from admrules import cache, snapshot, update
     from admrules.import_admrules import import_from_cache
     from core import publication
     from tests.test_admrules.test_snapshot import init_repo
@@ -433,7 +449,7 @@ def test_legacy_missing_id_keeps_verified_serial_fallback(tmp_path, monkeypatch,
         def snapshot(self):
             return 1, 0, 0
     monkeypatch.setattr(update, 'fetch_details', lambda *a, **kw: Counter())
-    monkeypatch.setattr(api_client, '_request', lambda url, params: SimpleNamespace(content=cache.get_detail(params['ID'])))
+    answer_from_cache(monkeypatch)
     head = git(repo, 'rev-parse', 'HEAD')
     body = next(repo.rglob('본문.md')).read_bytes()
     if changed:
@@ -474,6 +490,7 @@ def test_legacy_or_unmarked_publication_is_not_published_again(tmp_path, monkeyp
             return 1, 0, 0
     monkeypatch.setattr(update, 'fetch_details', lambda *a, **kw: Counter())
     monkeypatch.setattr(api_client, 'get_admrule_detail', lambda serial, **kw: cache.get_validated_detail(serial))
+    answer_from_cache(monkeypatch, entries)
     head = git(repo, 'rev-parse', 'HEAD')
     body = next(repo.rglob('본문.md')).read_bytes()
     result = update.run(repo=repo, commit=True)
@@ -536,6 +553,7 @@ def test_actual_compiler_repeal_manifest_uses_event_kind(tmp_path, monkeypatch, 
             def snapshot(self):
                 return 1, 0, 0
         monkeypatch.setattr(update, 'fetch_details', lambda *a, **kw: Counter())
+        answer_from_cache(monkeypatch, current)
         for _ in range(2):
             stats = update.run(repo=repo, commit=True, compiler_manifest=manifest, compiler_attachments='off')
             assert stats['committed'] == stats['errors'] == stats['snapshot_committed'] == 0
@@ -559,6 +577,7 @@ def test_verified_collision_paths_ignore_current_list_order(tmp_path, monkeypatc
     if reverse:
         current.reverse()
     monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: current)
+    answer_from_cache(monkeypatch, current)
     head = git(repo, 'rev-parse', 'HEAD')
     body = {str(p.relative_to(repo)): p.read_bytes() for p in repo.rglob('본문.md')}
     from core.publication import publication_state
@@ -617,8 +636,8 @@ def test_renamed_revision_paths_remain_distinct_and_retry_is_empty(tmp_path, mon
         assert serial == '125' and refresh is True
         return cache.get_validated_detail(serial)
     monkeypatch.setattr(api_client, 'get_admrule_detail', refresh_detail)
-    monkeypatch.setattr(api_client, '_request', lambda *a, **kw: pytest.fail('unexpected request'))
     current = [{'행정규칙ID': 'ABC', '행정규칙일련번호': '125', '현행연혁구분': '현행'}]
+    answer_from_cache(monkeypatch, current)
     monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: current)
     first = update.run(repo=repo, commit=True, compiler_manifest=manifest, compiler_attachments='off')
     assert first['committed'] == 1
@@ -646,7 +665,7 @@ def test_historical_path_checks_do_not_reserve_released_current_paths(tmp_path, 
         assert refresh is True and serial in {row['행정규칙일련번호'] for row in current}
         return cache.get_validated_detail(serial)
     monkeypatch.setattr(api_client, 'get_admrule_detail', refresh)
-    monkeypatch.setattr(api_client, '_request', lambda *a, **kw: pytest.fail('unexpected request'))
+    answer_from_cache(monkeypatch, current)
     def run():
         return update.run(repo=repo, commit=True, workers=1, compiler_manifest=manifest, compiler_attachments='off')
     assert run()['committed'] == 1
@@ -711,7 +730,7 @@ def test_current_owner_moves_before_original_selection_projection(tmp_path, monk
         assert refresh and serial in {row['행정규칙일련번호'] for row in current}
         return cache.get_validated_detail(serial)
     monkeypatch.setattr(api_client, 'get_admrule_detail', refresh)
-    monkeypatch.setattr(api_client, '_request', lambda *a, **kw: pytest.fail('unexpected request'))
+    answer_from_cache(monkeypatch, current)
     def run(*pairs):
         current[:] = [{'행정규칙ID': identity, '행정규칙일련번호': serial, '현행연혁구분': '현행'} for identity, serial in pairs]
         result = update.run(repo=repo, workers=1, commit=True, compiler_manifest=manifest, compiler_attachments='off')
@@ -840,7 +859,7 @@ def test_equal_numeric_serial_restores_planned_path_order(tmp_path, monkeypatch)
         originals = publication_state(repo).originals.copy()
         rows = []
         monkeypatch.setattr(update, 'fetch_all_current', lambda **kw: list(rows))
-        monkeypatch.setattr(api_client, '_request', lambda *a, **kw: pytest.fail('unexpected request'))
+        answer_from_cache(monkeypatch, rows)
         def refresh(serial, *, refresh=False):
             assert refresh and serial in {row['행정규칙일련번호'] for row in rows}
             return cache.get_validated_detail(serial)

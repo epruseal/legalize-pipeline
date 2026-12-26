@@ -272,6 +272,7 @@ class World:
             monkeypatch.setattr(module, "datetime", Clock)
         for module in (fetch_cache, api_client):
             monkeypatch.setattr(module, "sleep", lambda delay: None)
+        monkeypatch.setattr(fetch_cache, "CYCLE_DAYS", 10**6)  # test_cycle.py checks the requests of the cycle.
         monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
         monkeypatch.setattr(update, "fetch_all_current", self.rows)
         monkeypatch.setattr(update, "listed_history", self.listed_history)
@@ -569,11 +570,14 @@ def contents(folder):
             for path in folder.rglob("*") if path.is_file() and "source-evidence" not in path.parts}
 
 
-def test_a_rule_without_a_decision_waits_and_the_others_are_published(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("cycle_days", [10**6, 1])
+def test_a_rule_without_a_decision_waits_and_the_others_are_published(tmp_path, monkeypatch, caplog, cycle_days):
+    """With 1 cycle day, each day requests all current details again. This must not add a hold or a stop (#192)."""
     normal = {day: dict(a=PAST, **{key: rev(day=at, state="current" if at == day else "past") for key, at in zip("bc", range(1, day + 1))})
               for day in (1, 2)}
     world = World(tmp_path, monkeypatch, {**{title: plan for title, (plan, *_) in HOLDS.items()}, "기준": normal})
     monkeypatch.setattr(source_run, "HELD_RULE_LIMIT", len(HOLDS))
+    monkeypatch.setattr(fetch_cache, "CYCLE_DAYS", cycle_days)
     world.publish_first_day()
     world.run()
     own = {title: {world.serials[title, key]: key for key in "abcr"} for title in world.plans}
@@ -611,7 +615,8 @@ def test_a_rule_without_a_decision_waits_and_the_others_are_published(tmp_path, 
                 assert commits == []
 
 
-def test_a_held_revision_is_published_after_it_left_the_window(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cycle_days", [10**6, 1])
+def test_a_held_revision_is_published_after_it_left_the_window(tmp_path, monkeypatch, cycle_days):
     """The daily list has 14 days. The hold keeps the serials that history does not have."""
     first, both = dict(a=PAST), dict(a=A, b=rev(day=1))
     released = dict(a=PAST, b=rev(day=1))
@@ -635,6 +640,7 @@ def test_a_held_revision_is_published_after_it_left_the_window(tmp_path, monkeyp
     }
     world = World(tmp_path, monkeypatch, {title: plan for title, (plan, *_) in cases.items()} | {"기준": {}})
     monkeypatch.setattr(source_run, "HELD_RULE_LIMIT", len(cases))
+    monkeypatch.setattr(fetch_cache, "CYCLE_DAYS", cycle_days)
     world.publish_first_day()
     for world.day in (0, 1, 2, 16, 17, 18, 19, 20, 21):
         commits = world.run()

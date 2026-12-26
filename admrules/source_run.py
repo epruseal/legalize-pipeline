@@ -147,6 +147,12 @@ def checked_metadata(raw: bytes) -> dict:
     return metadata
 
 
+def can_correct(metadata: dict, identity: str) -> bool:
+    """Tell whether a detail can correct the current document of rule ``identity``."""
+    return (metadata['행정규칙ID'] == identity and bool(metadata['행정규칙명'].strip())
+            and metadata['행정규칙종류'] in VALID_ADMRULE_TYPES and not is_repeal_revision(metadata))
+
+
 def blob_id(content: bytes) -> bytes:
     """Return the Git blob ID of ``content``. Two bodies with the same ID are the same bytes."""
     return sha1(b'blob %d\0' % len(content) + content, usedforsecurity=False).hexdigest().encode()
@@ -197,6 +203,7 @@ class SourceRun:
 
         # Serials with a reissued rule ID (#116). Keep only this summary, not the publication state.
         self.reissued = {} if repo is None else find_reissued(repo, state, revision_evidence(state))
+        self.cycled_on = None  # The last day whose part of the current details was complete. See refresh_in_turn().
         self.collections = 0  # The update counts each collection of the source.
         self.restart()
 
@@ -448,9 +455,7 @@ class SourceRun:
             identity = self.targets[serial] = metadata['행정규칙ID']
             if not self.reissued[serial].accepts(serial, identity, xml_to_markdown(raw).encode()):
                 raise RebuildRequired(f'Invalid source detail: {identity}/{serial}')
-        if (metadata['행정규칙ID'] != identity or not metadata['행정규칙명'].strip()
-                or metadata['행정규칙종류'] not in VALID_ADMRULE_TYPES
-                or is_repeal_revision(metadata)):
+        if not can_correct(metadata, identity):
             raise RebuildRequired(f'Invalid source detail: {identity}/{serial}')
 
     def read(self, serial: str) -> bytes:
@@ -469,6 +474,7 @@ class SourceRun:
         from core.publication import publication_state, read_blob
         from .identity_reissue import edition
 
+        self.reregistered = {}  # An earlier call can have used an older detail.
         state = publication_state(repo)
         originals, evidence = {serial for _, serial in state.originals}, revision_evidence(state)
         candidates = [(serial, detail) for serial in dict.fromkeys(serials) if serial not in originals

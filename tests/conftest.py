@@ -246,6 +246,14 @@ def _isolate_shared_state(tmp_path, monkeypatch, _law_repository_paths):
 
 
 @pytest.fixture(autouse=True)
+def _request_all_current_admrule_details(monkeypatch):
+    """Put each current detail in the part of each day, so a test cannot pass on one date and fail on another (#192)."""
+    import admrules.fetch_cache as fetch_cache
+
+    monkeypatch.setattr(fetch_cache, "CYCLE_DAYS", 1)
+
+
+@pytest.fixture(autouse=True)
 def _reset_attachment_rendering():
     """Return attachment rendering to the default off state after every test."""
     import core.attachments as attachments

@@ -273,8 +273,9 @@ def test_partial_detail_write_rolls_back(conflict, monkeypatch):
     assert cache.get_detail('2') is None
 
 
-def test_blank_kind_does_not_publish(conflict):
-    conflict.response = detail('1', kind=' ')
+@pytest.mark.parametrize('blank', ['kind', 'name'])
+def test_blank_kind_or_name_does_not_publish(conflict, blank):
+    conflict.response = detail('1', **{blank: ' '})
     head = git(conflict.repo, 'rev-parse', 'HEAD')
     with pytest.raises(RebuildRequired, match='Invalid source detail'):
         update.run(repo=conflict.repo, commit=True)
