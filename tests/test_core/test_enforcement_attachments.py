@@ -39,7 +39,7 @@ def rule(rid, serial, name, idate, edate, body, keys):
             f'<행정규칙명>{name}</행정규칙명><행정규칙종류>고시</행정규칙종류><소관부처명>행정안전부</소관부처명>'
             f'<발령번호>제{serial}호</발령번호><발령일자>{idate}</발령일자><시행일자>{edate}</시행일자>'
             f'<제개정구분명>일부개정</제개정구분명><현행연혁구분>연혁</현행연혁구분>'
-            f'<조문내용>{body}</조문내용><별표>{units(keys)}</별표></AdmRulService>').encode()
+            f'<조문내용>{body}</조문내용><별표>{units(keys)}</별표><부칙><부칙공포일자>{idate}</부칙공포일자><부칙공포번호>1</부칙공포번호><부칙내용>부칙 &lt;제{serial}호&gt;</부칙내용></부칙></AdmRulService>').encode()
 
 
 SOURCES = {

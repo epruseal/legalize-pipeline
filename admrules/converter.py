@@ -558,6 +558,13 @@ def _plain_text(root: ElementTree.Element) -> str:
     return escape_accidental_markdown_links("\n\n".join(parts))
 
 
+def _addenda_section(root: ElementTree.Element) -> str:
+    """Return the addenda section, or an empty string. The addenda are not body text: `_plain_text` omits them."""
+    addenda = [escape_accidental_markdown_links(normalize_nfc(text))
+               for node in root.findall(".//부칙내용") if (text := (node.text or "").strip())]
+    return "\n\n".join(["\n\n## 부칙", *addenda]) if addenda else ""
+
+
 def _append_blank(lines: list[str]) -> None:
     if lines and lines[-1] != "":
         lines.append("")
@@ -659,4 +666,4 @@ def xml_to_markdown(raw_xml: bytes | str, attachment_metadata: list[dict] | None
         default_flow_style=False,
         width=float("inf"),
     ).strip()
-    return append_section(f"---\n{yaml_text}\n---\n\n{body.strip()}\n", rendered)
+    return append_section(f"---\n{yaml_text}\n---\n\n{body.strip()}{_addenda_section(root)}\n", rendered)

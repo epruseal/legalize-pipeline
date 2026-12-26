@@ -118,6 +118,14 @@ and the Rust `admrule-kr-compiler`.
     `    가\. ...`.
   - Lines that do not match these clear legal-text patterns are preserved
     verbatim after Markdown-link escaping.
+- The addenda follow the body in a `## 부칙` section (#247):
+  - Each non-empty `부칙내용` appears in source order with one blank line between addenda.
+    The renderer removes outer white space and applies NFC and Markdown-link escaping. It keeps all other text and line breaks.
+  - The renderer does not apply the article, paragraph, and item formats to addenda.
+  - `부칙공포일자` and `부칙공포번호` are not rendered, because the source text usually has them in its first line.
+  - A rule without addenda has no section. The section comes before the converted attachments.
+  - An addendum stays in the section when the body has the same text.
+  - Addenda are not body text. They do not change `본문출처`, and they do not satisfy `required_body_ids`.
 - Binary attachments are never written to the Git tree. Attachment frontmatter
   is written under `첨부파일` as link metadata only, with `파일링크` and/or
   `PDF링크` when upstream provides 별표/서식 download links.
