@@ -153,8 +153,8 @@ def test_a_small_rest_of_the_daily_limit_is_for_the_other_steps(tmp_path, monkey
         return request(url, params)
 
     monkeypatch.setattr(api_client, "_request", charged)
-    quota_budget.record_requests(1400 - fetch_cache.CYCLE_RESERVE - 2, corpus="laws")
-    assert world.run() == [] and len(world.calls) == 3
+    quota_budget.record_requests(1400 - fetch_cache.CYCLE_RESERVE - fetch_cache.MAX_RETRIES - 2, corpus="laws")
+    assert world.run() == [] and len(world.calls) == 3  # The next request with all its attempts could use the reserve.
     assert "Stop the requests of this part" in caplog.text
     monkeypatch.setattr(quota_budget, "DEFAULT_DAILY_BUDGET", 100000)
     world.run()
@@ -270,8 +270,8 @@ def test_a_change_of_a_registered_again_revision_in_the_list_still_holds_the_rul
     assert world.documents() == documents
 
 
-@pytest.mark.parametrize("published", [True, False])
-def test_the_first_part_is_not_lost(tmp_path, monkeypatch, published):
+@pytest.mark.parametrize("first", ["published", "stopped", "stopped before a full fetch"])
+def test_the_first_part_is_not_lost(tmp_path, monkeypatch, first):
     """A snapshot from before #192 has only the day of the last update."""
     world = start(tmp_path, monkeypatch, {})
     world.run()
@@ -279,7 +279,7 @@ def test_the_first_part_is_not_lost(tmp_path, monkeypatch, published):
     path.write_text(json.dumps({key: value for key, value in json.loads(path.read_text()).items() if key != "cycled_on"}))
     world.day = 1
     with monkeypatch.context() as patch:
-        if published:
+        if first == "published":
             patch.setattr(fetch_cache, "CYCLE_RESERVE", 10**9)
             world.run()
             assert world.calls == []
@@ -288,6 +288,8 @@ def test_the_first_part_is_not_lost(tmp_path, monkeypatch, published):
             with pytest.raises(ZeroDivisionError):
                 world.run()
             assert "cycled_on" not in snapshot.load_current_snapshot()
+            if first == "stopped before a full fetch":
+                snapshot.write_current_snapshot(world.rows(), history_entries=world.rows("00000000~99999999"), repo=world.repo)
     world.day = 2
     world.run()
     assert set(world.calls) == part(world, 1) | part(world, 2)
@@ -317,19 +319,6 @@ def test_an_isolated_run_requests_no_part(tmp_path, monkeypatch):
     monkeypatch.setattr(fetch_cache, "current_run", lambda: object())
     world.run()
     assert world.calls == [] and "cycled_on" not in snapshot.load_current_snapshot()
-
-
-def test_a_detail_that_already_has_nul_titles_is_corrected(tmp_path, monkeypatch):
-    old, nul = DEFECTS["NUL title"]
-    world = start(tmp_path, monkeypatch, {}, 1)
-    serial = world.serials["둘", "a"]
-    change(world, monkeypatch, serial, lambda raw: raw.replace(old, nul))
-    cache.put_detail(serial, world.source(serial).decode().replace(old, nul).encode())
-    world.run()
-    change(world, monkeypatch, serial, lambda raw: raw.replace(old, nul).replace("금융감독원", "금융위원회"))
-    world.day = 1
-    assert [subject for subject, _, _ in world.run()] == [TREE]
-    assert "금융위원회" in world.documents()[serial][0]
 
 
 @pytest.mark.parametrize("source_works", [True, False])

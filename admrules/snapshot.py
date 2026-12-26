@@ -301,7 +301,8 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
                 "rules": rules, "excluded": excluded, "supplemental": supplemental, "conflicts": conflicts,
                 "required_body_ids": sorted(required), "refreshed_details": refreshed}
     # Only a daily update requests the parts of the cycle (#192). Its last day can differ from the day of this snapshot.
-    if cycled_on := run and run.cycled_on or (previous or {}).get("cycled_on"):
+    # A snapshot from before #192 has only its own day. Keep that day, so that the first part is not lost.
+    if cycled_on := run and run.cycled_on or previous and (previous.get("cycled_on") or previous.get("observed_on")):
         snapshot["cycled_on"] = cycled_on
     if unresolved_history is None:
         # Only a full fetch can add an entry. A daily update keeps the entries that still have no detail.

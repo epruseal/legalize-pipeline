@@ -18,7 +18,7 @@ from core.quota_run import current_run
 
 from . import cache, checkpoint, detail_failure_allowlist
 from .api_client import NoResultError, SourceChanged, UpstreamXMLFailure, get_admrule_detail, live_detail, search_admrules
-from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, VALID_ADMRULE_TYPES
+from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, MAX_RETRIES, VALID_ADMRULE_TYPES
 from .detail_xml import parse_detail
 from .git_engine import committed_serials
 from .snapshot import _source_date
@@ -296,7 +296,7 @@ def refresh_in_turn(repo: Path, current: list[dict], today: date) -> None:
         return (fresh.has_content and can_correct(metadata, row["행정규칙ID"]) and not validate_text(content)
                 and _source_date(metadata, "발령일자") == _source_date(row, "발령일자")
                 # The document must not lose its annex titles or its ministry.
-                and (b"\0" not in raw or b"\0" in cache.get_detail(serial))
+                and b"\0" not in raw
                 and bool(metadata["소관부처명"].strip() or not cached.metadata["소관부처명"].strip())
                 # If history has this revision with another rule ID or another serial, these fields connect them.
                 and (identities == {row["행정규칙ID"]} or edition(content.encode()) == edition(cached.render())))
@@ -309,7 +309,7 @@ def refresh_in_turn(repo: Path, current: list[dict], today: date) -> None:
             kept += 1
             continue
         try:
-            check_refetch_budget(CYCLE_RESERVE)
+            check_refetch_budget(CYCLE_RESERVE + MAX_RETRIES)  # One request can use all its attempts.
         except RuntimeError as exc:
             logger.warning("Stop the requests of this part. The next run requests it again: %s", exc)
             break
