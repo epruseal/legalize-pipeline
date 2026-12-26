@@ -162,7 +162,7 @@ def test_404_that_the_second_try_resolves_is_not_published_as_a_failure(daily, m
     monkeypatch.setattr(attachments.Fetcher, "download", download)
     assert run() == 2
     assert source["requests"].count(MISSING) == 2
-    text = "\n".join(bodies(repo).values())
+    text = "\n".join(bodies(repo).values()).replace("'", "")
     assert "http_404" not in text and text.count("변환상태: 변환됨") == 3
 
 

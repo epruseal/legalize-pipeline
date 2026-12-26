@@ -893,11 +893,21 @@ def test_fetch_content_encoding(tmp_path, encoding, reason):
     assert meta.get("reason") == reason
 
 
-@pytest.mark.parametrize("status,attempts", [(404, 1), (403, 1), (429, 3), (500, 3), (503, 3)])
+@pytest.mark.parametrize("status,attempts", [(403, 1), (429, 3), (500, 3), (503, 3)])
 def test_fetch_http_status(tmp_path, status, attempts):
     meta, session = _fetch_failure(tmp_path, *[FakeResponse(status) for _ in range(attempts)])
     assert (meta["reason"], meta["http_status"], meta["attempts"]) == (f"http_{status}", status, attempts)
     assert len(session.requests) == attempts
+
+
+def test_fetch_404_is_recorded_after_the_second_call(tmp_path):
+    fetcher, session, _ = _fetcher(FakeResponse(404), FakeResponse(404))
+    directory = att.key_dir(tmp_path, "9")
+    assert att.fetch_key(fetcher, tmp_path, "9") == "not_found" and att.read_meta(directory, "9") is None
+    assert len(session.requests) == 1  # No immediate retry.
+    assert att.fetch_key(fetcher, tmp_path, "9") == "failed"
+    meta = att.read_meta(directory, "9")
+    assert (meta["reason"], meta["http_status"], meta["attempts"]) == ("http_404", 404, 1)
 
 
 def test_fetch_retries_then_succeeds(tmp_path):
