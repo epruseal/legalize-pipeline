@@ -202,10 +202,10 @@ def test_period_starts_at_the_first_404_of_the_run(env, monkeypatch):
     """The second try can be hours later. The period must not start again then."""
     env.put("701", ["31"])
     env.reasons["31"] = "http_404"
-    for first, second in (("01T09:30", "01T09:45"), ("04T09:30", "04T09:31")):
-        times = iter([f"2026-12-{first}:00Z", f"2026-12-{second}:00Z"])
-        monkeypatch.setattr(attachments, "_now", lambda: next(times))
-        assert env.run() == 0
+    times = ["01T09:30", "01T09:45", "04T09:30", "04T09:31"]  # one for each request
+    monkeypatch.setattr(attachments, "_now", lambda: f"2026-12-{times[len(env.requests) - 1]}:00Z")
+    assert env.run() == env.run() == 0
+    assert len(env.requests) == 4
     assert attachments.read_meta(env.store.dir("31"), "31")["first_failed_at"] == "2026-12-01T09:30:00Z"
     assert env.done() == {"501", "601", "701"}
 
