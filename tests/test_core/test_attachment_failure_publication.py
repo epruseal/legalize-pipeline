@@ -134,6 +134,9 @@ def test_documents_with_recorded_failures_are_published(daily, caplog):
 def test_failure_states_equal_the_compiler_output(daily, tmp_path, attachment_store):
     corpus, repo, cache, _, run = daily
     assert run() == 2
+    # prepare-new adds this field to a 404. It must not change the output of the compiler (#248).
+    meta = attachments.read_meta(attachment_store.dir(MISSING), MISSING)
+    attachment_store.record(MISSING, "meta.json", {**meta, "first_failed_at": meta["fetched_at"]})
     if corpus == "admrules":
         (cache / "current_snapshot.json").write_text(json.dumps(
             {"schema_version": 1, "observed_on": "2025-01-01", "rules": {"R1": "501", "R2": "601"}}))
@@ -143,6 +146,24 @@ def test_failure_states_equal_the_compiler_output(daily, tmp_path, attachment_st
                    check=True, capture_output=True)
     published, compiled = bodies(repo), bodies(built, "refs/heads/main")
     assert len(published) == 2 and {name: compiled[name] for name in published} == published
+
+
+def test_404_that_the_second_try_resolves_is_not_published_as_a_failure(daily, monkeypatch):
+    """#248."""
+    _, repo, _, source, run = daily
+    fake = attachments.Fetcher.download
+
+    def download(self, url):
+        result = fake(self, url)
+        if attachments.link_key(url) == MISSING:
+            source["reasons"].pop(MISSING, None)  # The next request gets the original.
+        return result
+
+    monkeypatch.setattr(attachments.Fetcher, "download", download)
+    assert run() == 2
+    assert source["requests"].count(MISSING) == 2
+    text = "\n".join(bodies(repo).values()).replace("'", "")
+    assert "http_404" not in text and text.count("변환상태: 변환됨") == 3
 
 
 def test_transient_failure_publishes_on_the_next_run(daily):

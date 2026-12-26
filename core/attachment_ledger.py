@@ -17,7 +17,7 @@ from pathlib import Path
 from .atomic_io import atomic_write_bytes
 from .attachments import (
     AttachmentCacheError, Corpus, Fetcher, PreparationOptions, _count_status, _existing_cache_root, _Preparer,
-    attachment_key, candidate_link, default_cache_root, key_dir,
+    _waits_after_404, attachment_key, candidate_link, default_cache_root, key_dir, read_meta,
 )
 from .enforcement_update import EnforcementUpdateError, SourceDigests, check_input_domain, list_sources
 
@@ -127,9 +127,11 @@ def _write_new_ledger(corpus: Corpus) -> int:
             digest, keys, _ = _read(corpus, path)
             for key in keys:
                 if key not in ready:
+                    directory = key_dir(root, key)
                     counts: Counter = Counter()
-                    _count_status(key_dir(root, key), key, counts, Counter())
-                    ready[key] = not (counts["미수집"] or counts["미변환"])
+                    _count_status(directory, key, counts, Counter())
+                    ready[key] = not (counts["미수집"] or counts["미변환"]
+                                      or _waits_after_404(directory, read_meta(directory, key)))
             line = _line(source, digest)
         except Exception as exc:  # A broken cache file must not stop the other documents.
             _error(source, exc)
@@ -148,7 +150,21 @@ def _prepare_new(corpus: Corpus, options: PreparationOptions, delay: float) -> i
     outcomes: dict[str, str] = {}  # by key. Documents can share a key, and one try for each run is enough.
     documents: Counter = Counter()
     failures: Counter = Counter()
-    with _Preparer(corpus, default_cache_root(), options, Fetcher(delay=delay)) as preparer:
+    not_found: dict[str, str] = {}  # The first document of each key that gets its second try after the others.
+    later = []  # The documents that wait for these second tries.
+
+    def finish(source: str, digest: str, keys: list[str], link_errors: int) -> None:
+        states = {outcomes[key] for key in keys}
+        if "error" in states:
+            documents["errors"] += 1
+        elif states & {"pending", "waiting"}:
+            documents["pending"] += 1
+        else:
+            ledger.add(source, digest)
+            documents["done"] += 1
+            failures["링크오류"] += link_errors
+
+    with _Preparer(corpus, default_cache_root(), options, Fetcher(delay=delay), wait_after_404=True) as preparer:
         for source, path in targets.items():
             try:
                 digest, keys, link_errors = _read(corpus, path)
@@ -164,6 +180,8 @@ def _prepare_new(corpus: Corpus, options: PreparationOptions, delay: float) -> i
                     preparer.check(key)
                 for key in new:
                     outcomes[key] = preparer.prepare(key, source, failures)
+                    if outcomes[key] == "not_found":
+                        not_found[key] = source
                     if outcomes[key] == "not_tried":
                         stopped = True
                         break
@@ -173,17 +191,24 @@ def _prepare_new(corpus: Corpus, options: PreparationOptions, delay: float) -> i
                 continue
             if stopped:
                 break
-            if any(outcomes[key] == "pending" for key in keys):
-                documents["pending"] += 1
+            if any(outcomes[key] == "not_found" for key in keys):
+                later.append((source, digest, keys, link_errors))
             else:
-                ledger.add(source, digest)
-                documents["done"] += 1
-                failures["링크오류"] += link_errors
+                finish(source, digest, keys, link_errors)
+        # Also record the 404 of a document that had an error or that the response limit stopped.
+        for key, source in not_found.items():
+            try:
+                outcomes[key] = preparer.prepare(key, source, failures)
+            except (AttachmentCacheError, OSError) as exc:
+                _error(source, exc)
+                outcomes[key] = "error"
+        for document in later:
+            finish(*document)
     states = Counter(outcomes.values())
     details = ", ".join(f"{label}={count}" for label, count in sorted((+failures).items()))
     print(f"new={len(targets)} done={documents['done']} pending={documents['pending']} errors={documents['errors']} "
           f"not_tried={len(targets) - documents.total()} fetched={states['fetched']} "
-          f"pending_attachments={states['pending']} failures=({details or 'none'})")
+          f"pending_attachments={states['pending'] + states['waiting']} failures=({details or 'none'})")
     return 1 if documents["errors"] else 0
 
 
