@@ -240,12 +240,14 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
 @pytest.mark.parametrize("dates", [("19600101", "19650101"), ("19650101", "20200101"), ("20200101", "20210101")])
 def test_published_document_before_1970_is_not_a_newer_revision(tmp_path, monkeypatch, dates, statuses):
     """The published document has 1970-01-01 for an earlier date (#172)."""
+    from types import SimpleNamespace
     from admrules import api_client
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     details = {serial: detail(serial, issue=date, status=status) for serial, date, status in zip(("1", "2"), dates, statuses)}
     monkeypatch.setattr(api_client, "get_admrule_detail", lambda serial, **kwargs: details[serial])
     monkeypatch.setattr(fetch_cache, "get_admrule_detail", lambda serial, **kwargs: details[serial])
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=details[params["ID"]]))
     repo = tmp_path / "out"
     init_repo(repo)
     cache.put_detail("1", details["1"])
@@ -801,6 +803,7 @@ def test_live_attachment_only_rule_preserves_original_file_links(tmp_path, monke
 
 @pytest.mark.parametrize("entrypoint", ["full", "daily"])
 def test_effective_repeal_supersedes_stale_listing_but_preserves_issued_history(tmp_path, monkeypatch, entrypoint):
+    from types import SimpleNamespace
     from admrules import api_client
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
@@ -825,6 +828,7 @@ def test_effective_repeal_supersedes_stale_listing_but_preserves_issued_history(
         return cache.get_detail(serial)
 
     monkeypatch.setattr(api_client, "get_admrule_detail", live)
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=live(params["ID"], refresh=True)))
     if entrypoint == "full":
         monkeypatch.setattr(fetch_cache, "fetch_all_current",
                             lambda **kw: listed if kw.get("history") is False else [*listed, repeal])

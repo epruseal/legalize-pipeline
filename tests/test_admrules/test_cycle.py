@@ -104,8 +104,9 @@ def test_a_run_requests_the_parts_of_the_days_without_a_publication(tmp_path, mo
         patch.setattr(publish_module, "publish", lambda *args: 1 / 0)
         with pytest.raises(ZeroDivisionError):
             world.run()
-    # A full fetch writes the snapshot of this day, but it requests no part.
-    snapshot.write_current_snapshot(world.rows(), history_entries=world.rows("00000000~99999999"), repo=world.repo)
+    # A full fetch writes the snapshot of this day, but it requests no part. The second one reads the snapshot of the first.
+    for _ in range(2):
+        snapshot.write_current_snapshot(world.rows(), history_entries=world.rows("00000000~99999999"), repo=world.repo)
     assert snapshot.load_current_snapshot()["observed_on"] == f"{FIRST + timedelta(days=2):%Y-%m-%d}"
     world.day = 3
     world.run()
