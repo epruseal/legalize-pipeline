@@ -67,10 +67,14 @@ def validate_frontmatter(file_path: Path) -> list[str]:
 
     if unicodedata.normalize("NFC", str(file_path)) != str(file_path):
         errors.append("Path is not NFC-normalized")
+    return errors + validate_text(text)
 
+
+def validate_text(text: str) -> list[str]:
+    errors = []
     fm, body, parse_errors = _frontmatter_and_body(text)
     if parse_errors:
-        return errors + parse_errors
+        return parse_errors
     assert fm is not None
 
     for field in REQUIRED_FIELDS:

@@ -147,6 +147,12 @@ def checked_metadata(raw: bytes) -> dict:
     return metadata
 
 
+def can_correct(metadata: dict, identity: str) -> bool:
+    """Tell whether a detail can correct the current document of rule ``identity``."""
+    return (metadata['행정규칙ID'] == identity and bool(metadata['행정규칙명'].strip())
+            and metadata['행정규칙종류'] in VALID_ADMRULE_TYPES and not is_repeal_revision(metadata))
+
+
 def blob_id(content: bytes) -> bytes:
     """Return the Git blob ID of ``content``. Two bodies with the same ID are the same bytes."""
     return sha1(b'blob %d\0' % len(content) + content, usedforsecurity=False).hexdigest().encode()
@@ -213,6 +219,7 @@ class SourceRun:
         self.rows = []  # The rows of the lists.
         self.unclear = []  # The rules without a decision: their IDs, the serials of the answers, and the reason.
         self.holds = []  # The rules that restore_held() puts back, with one item for all connected IDs.
+        self.cycled_on = None  # The day of refresh_in_turn(), if this collection requested the complete part.
         self.answers = {}  # The Detail of each answer of the source, by serial. See restore_held().
         self.forget_decisions()
 
@@ -448,9 +455,7 @@ class SourceRun:
             identity = self.targets[serial] = metadata['행정규칙ID']
             if not self.reissued[serial].accepts(serial, identity, xml_to_markdown(raw).encode()):
                 raise RebuildRequired(f'Invalid source detail: {identity}/{serial}')
-        if (metadata['행정규칙ID'] != identity or not metadata['행정규칙명'].strip()
-                or metadata['행정규칙종류'] not in VALID_ADMRULE_TYPES
-                or is_repeal_revision(metadata)):
+        if not can_correct(metadata, identity):
             raise RebuildRequired(f'Invalid source detail: {identity}/{serial}')
 
     def read(self, serial: str) -> bytes:

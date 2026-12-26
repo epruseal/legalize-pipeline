@@ -166,6 +166,30 @@ compiler 빌드를 처음 인수하는 실행에서는 게시된 과거 판 전�
 
 렌더러를 바꾸면 과거 판의 렌더 결과가 이력과 달라져도 매일의 증분은 알리지 않습니다. 렌더러를 바꾸는 PR에서 이력 전체를 한 번 대조하십시오.
 
+## 현행 상세를 돌아가며 다시 받기
+
+원천이 이미 낸 판의 본문, 첨부 번호나 소관기관을 고쳐도 목록에는 드러나지 않습니다. 그래서 전체 증분 게시는 매일 현행 상세의 일부를 다시 받습니다(#192). 문서가 달라지면 위의 규칙대로 현행 문서만 정정합니다.
+
+- 60일에 한 바퀴를 돕니다. 일련번호와 날짜로 그날의 몫을 정합니다. 캐시 파일의 시각을 쓰지 않으므로 캐시를 옮기거나 복사해도 순서가 바뀌지 않습니다.
+- 발령 뒤 14일이 된 현행판도 그날 한 번 더 받습니다. 원천이 새 판을 낸 뒤 며칠 안에 고치는 일이 많기 때문입니다.
+- 그날의 몫을 끝까지 요청하고 게시하면 스냅샷의 `cycled_on`에 날짜를 적습니다. 다음 실행은 그 뒤의 모든 날의 몫을 받습니다. 한 번에 7일 몫까지이고, 나머지는 다음 바퀴에 받습니다. 같은 날 다시 실행하면 받지 않습니다. 전체 수집과 부분 갱신은 이 날짜를 바꾸지 않습니다.
+- 요청 하나가 실패하면 그 상세는 다음 바퀴에 받습니다. 5건이 잇달아 실패하면 요청을 멈추고, 다음 실행이 그 몫을 다시 받습니다. 요청 순서는 날마다 다릅니다. 늘 실패하는 상세가 같은 상세를 계속 가리지 않게 하려는 것입니다.
+- 일일 한도나 예약의 잔량이 그날 몫의 두 배보다 적으면 요청하지 않고 다음 실행으로 넘깁니다. 게시에 꼭 필요한 요청을 먼저 보장합니다.
+- 이 값들은 우리가 정했습니다. 원천이 밝힌 값이 아닙니다. 날짜와 건수는 `fetch_cache.py`의 `CYCLE_DAYS`, `SETTLE_DAYS`, `CATCH_UP_DAYS`, `CYCLE_FAILURES`입니다.
+
+다시 받은 답 때문에 정기 증분이 멈추거나 규칙을 [보류](#판단할-수-없는-규칙의-보류)하지 않게, 아래의 답은 쓰지 않고 저장된 상세를 둡니다. 로그에 `Keep the cached admrule detail <일련번호>: 이유`를 남깁니다. 같은 변경이 목록에도 드러나면 다른 단계가 그 상세를 받아 처리합니다.
+
+- 요청 실패, 무결과, 읽을 수 없는 상세, 폐지, 본문도 원문 첨부도 없는 상세
+- 행정규칙ID나 발령일자가 목록과 다른 상세, 이름이 비었거나 종류를 모르는 상세
+- 만든 문서가 `validate.py`의 검사를 통과하지 못하는 상세
+- 이력에 다른 ID나 다른 일련번호로 있는 판에서 `행정규칙명`, `기관코드`, `발령번호`, `발령일자` 가운데 하나가 바뀐 상세
+
+이력에 원 게시의 ID가 하나로 정해지지 않은 판은 요청하지 않습니다. [행정규칙ID 재발급](#행정규칙id-재발급)에 맞는 판과 더 작은 일련번호로 다시 등록한 판은 받습니다.
+
+끝나면 `admrule cycle done: due=N changed=N kept=N errors=N`을 로그에 남깁니다. `changed`는 문서가 달라진 상세의 수입니다. 실행이 원천을 처음부터 다시 수집하면 그날의 몫도 다시 받습니다.
+
+첨부 렌더링을 켜면 정정할 문서에 확정 실패한 첨부가 있는 날 실행 전체가 멈춥니다(#189). 이 요청으로 정정이 늘면 그런 날도 늘 수 있습니다.
+
 ## 판단할 수 없는 규칙의 보류
 
 전체 증분 게시는 원천의 답이 모두 정상인데 한 규칙에 대해 서로 어긋나면 그 규칙만 보류하고 나머지를 게시합니다(사용자 결정, #190). 보류한 규칙의 현행 문서, 현행 선택과 상세 캐시는 지난번 그대로 둡니다. 새 판과 폐지는 이력에도, 복구 대기에도 넣지 않습니다. 전체 수집, 부분 갱신과 직접 import는 보류하지 않고 중단합니다.
@@ -282,7 +306,7 @@ The pipeline removes that revision only if all of these conditions are true:
 The exclusion records the serial of the repeal and the removed revision in `listed_serial`.
 If the live detail of the listed revision says `Y`, that revision stays current. If the same update also publishes the repeal, it stops with `the current list has a rule with a published repeal`. An unavailable repeal, a conflicting detail or a difference between the two lists stops the update.
 The pipeline saves `.cache/admrule/current_snapshot.json` after all selected details are available.
-Its schema contains `schema_version: 1`, `observed_on` (KST date), `rules` (ID to serial), `excluded`, `supplemental`, and `conflicts`. It has `unresolved_history` when an entry is pending.
+Its schema contains `schema_version: 1`, `observed_on` (KST date), `rules` (ID to serial), `excluded`, `supplemental`, and `conflicts`. It has `unresolved_history` when an entry is pending. `cycled_on` is the last day whose part of the current details a daily update requested again.
 A missing search row does not prove repeal.
 The pipeline rechecks absent candidates whose latest cached detail says `Y`.
 An amendment that is not in force yet does not replace the revision before it as the candidate.
