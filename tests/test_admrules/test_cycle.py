@@ -6,7 +6,7 @@ from zlib import crc32
 
 import pytest
 
-from admrules import api_client, cache, fetch_cache, snapshot, update
+from admrules import api_client, cache, fetch_cache, identity_reissue, snapshot, update
 from admrules import publication as publish_module
 from admrules.converter import xml_to_markdown
 from core import publication, quota_budget
@@ -148,7 +148,8 @@ DEFECTS = {
     "serial": ("</행정규칙일련번호>", "9</행정규칙일련번호>"),
     "status": ("<현행여부>Y", "<현행여부>?"),
     "two statuses": ("</현행여부>", "</현행여부><현행여부>N</현행여부>"),
-    "NUL title": ("서식 하나", "\0"),
+    # The parser accepts this title and reads it as an empty one. The document would lose its title.
+    "NUL title": ("<별표제목>서식 하나</별표제목>", "<별표단위><별표제목><![CDATA[\0\0]]></별표제목></별표단위>"),
     "no name": ("<행정규칙명>여섯<", "<행정규칙명> <"),
     "unknown type": ("<행정규칙종류>세칙<", "<행정규칙종류>없는 종류<"),
     "organization code": ("1160100", "116-0100"),
@@ -189,7 +190,7 @@ def test_an_answer_that_no_list_explains_changes_nothing(tmp_path, monkeypatch, 
     assert (cache.CACHE_DIR / f"{serial}.xml").read_bytes() == cached
 
 
-@pytest.mark.parametrize("case", ["another rule ID", "smaller serial", "two rule IDs"])
+@pytest.mark.parametrize("case", ["another rule ID", "smaller serial", "reissued rule ID", "two rule IDs"])
 def test_a_revision_that_history_has_in_another_form_does_not_hold_the_update(tmp_path, monkeypatch, caplog, case):
     """The organization code connects the revision to its publication. The lists do not show the code."""
     key = "b" if case == "smaller serial" else "a"
@@ -198,7 +199,7 @@ def test_a_revision_that_history_has_in_another_form_does_not_hold_the_update(tm
     world.day = 1
     assert {subject for subject, _, _ in world.run()} == {TREE}
     serial, before = world.serials["둘", key], world.documents()
-    if case == "two rule IDs":
+    if case in ("reissued rule ID", "two rule IDs"):
         state = publication.publication_state
         identities = [world.identity("둘", item) for item in (A, rev("C"))]
 
@@ -208,16 +209,21 @@ def test_a_revision_that_history_has_in_another_form_does_not_hold_the_update(tm
             return result
 
         monkeypatch.setattr(publication, "publication_state", both)
+    if case == "two rule IDs":
+        monkeypatch.setattr(identity_reissue, "find_reissued", lambda *args: {})  # No rule tells which ID is correct.
     monkeypatch.setattr(fetch_cache, "CYCLE_DAYS", 1)
     change(world, monkeypatch, serial, lambda raw: raw.replace("1160100", "1160101"))
     world.day = 2
     assert world.run() == []
     assert "held" not in world.stats and f"Keep the cached admrule detail {serial}" in caplog.text
     assert world.documents() == before
-    if case != "two rule IDs":
-        # A change that keeps the four fields is a normal correction.
-        change(world, monkeypatch, serial, lambda raw: raw.replace("1160101", "1160100").replace("서식 하나", "서식 둘"))
-        world.day = 3
+    # A change that keeps the four fields is a normal correction, if the correct rule ID is known.
+    change(world, monkeypatch, serial, lambda raw: raw.replace("1160101", "1160100").replace("서식 하나", "서식 둘"))
+    world.day = 3
+    if case == "two rule IDs":
+        assert world.run() == [] and serial not in world.calls
+        assert world.documents() == before
+    else:
         assert [subject for subject, _, _ in world.run()] == [TREE]
         assert "서식 둘" in world.documents()[serial][1].decode()
 

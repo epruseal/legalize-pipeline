@@ -309,6 +309,7 @@ def refresh_in_turn(repo: Path, current: list[dict], today: date) -> None:
                 break
             continue
         # The other steps can stop or hold the update for such an answer. If the lists show the change, they request it.
+        # A NUL title would remove the title from the document.
         if (b"\0" in raw or not fresh.has_content or not can_correct(metadata, row["행정규칙ID"])
                 or _source_date(metadata, "발령일자") != _source_date(row, "발령일자") or validate_text(content.decode())
                 # History has this revision with another rule ID or another serial. These fields connect them.
