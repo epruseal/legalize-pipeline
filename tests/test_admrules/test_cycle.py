@@ -75,8 +75,8 @@ def test_each_current_detail_is_requested_once_in_a_cycle(tmp_path, monkeypatch,
 
 def test_the_cycle_of_the_product_requests_only_the_parts_of_the_days(tmp_path, monkeypatch):
     world = start(tmp_path, monkeypatch, {}, PRODUCT_DAYS)
-    world.day = 21
-    world.run()
+    for world.day in (1, 21):  # Without the snapshot of day 1, the second run requests only the part of its own day.
+        world.run()
     parts = set().union(*(part(world, day, PRODUCT_DAYS) for day in range(22 - fetch_cache.CATCH_UP_DAYS, 22)))
     assert set(world.calls) == parts and 0 < len(parts) < len(TITLES)
 
