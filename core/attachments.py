@@ -12,6 +12,7 @@ import contextlib
 import fcntl
 import hashlib
 import http.client
+import itertools
 import json
 import logging
 import math
@@ -48,7 +49,8 @@ MAX_ATTEMPTS = 3
 MAX_REDIRECTS = 3
 DEFAULT_DELAY = 1.0
 DEFAULT_CONVERT_TIMEOUT = 120.0
-# After this period, preparation records a transient fetch failure as a final failure.
+# After this period, preparation records a transient fetch failure as a final failure, and prepare-new stops its new
+# tries of an HTTP 404.
 PENDING_PERIOD = timedelta(days=3)
 # After this number of network_error results, a run stops its tries. Each one can wait for minutes, also
 # when the source stops in the middle of a body.
@@ -415,6 +417,19 @@ def read_pending(directory: Path) -> dict | None:
     return record
 
 
+def _waits_after_404(directory: Path, meta: dict) -> bool:
+    """Tell whether prepare-new must try this attachment again in its next run (#248).
+
+    The source also sends HTTP 404 for an attachment that it has. Only prepare-new writes first_failed_at. A 404
+    without it is final, because an incremental update can have published it.
+    """
+    if meta["status"] != "failed" or meta["reason"] != "http_404" or "first_failed_at" not in meta:
+        return False
+    if not _is_time(meta["first_failed_at"]) or not _is_time(meta["fetched_at"]):
+        raise AttachmentCacheError(f"{directory / 'meta.json'}: invalid time of a 404")
+    return _parse_time(meta["fetched_at"]) - _parse_time(meta["first_failed_at"]) < PENDING_PERIOD
+
+
 def _is_time(value) -> bool:
     try:
         return isinstance(value, str) and bool(_parse_time(value))
@@ -578,6 +593,7 @@ class Fetcher:
     """Download originals with manual redirects, retries and a fixed request gap.
 
     no_response counts the keys that fetch_key tried with this object and that gave network_error.
+    not_found has the keys that gave HTTP 404 to fetch_key with this object.
     """
 
     def __init__(self, session: requests.Session | None = None, *, delay: float = DEFAULT_DELAY,
@@ -588,6 +604,7 @@ class Fetcher:
         self._clock = clock
         self._last_request: float | None = None
         self.no_response = 0
+        self.not_found: set[str] = set()
 
     def _get(self, url: str):
         if self._last_request is not None:
@@ -700,27 +717,41 @@ def _judge_body(content: bytes, headers, attempts: int) -> FetchResult:
 
 
 def fetch_key(fetcher: Fetcher, root: Path, key: str, *, retry_failed: bool = False,
-              defer_transient: bool = False) -> str:
-    """Fetch one key. Return fetched, failed, skipped, pending or not_tried.
+              defer_transient: bool = False, wait_after_404: bool = False) -> str:
+    """Fetch one key. Return fetched, failed, skipped, pending, not_tried, not_found or waiting.
 
+    The first HTTP 404 of a key with this fetcher gives not_found and records nothing. The caller tries the key again
+    after the other keys. If the second try gives a transient failure, the key keeps the 404, so a 404 never becomes
+    pending (#248).
     With defer_transient, a transient failure writes fetch_pending.json and no meta.json, so the next run
     fetches the key again. A transient failure after PENDING_PERIOD becomes a final failure.
-    Then the fetcher also sends no request after MAX_NO_RESPONSE, and the result is not_tried.
+    Then the fetcher also sends no request after MAX_NO_RESPONSE, and the result is not_tried. A key with a 404 from
+    this fetcher records its 404 instead.
+    With wait_after_404, a recorded 404 gives waiting, and a later run tries the key again until PENDING_PERIOD ends.
     """
     with locked_key(root, key) as directory:
         meta = read_meta(directory, key)
+        waits = wait_after_404 and meta is not None and _waits_after_404(directory, meta)
         if meta is not None:
             if meta["status"] == "ok" and _file_matches(directory / "file.bin", meta["sha256"], meta["size"]):
                 return "skipped"
-            if meta["status"] == "failed" and not retry_failed:
+            if meta["status"] == "failed" and not (retry_failed or waits):
                 return "skipped"
         # Read this record before the request. A damaged record must stop the run for every result.
         pending = read_pending(directory) if defer_transient and meta is None else None
-        if defer_transient and fetcher.no_response >= MAX_NO_RESPONSE:
-            return "not_tried"
         url = download_url(key)
-        result = fetcher.download(url)
-        fetcher.no_response += result.reason == "network_error"
+        second_try = key in fetcher.not_found
+        result = FetchResult("failed", 1, reason="http_404", http_status=404)
+        if not defer_transient or fetcher.no_response < MAX_NO_RESPONSE:
+            answer = fetcher.download(url)
+            fetcher.no_response += answer.reason == "network_error"
+            if not ((second_try or waits) and is_transient_fetch_reason(answer.reason)):
+                result = answer
+        elif not second_try:
+            return "not_tried"
+        if result.reason == "http_404" and not second_try:
+            fetcher.not_found.add(key)
+            return "not_found"
         record = {"schema": SCHEMA, "key": key, "url": url, "status": result.status,
                   "fetched_at": _now(), "attempts": result.attempts}
         if result.status == "ok":
@@ -738,12 +769,16 @@ def fetch_key(fetcher: Fetcher, root: Path, key: str, *, retry_failed: bool = Fa
                     {"schema": SCHEMA, "first_failed_at": first, "reason": result.reason}))
                 return "pending"
         record.update(reason=result.reason, http_status=result.http_status)
+        if wait_after_404 and result.reason == "http_404":
+            # min() as above. A transient failure before the 404 also started the period.
+            earlier = (meta if waits else pending) or {}
+            record["first_failed_at"] = min(earlier.get("first_failed_at", record["fetched_at"]), record["fetched_at"])
         # Remove convert.json before converted.md, so a concurrent build sees no conversion, not a damaged one.
         for name in ("file.bin", "convert.json", "converted.md"):
             _remove(directory / name)
         _replace_file(directory / "meta.json", dump_record(record))
         _remove(directory / "fetch_pending.json")
-        return "failed"
+        return "waiting" if wait_after_404 and _waits_after_404(directory, record) else "failed"
 
 
 # ---------------------------------------------------------------------------
@@ -1340,8 +1375,10 @@ def log_attachment_failures(corpus: Corpus, failures: Counter) -> None:
 class _Preparer:
     """Fetch and convert keys with one fetcher and one conversion process. Do not change the rendering mode."""
 
-    def __init__(self, corpus: Corpus, root: Path, options: PreparationOptions, fetcher: Fetcher):
+    def __init__(self, corpus: Corpus, root: Path, options: PreparationOptions, fetcher: Fetcher, *,
+                 wait_after_404: bool = False):
         self.corpus, self.root, self.options, self.fetcher = corpus, root, options, fetcher
+        self.wait_after_404 = wait_after_404
         self.kordoc = resolve_kordoc(options.kordoc)
         self.converter: str | None = None
         self.worker = KordocWorker(self.kordoc)  # Starts on the first conversion.
@@ -1363,9 +1400,15 @@ class _Preparer:
         _count_status(directory, key, Counter(), Counter())
 
     def prepare(self, key: str, document_id: str, failures: Counter) -> str:
-        """Fetch and convert one key. Return the fetch_key result and count a recorded failure."""
+        """Fetch and convert one key. Return the fetch_key result and count a recorded failure.
+
+        After not_found, call this again when the other keys are done.
+        """
         directory = key_dir(self.root, key)
-        outcome = fetch_key(self.fetcher, self.root, key, retry_failed=self.options.retry_failed, defer_transient=True)
+        outcome = fetch_key(self.fetcher, self.root, key, retry_failed=self.options.retry_failed, defer_transient=True,
+                            wait_after_404=self.wait_after_404)
+        if outcome == "not_found":
+            return outcome
         if outcome == "not_tried":
             logger.error("%s fetch stops before attachment %s of document %s: %d attachments gave no response",
                          self.corpus.name, key, document_id, self.fetcher.no_response)
@@ -1407,11 +1450,14 @@ def _prepare_attachments(corpus: Corpus, ids: list[str], options: PreparationOpt
             preparer.check(key)
         if options.retry_failed:
             _forget_prepared(corpus, ids)
-        for key, document_id in keys.items():
-            outcome = preparer.prepare(key, document_id, failures)
+        not_found: list[str] = []  # These keys get their second try after the others. The loop reads what it adds.
+        for key in itertools.chain(keys, not_found):
+            outcome = preparer.prepare(key, keys[key], failures)
             if outcome == "not_tried":
                 stopped = True
                 break
+            if outcome == "not_found":
+                not_found.append(key)
             # Try the other keys after a pending one too, so that one waiting period covers all of them.
             pending += outcome == "pending"
     if pending or stopped:
@@ -1566,11 +1612,17 @@ def run_cli(corpus: Corpus, argv: list[str] | None = None) -> int:
             print(f"{reason}: {count}")
     elif args.command == "fetch":
         fetcher = Fetcher(delay=args.delay)
-        for key in keys:
+        not_found: list[str] = []  # These keys get their second try after the others. The loop reads what it adds.
+        for key in itertools.chain(keys, not_found):
             try:
-                outcomes[fetch_key(fetcher, root, key, retry_failed=args.retry_failed)] += 1
+                outcome = fetch_key(fetcher, root, key, retry_failed=args.retry_failed)
             except (AttachmentCacheError, OSError) as exc:
                 errors.append(f"{key}: {exc}")
+                continue
+            if outcome == "not_found":
+                not_found.append(key)
+            else:
+                outcomes[outcome] += 1
         print(" ".join(f"{name}={outcomes[name]}" for name in ("fetched", "failed", "skipped")))
     else:
         kordoc = resolve_kordoc(args.kordoc)

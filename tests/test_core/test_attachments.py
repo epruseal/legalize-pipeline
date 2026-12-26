@@ -37,6 +37,8 @@ def preparation(monkeypatch):
         key = att.link_key(url)
         env.calls.append(f"fetch {key}")
         reason = env.results.get(key)
+        if isinstance(reason, list):  # one result for each request
+            reason = reason.pop(0)
         if reason:
             return att.FetchResult("failed", 3, reason=reason)
         return att.FetchResult("ok", 1, b"%PDF test", "pdf")
@@ -215,6 +217,79 @@ def test_transient_failure_is_tried_again_on_the_next_run(second, expected, atta
     preparation.now = "2026-12-10T00:00:00Z"  # A late next run still tries once before it decides.
     assert att.prepare_attachments(corpus, ["1"], options) == expected
     assert not (attachment_store.dir("7") / "fetch_pending.json").exists()
+
+
+def _records(store, key):
+    return sorted(path.name for path in store.dir(key).glob("*.json"))
+
+
+@pytest.mark.parametrize("second,failures", [
+    (None, {}),
+    ("http_404", {"수집실패:http_404": 1}),
+    ("html_error", {"수집실패:html_error": 1}),
+    ("http_503", {"수집실패:http_404": 1}),  # A 404 does not stop the publication.
+    ("network_error", {"수집실패:http_404": 1}),
+])
+@pytest.mark.parametrize("earlier", ["new", "pending"])
+def test_404_is_tried_once_more_after_the_other_attachments(earlier, second, failures, attachment_store, preparation):
+    if earlier == "pending":
+        attachment_store.record("7", "fetch_pending.json",
+                                {"schema": 1, "first_failed_at": "2026-11-30T00:00:00Z", "reason": "http_503"})
+    preparation.results["7"] = ["http_404", second]
+    corpus, options = _key_corpus("7", "8"), att.PreparationOptions()
+    assert att.prepare_attachments(corpus, ["1"], options) == failures
+    assert [call for call in preparation.calls if call != "convert"] == ["fetch 7", "fetch 8", "fetch 7"]
+    assert _records(attachment_store, "7") == (["meta.json"] if failures else ["convert.json", "meta.json"])
+    assert "first_failed_at" not in att.read_meta(attachment_store.dir("7"), "7")
+    # The recorded result is final for an update. A published document does not change.
+    preparation.calls.clear()
+    preparation.now = "2026-12-02T00:00:00Z"
+    assert att.prepare_attachments(corpus, ["1"], options) == failures
+    assert preparation.calls == []
+
+
+def test_interruption_before_the_second_try_records_no_404(attachment_store, preparation, monkeypatch):
+    preparation.results["7"] = ["http_404"]
+    original = att.Fetcher.download
+
+    def download(self, url):
+        if att.link_key(url) == "8":
+            raise KeyboardInterrupt
+        return original(self, url)
+
+    monkeypatch.setattr(att.Fetcher, "download", download)
+    with pytest.raises(KeyboardInterrupt):
+        att.prepare_attachments(_key_corpus("7", "8"), ["1"], att.PreparationOptions())
+    assert _records(attachment_store, "7") == []
+
+
+def test_404_keeps_its_result_when_the_response_limit_ends_the_requests(attachment_store, preparation):
+    """All other failures become final in this run, so only the 404 could stop the publication."""
+    keys = [str(number) for number in range(100, 100 + att.MAX_NO_RESPONSE)]
+    for key in keys:
+        attachment_store.record(key, "fetch_pending.json",
+                                {"schema": 1, "first_failed_at": "2026-11-01T00:00:00Z", "reason": "network_error"})
+    preparation.results.update(dict.fromkeys(keys, "network_error"), **{"7": "http_404"})
+    assert att.prepare_attachments(_key_corpus("7", *keys), ["1"], att.PreparationOptions()) == {
+        "수집실패:http_404": 1, "수집실패:network_error": len(keys)}
+    assert preparation.calls.count("fetch 7") == 1
+
+
+def test_404_is_not_recorded_when_the_run_stops_before_all_first_tries(attachment_store, preparation):
+    keys = [str(number) for number in range(100, 100 + att.MAX_NO_RESPONSE + 1)]
+    preparation.results.update(dict.fromkeys(keys, "network_error"), **{"7": "http_404"})
+    with pytest.raises(att.AttachmentPending):
+        att.prepare_attachments(_key_corpus("7", *keys), ["1"], att.PreparationOptions())
+    assert _records(attachment_store, "7") == []  # The next run tries it as a new attachment.
+
+
+def test_fetch_command_tries_a_404_once_more_at_the_end(attachment_store, preparation, capsys):
+    preparation.results.update({"6": ["http_404", None], "7": ["http_404", "http_503"]})
+    assert att.run_cli(_key_corpus("6", "7", "8"), ["fetch", "--id", "1"]) == 0
+    assert preparation.calls == ["fetch 6", "fetch 7", "fetch 8", "fetch 6", "fetch 7"]
+    assert capsys.readouterr().out.endswith("fetched=2 failed=1 skipped=0\n")
+    meta = att.read_meta(attachment_store.dir("7"), "7")
+    assert meta["reason"] == "http_404" and "first_failed_at" not in meta
 
 
 def test_fetch_command_records_a_transient_failure_and_clears_the_pending_state(attachment_store, preparation, capsys):
@@ -998,7 +1073,9 @@ def test_refetch_failure_removes_files_before_meta(attachment_store, monkeypatch
     original_remove, original_replace = att._remove, att._replace_file
     monkeypatch.setattr(att, "_remove", lambda path: events.append(("rm", path.name)) or original_remove(path))
     monkeypatch.setattr(att, "_replace_file", lambda path, data: events.append(("write", path.name)) or original_replace(path, data))
-    fetcher, _, _ = _fetcher(FakeResponse(404))
+    fetcher, _, _ = _fetcher(FakeResponse(404), FakeResponse(404))
+    assert att.fetch_key(fetcher, attachment_store.root, "11") == "not_found"
+    assert events == [] and (attachment_store.dir("11") / "converted.md").exists()
     assert att.fetch_key(fetcher, attachment_store.root, "11") == "failed"
     assert events == [("rm", "file.bin"), ("rm", "convert.json"), ("rm", "converted.md"), ("write", "meta.json"),
                       ("rm", "fetch_pending.json")]
@@ -1738,10 +1815,10 @@ def test_cli_unknown_id_is_an_error(attachment_store, capsys):
 
 
 def test_cli_fetch_uses_unique_keys(attachment_store, monkeypatch, capsys):
-    session = FakeSession(FakeResponse(200, PDF), FakeResponse(404))
+    session = FakeSession(FakeResponse(200, PDF), FakeResponse(404), FakeResponse(404))
     monkeypatch.setattr(att, "make_session", lambda: session)
     assert att.run_cli(_corpus(DOCS), ["fetch", "--id", "b", "--id", "a", "--delay", "0"]) == 0
-    assert [url for url, _ in session.requests] == [att.download_url("200"), att.download_url("100")]
+    assert [url for url, _ in session.requests] == [att.download_url(key) for key in ("200", "100", "100")]
     assert capsys.readouterr().out.splitlines()[-1] == "fetched=1 failed=1 skipped=0"
     assert att.read_meta(attachment_store.dir("100"), "100")["reason"] == "http_404"
 
