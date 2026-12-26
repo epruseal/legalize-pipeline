@@ -82,7 +82,7 @@ def test_real_admin_cli_rejects_same_serial_repeal(tmp_path, monkeypatch):
     monkeypatch.setattr(update, 'fetch_details', lambda *a, **kw: Counter())
     # The live detail is the same repeal. It does not show that the rule is not current.
     monkeypatch.setattr(api_client, 'get_admrule_detail', lambda serial, **kw: storage.get_detail(serial))
-    monkeypatch.setattr(api_client, '_request', lambda url, params: SimpleNamespace(content=storage.get_detail(params['ID'])))
+    monkeypatch.setattr(api_client, '_request', lambda url, params: SimpleNamespace(content={'200': second}[params['ID']]))
     monkeypatch.setattr(sys, 'argv', ['admrules.update', '--repo', str(repo), '--commit', '--compiler-manifest', str(manifest), '--compiler-attachments', 'off'])
     rejected = False
     try:

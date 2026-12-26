@@ -247,7 +247,7 @@ def test_published_document_before_1970_is_not_a_newer_revision(tmp_path, monkey
     details = {serial: detail(serial, issue=date, status=status) for serial, date, status in zip(("1", "2"), dates, statuses)}
     monkeypatch.setattr(api_client, "get_admrule_detail", lambda serial, **kwargs: details[serial])
     monkeypatch.setattr(fetch_cache, "get_admrule_detail", lambda serial, **kwargs: details[serial])
-    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=details[params["ID"]]))
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content={"2": details["2"]}[params["ID"]]))
     repo = tmp_path / "out"
     init_repo(repo)
     cache.put_detail("1", details["1"])
@@ -828,7 +828,8 @@ def test_effective_repeal_supersedes_stale_listing_but_preserves_issued_history(
         return cache.get_detail(serial)
 
     monkeypatch.setattr(api_client, "get_admrule_detail", live)
-    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=live(params["ID"], refresh=True)))
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(
+        content=live(params["ID"], refresh=True) if params["ID"] in ("1", "3") else pytest.fail("unexpected request")))
     if entrypoint == "full":
         monkeypatch.setattr(fetch_cache, "fetch_all_current",
                             lambda **kw: listed if kw.get("history") is False else [*listed, repeal])

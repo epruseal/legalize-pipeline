@@ -15,6 +15,7 @@ from core import publication, quota_budget
 from tests.test_admrules.test_daily_series import FIRST, NO_RESULT, PAST, PATH, TREE, A, World, rev
 
 DAYS = 3
+PRODUCT_DAYS = fetch_cache.CYCLE_DAYS  # conftest.py replaces the value in each test.
 TITLES = ["하나", "둘", "셋", "넷", "다섯", "여섯", "일곱", "여덟"]
 OTHER = rev(file="다른 서식")
 
@@ -70,6 +71,14 @@ def test_each_current_detail_is_requested_once_in_a_cycle(tmp_path, monkeypatch,
     assert corrected == [next(day for day in range(1, DAYS + 1) if serial in part(world, day))]
     assert world.documents()[serial] == (PATH.format("둘"), xml_to_markdown(world.source(serial)).encode())
     assert dict(publication.publication_state(world.repo).originals) == originals
+
+
+def test_the_cycle_of_the_product_requests_only_the_parts_of_the_days(tmp_path, monkeypatch):
+    world = start(tmp_path, monkeypatch, {}, PRODUCT_DAYS)
+    world.day = 21
+    world.run()
+    parts = set().union(*(part(world, day, PRODUCT_DAYS) for day in range(22 - fetch_cache.CATCH_UP_DAYS, 22)))
+    assert set(world.calls) == parts and 0 < len(parts) < len(TITLES)
 
 
 def test_the_organization_code_of_a_normal_revision_is_corrected(tmp_path, monkeypatch):
