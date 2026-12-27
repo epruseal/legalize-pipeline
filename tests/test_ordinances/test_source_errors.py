@@ -469,9 +469,18 @@ def test_original_right_after_an_error_page_must_match_the_listing(batch, first,
 
 def test_absence_without_an_error_page_is_recorded_after_one_request(batch):
     run, _, _, replies, calls = batch
-    replies["123456"] = response(b"", 404)
+    replies["123456"] = NO_RESULT_XML
     run()
     assert calls.count("123456") == 1 and cache.load_no_result_serials() == {"123456"}
+
+
+def test_404_without_an_error_page_is_not_an_absence(batch):
+    """The source also sends a 404 for a revision that it has (#256)."""
+    run, _, _, replies, calls = batch
+    replies["123456"] = response(b"", 404)
+    with pytest.raises(SystemExit, match="HTTP 404: not_found=1"):
+        run()
+    assert calls.count("123456") == 2 and not cache.load_no_result_serials()
 
 
 def test_absence_in_a_later_run_of_the_same_process_is_recorded(batch):
@@ -479,7 +488,7 @@ def test_absence_in_a_later_run_of_the_same_process_is_recorded(batch):
     replies["123456"] = [page(), response(b"", 404), response(b"", 404)]
     with pytest.raises(SystemExit):
         run()
-    replies["123456"] = response(b"", 404)
+    replies["123456"] = NO_RESULT_XML
     run()
     assert cache.load_no_result_serials() == {"123456"}
 

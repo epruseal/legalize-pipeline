@@ -496,21 +496,31 @@ def test_date_neighbor_brings_its_directory(root, variant):
     assert entry['incremental'] == 'accepted'
 
 
-# The laws compiler can give one qualified path to several identities. A new revision that writes
-# that path between two commits of other identities changes what the later repeal deletes, so
-# every identity on that path replays from the subset build.
+def path_holders(repo, path):
+    """Return the identities with a revision at ``path``."""
+    index = enforcement_update.read_index(enforcement_update.Git(repo), 'refs/heads/main', 'laws')
+    return {identity for identity, paths in index.paths.items() if path in paths}
+
+
+# The laws compiler gives a third law of one name its own path when it has a law ID (compiler#60). A
+# law without a law ID still shares the qualified path; its identity is its MST. A new revision that
+# writes that path between two commits of other identities changes what the later repeal deletes, so
+# every identity on that path replays from the subset build. The repeal 302 has the explicit law ID
+# '301', so it belongs to the identity of the revision 301 and deletes its path. The collector does not
+# store a response without a law ID (#205), so only a test makes this input.
 def test_identities_on_a_shared_path_replay_from_the_subset(root):
     def entry(identity, serial, day, amendment='일부개정'):
         date = f'202101{day:02d}'
         return law(identity, '공통법', serial, date, date, serial, amendment=amendment)
 
-    sources = {'101': entry('000001', '101', 1), '201': entry('000002', '201', 2), '301': entry('000003', '301', 3),
-               '202': entry('000002', '202', 4, '폐지'), '302': entry('000003', '302', 6, '폐지')}
+    sources = {'101': entry('000001', '101', 1), '201': entry('000002', '201', 2), '301': entry('', '301', 3),
+               '202': entry('000002', '202', 4, '폐지'), '302': entry('301', '302', 6, '폐지')}
     repo, manifest, cache = baseline(root, 'laws', sources)
     update(options(root, 'laws', repo, cache, manifest))
-    write(cache / 'detail/401.xml', entry('000004', '401', 5))
+    assert path_holders(repo, 'kr/공통법/법률(법률).md') == {'000002', '301'}
+    write(cache / 'detail/401.xml', entry('', '401', 5))
     entry_ = compare(root, repo, cache, 'laws', 'shared_qualified_path')
-    assert entry_['incremental'] == 'accepted'
+    assert entry_['incremental'] == 'accepted' and path_holders(repo, 'kr/공통법/법률(법률).md') == {'000002', '301', '401'}
     assert not git(repo, 'ls-tree', '-r', 'refs/heads/main', '--', 'kr/공통법/법률(법률).md').strip()
 
 
@@ -601,7 +611,7 @@ def test_admrules_refetch_that_reorders_undated_copies(root, monkeypatch, case):
 
 # Round-9 counterexample (laws): the revision 201 has an empty law ID, so its identity is its MST
 # '201'. The revision 401 has the explicit law ID '201' in another directory. The identity '201'
-# then spans 공통법 and 별개법. A new revision of C in 공통법 must rebuild the shared path closure
+# then spans 공통법 and 별개법, and shares the path of C. A new revision of C must rebuild that closure
 # and compare the whole directories of all core members, or the update refuses an input that the
 # full build accepts.
 def test_laws_empty_law_id_shares_an_identity_with_an_explicit_law_id(root):
@@ -609,10 +619,11 @@ def test_laws_empty_law_id_shares_an_identity_with_an_explicit_law_id(root):
         date = f'202101{day:02d}'
         return law(identity, name, serial, date, date, serial)
 
-    sources = {'101': entry('A', '공통법', '101', 1), '201': entry('', '공통법', '201', 2),
-               '301': entry('C', '공통법', '301', 3), '401': entry('201', '별개법', '401', 4)}
+    sources = {'101': entry('A', '공통법', '101', 1), '201': entry('', '공통법', '201', 3),
+               '301': entry('C', '공통법', '301', 2), '401': entry('201', '별개법', '401', 4)}
     repo, manifest, cache = baseline(root, 'laws', sources)
     update(options(root, 'laws', repo, cache, manifest))
+    assert path_holders(repo, 'kr/공통법/법률(법률).md') == {'C', '201'}
     write(cache / 'detail/302.xml', entry('C', '공통법', '302', 5))
     assert compare(root, repo, cache, 'laws', 'empty_law_id_identity')['incremental'] == 'accepted'
 
@@ -877,17 +888,19 @@ def test_admrules_reused_commit_outside_whole_directories(root, monkeypatch, var
 
 # The m86 counterexample: two law identities share a qualified path and are repealed in turn. The
 # later inline repeal commit deletes the file in the subset, but the baseline has no file left to
-# delete. The full build keeps the history, so the update must accept.
+# delete. The full build keeps the history, so the update must accept. The repeal 302 has the explicit
+# law ID '301', so it belongs to the identity of the revision 301, which has no law ID.
 def test_laws_inline_repeal_of_a_shared_qualified_path(root):
     def entry(identity, serial, name, day, repeal=False):
         date = f'202101{day:02d}'
         return law(identity, name, serial, date, date, serial, amendment='폐지' if repeal else '일부개정')
 
     sources = {'801': entry('', '801', '이웃법', 1), '101': entry('PA', '101', '공통법', 2),
-               '201': entry('801', '201', '공통법', 3), '301': entry('PZ', '301', '공통법', 4),
-               '302': entry('PZ', '302', '공통법', 5, True), '202': entry('801', '202', '공통법', 7, True)}
+               '201': entry('801', '201', '공통법', 3), '301': entry('', '301', '공통법', 4),
+               '302': entry('301', '302', '공통법', 5, True), '202': entry('801', '202', '공통법', 7, True)}
     repo, manifest, cache = baseline(root, 'laws', sources)
     update(options(root, 'laws', repo, cache, manifest))
+    assert path_holders(repo, 'kr/공통법/법률(법률).md') == {'801', '301'}
     write(cache / 'detail/901.xml', law('Y', '이웃법 시행령', '901', '20210106', '20210106', '신규', kind='대통령령'))
     entry_ = compare(root, repo, cache, 'laws', 'inline_repeal_shared_path')
     assert entry_['incremental'] == 'accepted' and entry_['same_history']
@@ -899,11 +912,12 @@ def test_laws_inline_repeal_of_a_shared_qualified_path(root):
 # two keys of rebuilt identities, not only two keys of one identity.
 def test_laws_partial_group_of_two_rebuilt_identities_joins_whole(root):
     sources = {'101': law('000001', '공통법', '101', '20210101', '20210101', '101'),
-               '201': law('000002', '공통법', '201', '20210105', '20210110', '201'),
+               '201': law('', '공통법', '201', '20210105', '20210110', '201'),
                '301': law('000003', '공통법', '301', '20210102', '20210110', '301'),
                '501': law('000009', '다른법', '501', '', '20210110', '501')}
     repo, manifest, cache = baseline(root, 'laws', sources)
     update(options(root, 'laws', repo, cache, manifest))
-    write(cache / 'detail/401.xml', law('000004', '공통법', '401', '20210120', '20210120', '401'))
+    assert path_holders(repo, 'kr/공통법/법률(법률).md') == {'201', '000003'}
+    write(cache / 'detail/401.xml', law('', '공통법', '401', '20210120', '20210120', '401'))
     entry = compare(root, repo, cache, 'laws', 'partial_group_two_rebuilt_identities')
     assert entry['incremental'] == 'accepted' and entry['same_history']
