@@ -5,7 +5,7 @@ import subprocess
 import pytest
 
 from admrules import cache, snapshot, update
-from admrules.import_admrules import import_from_cache
+from admrules.import_admrules import _defer, import_from_cache
 from core import recovery
 from tests.test_admrules.test_snapshot import detail, init_repo
 
@@ -63,3 +63,17 @@ def test_candidate_keeps_pending_at_final_repo(tmp_path, monkeypatch, failure):
         assert set(recovery.pending(repo)) == {"admrules:1"}
     listing = subprocess.check_output(["git", "-C", str(repo), "worktree", "list", "--porcelain"], text=True)
     assert listing.count("worktree ") == 1
+
+
+def test_only_a_daily_update_accepts_another_id_of_a_waiting_revision(tmp_path):
+    """The ledger compares the serials as numbers."""
+    repo = tmp_path / "repo"
+    _defer(repo, "0105", {"행정규칙ID": "1"}, daily=True)
+    before = recovery.ledger_path(repo).read_bytes()
+    _defer(repo, "105", {"행정규칙ID": "2"}, daily=True)
+    with pytest.raises(recovery.RecoveryStateError, match="Conflicting pending revision"):
+        _defer(repo, "105", {"행정규칙ID": "2"}, daily=False)
+    assert recovery.ledger_path(repo).read_bytes() == before
+    recovery.ledger_path(repo).write_text("{")
+    with pytest.raises(recovery.RecoveryStateError, match="Cannot read"):
+        _defer(repo, "105", {"행정규칙ID": "2"}, daily=True)

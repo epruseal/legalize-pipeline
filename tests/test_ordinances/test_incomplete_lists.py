@@ -93,8 +93,8 @@ def test_incomplete_history_holds_only_that_ordinance(world, caplog, fault, publ
     ("20261001~20261012", ["10", "20", "30"]),  # a run with more --days before the next scheduled run
     ("20261002~20261012", ["10", "30"]),        # the next scheduled run: the documented limit
 ])
-def test_hold_and_the_first_day_of_the_search_period(world, monkeypatch, period, result):
-    """A published ordinance gets only the revisions of the search period."""
+def test_hold_and_the_first_day_of_the_search_period(world, monkeypatch, caplog, period, result):
+    """A published ordinance gets only the revisions of the search period. The run warns about the omission (#263)."""
     source, serials = world
     source.add("10", "A", "가 조례", "20260901")
     monkeypatch.setattr(update, "_date_range", lambda days: "20260901~20260911")
@@ -110,6 +110,7 @@ def test_hold_and_the_first_day_of_the_search_period(world, monkeypatch, period,
     monkeypatch.setattr(update, "_date_range", lambda days: period)
     update.main()
     assert serials() == result
+    assert ("Late ordinance revision ID=A MST=20" in caplog.text) == ("20" not in result)
 
 
 def test_held_ordinance_does_not_change_an_ordinance_without_history(world):

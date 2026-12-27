@@ -305,6 +305,14 @@ def test_source_can_correct_the_date_of_a_published_repeal(tmp_path, monkeypatch
     assert (counters["committed"], counters.get("recovery_pending", 0)) == (int(not waits), int(waits))
 
 
+@pytest.mark.parametrize("identity, kind", [("2", "폐지"), ("1", "제정")])
+def test_another_revision_with_the_serial_of_a_published_repeal_does_not_give_its_date(tmp_path, monkeypatch, identity, kind):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, REPEAL)
+    collector.cached = {"103": ADMRULE.format(id=identity, serial="103", name="대상", date="20200301", kind=kind).encode()}
+    assert collector.run(repo, BODY)["recovery_pending"] == 1
+
+
 @pytest.mark.parametrize(("serial", "waits"), [("102", True), ("104", False)])
 def test_serial_gives_the_order_on_the_day_of_a_repeal(tmp_path, monkeypatch, serial, waits):
     collector = Collector("admrules", monkeypatch)
@@ -346,14 +354,16 @@ def test_ordinance_body_older_than_a_lost_document_is_an_error(tmp_path, monkeyp
     assert git(repo, "rev-parse", "HEAD") == before
 
 
-def test_full_rule_update_does_not_use_the_order_check_of_a_direct_import(tmp_path, monkeypatch):
+@pytest.mark.parametrize("selected", [True, False])
+def test_full_rule_update_publishes_only_a_selected_body_after_a_repeal(tmp_path, monkeypatch, selected):
     collector = Collector("admrules", monkeypatch)
     repo = seeded(collector, tmp_path / "repo", OTHER, REPEAL)
     details = {revision[1]: ADMRULE.format(**dict(zip(("id", "serial", "name", "date", "kind"), revision))).encode()
                for revision in (BODY, REPEAL)}
     monkeypatch.setattr(collector.module.cache, "get_detail", lambda serial, **kwargs: details[serial])
-    counters = collector.module.import_from_cache(repo, serials=list(details), commit=True, original_publications={})
-    assert (counters["committed"], counters.get("recovery_pending", 0)) == (1, 0)
+    counters = collector.module.import_from_cache(repo, serials=list(details), commit=True, original_publications={},
+                                                 selected_serials={BODY[1]} if selected else set())
+    assert (counters["committed"], counters.get("recovery_pending", 0)) == ((1, 0) if selected else (0, 1))
 
 
 def test_first_import_of_a_sha256_repository(tmp_path, monkeypatch):

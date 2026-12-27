@@ -69,12 +69,12 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
             {"자치법규ID": "1", "자치법규일련번호": "current", "자치법규명": "현재 조례", "공포일자": "20260101"},
         ], set()),
     )
-    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False: calls.append(("details", entries, workers, limit, refresh_cached)) or Counter())
+    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, holds=None, held=(): calls.append(("details", entries, workers, limit, refresh_cached)) or Counter())
     monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), set()))
     monkeypatch.setattr(
         update,
         "import_from_cache",
-        lambda repo, limit, commit, serials, skip_dedup: calls.append(("import", repo, limit, commit, serials, skip_dedup))
+        lambda repo, limit, commit, serials, skip_dedup, steps: calls.append(("import", repo, limit, commit, serials, skip_dedup))
         or {"written": 4, "committed": 5, "skipped": 6, "errors": 7},
     )
 
@@ -123,12 +123,12 @@ def test_run_imports_only_uncommitted_serials_for_existing_identity(tmp_path, mo
             {"자치법규ID": "1", "자치법규일련번호": "new", "자치법규명": "현재 조례", "공포일자": "20260102"},
         ], set()),
     )
-    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False: Counter())
+    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, holds=None, held=(): Counter())
     monkeypatch.setattr(update, "_committed_metadata", lambda repo: ({"already"}, {"1"}))
     monkeypatch.setattr(
         update,
         "import_from_cache",
-        lambda repo, limit, commit, serials, skip_dedup: imported.extend(serials)
+        lambda repo, limit, commit, serials, skip_dedup, steps: imported.extend(serials)
         or {"written": 1, "committed": 1, "skipped": 0, "errors": 0},
     )
     monkeypatch.setattr(update, "_date_range", lambda days: "20260101~20260115")
@@ -352,7 +352,7 @@ def test_retry_of_older_revision_does_not_overwrite_newer_revision(tmp_path, mon
     current = next(repo.rglob("본문.md"))
     before = current.read_bytes()
     monkeypatch.setattr(sys, "argv", ["ordinances.update", "--repo", str(repo), "--commit"])
-    with pytest.raises(SystemExit, match="errors=1"):
+    with pytest.raises(SystemExit, match="^3$"):  # The other ordinances are published (#256).
         update.main()
     assert current.read_bytes() == before
 
@@ -369,7 +369,7 @@ def test_daily_backfill_cannot_resurrect_repealed_ordinance(tmp_path, monkeypatc
     assert import_from_cache(repo, commit=True, serials=["12346"])["committed"] == 1
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
     stats = update.run(repo=repo, commit=True)
-    assert stats["errors"] == stats["missing"] == 1
+    assert stats["dropped"] == 1 and stats["errors"] == stats["missing"] == 0
     assert not list(repo.rglob("본문.md"))
     assert head == subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
 

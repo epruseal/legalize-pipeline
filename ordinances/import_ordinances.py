@@ -118,7 +118,12 @@ def import_from_cache(
     commit: bool = False,
     serials: list[str] | None = None,
     skip_dedup: bool = False,
+    steps: list[tuple[str, tuple, tuple]] | None = None,
 ) -> dict[str, int]:
+    """Import the cached revisions. Add each committed revision to ``steps``.
+
+    A step is the identity, the version that was published before, and the committed version.
+    """
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     if commit:
         require_own_repository(repo_dir)
@@ -135,7 +140,7 @@ def import_from_cache(
         reset_path_registry(guard.lost_owners() | {path: identity for identity, paths in documents.items() for path in paths})
         entries = _render_candidates(candidates, counters)
         if entries:
-            _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup)
+            _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup, steps=steps)
     return counters
 
 
@@ -223,10 +228,20 @@ def _render_candidates(candidates: dict[str, dict], counters: dict[str, int]) ->
 
 def _publish(
     repo_dir: Path, entries: list[dict], latest_paths: dict[str, str], counters: dict[str, int], guard: RevisionGuard,
-    *, commit: bool, skip_dedup: bool,
+    *, commit: bool, skip_dedup: bool, steps: list[tuple[str, tuple, tuple]] | None = None,
 ) -> None:
     index = SerialIndex() if commit and not skip_dedup else None
     committed_serials, published_versions = committed_metadata(repo_dir, index=index) if commit else (set(), {})
+    committed_versions: dict[str, tuple] = {}
+
+    def count_commit(entry: dict, published: tuple) -> None:
+        counters["committed"] += 1
+        if steps is not None:
+            identity, version = entry["identity"], _sort_key(entry)[:2]
+            # After a repeal in this run, ``published`` is again the version from before the run.
+            steps.append((identity, committed_versions.get(identity, published), version))
+            committed_versions[identity] = version
+
     for entry in sorted(entries, key=_sort_key):
         if not skip_dedup and entry["serial"] in committed_serials:
             counters["skipped"] += 1
@@ -245,6 +260,7 @@ def _publish(
                 published = _document_key(current)[1]
             published = max(published or (), guard.newest_lost(entry["identity"]))
             if published and published > _sort_key(entry)[:2]:
+                counters.setdefault("older", []).append(entry["serial"])  # ordinances.update does not stop for it (#256).
                 raise ValueError(
                     f"Older revision {entry['serial']} would replace a newer ordinance; "
                     "rebuild its history in an isolated repository before publication"
@@ -265,7 +281,7 @@ def _publish(
                             index=index,
                             preserve_message=bool(source),
                         ):
-                            counters["committed"] += 1
+                            count_commit(entry, published)
                     continue
 
                 target = repo_dir / rel_path
@@ -285,7 +301,7 @@ def _publish(
                         index=index,
                         stale_paths=stale_paths,
                     ):
-                        counters["committed"] += 1
+                        count_commit(entry, published)
         except Exception:
             logger.exception("Failed importing ordinance ID=%s", entry["ordinance_id"])
             counters["errors"] += 1

@@ -80,6 +80,7 @@ It deletes such a file from `HEAD` only with a revision of the same identity.
 It does not delete a newer revision, and it does not commit or restore other missing files.
 An import with `--limit` or a partial update does not publish a body or a repeal that is older than such a file.
 It also does not publish a body that is older than a published repeal. The revision waits for recovery, and the command fails.
+A full daily update does the same if the rule has no current document and the current selection does not have the revision (#239).
 If the repeal is not in the input, the import reads its date from the detail cache.
 Without a date in the detail, it uses the date of the commit. That date is not before 1970, so a body from before 1970 also waits.
 A repeal that had no source date has 2000-01-01 there.
@@ -110,6 +111,26 @@ A full rebuild with `--commit` cannot continue in that checkout. Start it again 
 import는 게시판보다 과거인 후보를 복구 대기로 보존하고 최신 후보를 계속 처리합니다. 원장은 최종 출력 저장소 옆의 `.{저장소명}.recovery-pending.json`에 있으며 임시 candidate worktree 경로를 사용하지 않습니다. 원장 쓰기 실패는 실행을 차단합니다. 대기는 import 오류나 처리 성공과 구분하며 대기가 남으면 update/import CLI는 비영 종료합니다. 다음 실행에 후보가 없어도 대기는 유지됩니다.
 
 증분 게시의 clean worktree, snapshot 일치, branch 불변 및 fast-forward 검증은 유지합니다. 복구 대기만으로 최신 후보의 fast-forward를 막지는 않지만 snapshot 불일치와 실제 import 오류는 계속 게시를 차단합니다. 실패한 게시 뒤에도 복구 원장은 남습니다. 원장은 성공 checkpoint가 아니며 자동 삭제하지 않습니다. 실제 이력 복구와 운영 전환은 별도 승인 대상입니다.
+
+전체 증분은 두 경우에 판을 복구 대기에 적습니다. 현행 문서보다 이른 판과, 현행 문서가 없는 규칙에서 이미 게시한 폐지보다 이른 본문입니다(#239). 비교는 발령일과 일련번호로 하고 시행일은 보지 않습니다. 현행으로 선택된 판은 폐지와 비교하지 않습니다. 대기 중인 판의 `행정규칙ID`를 원천이 바꾸면 처음 기록을 그대로 두고 `Keep the recovery record of admrule`을 로그에 남깁니다.
+
+기록이 하나라도 남아 있으면 정기 수집은 매일 비영 종료합니다. 다른 판은 그동안에도 데이터 저장소에 커밋합니다. 정기 워크플로(`daily-admrule-update.yml`)로 수집하면 비영 종료한 실행은 push하지 않으므로, 그 커밋이 원격에는 없습니다. 기록을 끝내는 명령은 없으므로 사람이 아래 순서로 끝냅니다. 아래의 게시 브랜치는 다음 수집이 시작하는 브랜치입니다. 워크플로에서는 원격의 기본 브랜치입니다.
+
+1. 원장의 `admrules:<일련번호>` 기록마다 원천의 지금 상세와 목록, 게시 이력에서 그 일련번호를 확인합니다. 규칙ID는 기록과 다를 수 있습니다.
+2. 이력에 없는 판이면 별도 저장소에서 발령일 순서로 넣어 다시 만들고 검증합니다. 운영 저장소는 승인을 받은 뒤 바꿉니다. 이미 게시한 발령을 다시 등록한 판처럼 이력에 넣지 않을 판이면 그 근거를 이슈에 남깁니다.
+3. 아래 가운데 하나를 확인한 기록만 지웁니다.
+   - 게시 브랜치의 이력에 그 일련번호의 게시 커밋이 있습니다. 다른 곳에만 있는 커밋은 게시로 보지 않습니다. 그 커밋의 규칙ID가 기록의 규칙ID나 원천의 지금 규칙ID와 같고, 폐지인지 본문인지도 기록과 같아야 합니다. 다른 규칙의 게시나 폐지 커밋은 이 판의 게시로 보지 않습니다. 시행일에 현행으로 선택되어 게시된 판과, 원천이 규칙ID를 바꾼 뒤 그 ID로 게시된 판도 여기에 듭니다. 뒤의 경우 기록에는 처음 규칙ID가 남아 있습니다.
+   - 이력에 넣지 않기로 정했고, 다음 실행이 그 판을 다시 찾지 않습니다. 발령일이 조회 기간(`--days`)을 지났고, 현행 목록에 연혁 행으로도 없고, `current_snapshot.json`의 `held`와 `released`에도 없어야 합니다. 하나라도 남아 있으면 다음 실행이 다시 적습니다.
+4. 수집이 돌지 않을 때 원장을 백업한 뒤 `revisions`에서 그 키만 지웁니다. 다른 기록과 `schema`는 그대로 둡니다. `revisions`가 비면 대기가 없는 것입니다.
+5. 다음 정기 수집이 `recovery_pending` 없이 끝나는지 확인합니다.
+
+대기 중인 판도 미게시 판이므로 정기 수집이 상세를 다시 요청합니다. 목록에는 있는데 상세가 무결과이면 `Missing live details for ... listed revisions`로 전체를 중단하고, 그날은 다른 판도 커밋하지 않습니다. 원장의 기록을 지워도 풀리지 않습니다. 다음 가운데 하나가 되면 풀립니다.
+
+- 상세가 다시 나옵니다.
+- 원천이 목록에서도 그 판을 거둡니다. 이때는 요청하지 않습니다. 기록은 남으므로 위의 순서로 끝냅니다.
+- 발령일이 조회 기간을 지나고, 현행 목록의 연혁 행에도 없습니다.
+
+이미 게시한 폐지의 상세가 `Invalid source detail`이면 대기 중인 판이 목록에 있는 동안 같은 방식으로 중단합니다. 원천을 확인하고 기다립니다.
 
 import는 상세 XML을 한 건씩 읽고, 렌더한 본문은 대상 저장소 옆의 임시 디렉터리(`.admrule-import-*`)에 두며 메모리에는 정렬용 메타데이터만 남깁니다. candidate worktree(`.admrule-update-*`)도 `/tmp`가 아닌 데이터 저장소의 상위 디렉터리에 만듭니다. `/tmp`가 tmpfs인 머신에서 RAM을 쓰지 않기 위해서입니다. 두 임시 디렉터리는 실행이 끝나면 지웁니다. 전체 rebuild의 spool은 렌더한 본문 전체(수 GB)이므로 데이터 디스크에 그만큼 여유가 있어야 합니다. 비정상 종료 뒤에 남은 디렉터리는 지우고 `git -C <저장소> worktree prune`으로 candidate 등록을 정리합니다. 게시 근거(`core.publication`)는 프로세스에 한 벌만 둡니다. candidate는 같은 tip의 근거를 넘겨받습니다. tip이 바뀌어 근거를 다시 읽을 때는 낡은 사본을 먼저 버립니다. 근거는 이력 blob마다 식별 필드만 보관합니다.
 
@@ -153,7 +174,7 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 현행 문서나 새로 게시할 판이 있는 규칙이 현행 선택에 없으면 이유를 확인합니다. 그 판보다 나중이고 시행일이 된 폐지가 있으면 폐지로 끝난 규칙입니다(#181). 이미 게시한 폐지는 시행일 전이라도 원천에서 한 번 더 확인하고, 지금 원천의 시행일로 정합니다. 폐지 상세가 무결과이면 폐지로 보지 않고 아래처럼 직전 판의 상세로 정합니다. 그 밖에는 현행 문서에 실린 판의 상세를 이번 실행에서 받아, 아래 가운데 하나일 때만 현행 트리에서 뺍니다. 현행 문서가 없으면 새로 게시할 판 가운데 가장 나중 판의 상세를 봅니다. 나머지는 `current identity set differs`로 [보류](#판단할-수-없는-규칙의-보류)합니다. 상세의 행정규칙ID나 `현행여부`가 서로 다른 값으로 둘 이상이거나, `현행여부`가 Y도 N도 아니면 `Invalid source detail`로 중단합니다. 보충 선택과 정정에 쓰는 상세도 같게 봅니다.
 
 - 두 번 모두 무결과이고, 발령일의 연혁 목록에도 없습니다.
-- 같은 ID이고 `현행여부`가 N입니다. 시행일이 오지 않은 제정도 여기에 해당합니다. 이력에는 게시하고 현행 트리에는 넣지 않습니다.
+- 같은 ID이고 `현행여부`가 N입니다. 시행일이 오지 않은 제정도 여기에 해당합니다. 이력에는 게시하고 현행 트리에는 넣지 않습니다. 이미 게시한 폐지보다 이르면 이력에도 게시하지 않고 [복구 대기](#누락-이력-복구-대기)에 적습니다.
 - 다른 ID이고 그 ID가 현행으로 선택됐습니다. 그 ID의 선택판이 같은 일련번호이면 Y, 다른 판이면 N이어야 합니다.
 
 폐지 없이 현행 목록에서 사라진 규칙이 하루에 100개 이상이면 그 규칙의 상세를 요청하기 전에 `Too many administrative rules left the current list`로 중단합니다. 현행 문서가 있는 규칙을 셉니다. 현행 목록 한 쪽(100개)만 빠져도 걸리는 수입니다. 지난 성공 때 이미 확인한 부재는 세지 않습니다. 캐시 상세의 `현행여부`는 보지 않습니다. 목록에 폐지 행이 있으면 그 시행일을 캐시보다 먼저 씁니다. 정말로 많이 사라진 날이면 원천을 확인한 뒤 `snapshot.ABSENT_RULE_LIMIT`을 조정합니다.
@@ -224,7 +245,7 @@ compiler 빌드를 처음 인수하는 실행에서는 게시된 과거 판 전�
 
 보류한 규칙마다 `Hold admrule id=... serial=... (이름) since=... unpublished=...: 이유`를 로그에 남기고, 결과의 `held`에 수를 적고, 비영으로 종료합니다. `current_snapshot.json`의 `held`에는 ID, 문서의 일련번호, 게시하지 않은 일련번호와 발령일, 이유, 시작일을 적습니다. 보류가 풀려 이번 실행에서 게시할 판은 `released`에 한 번 적습니다. 게시 도중 강제 종료되어도 다음 실행이 `held`처럼 그 판을 다시 찾습니다. 브랜치를 옮긴 뒤 작업 트리 확인에서 실패했으면(`CheckoutIncomplete`) 새 기록을 되돌리지 않습니다. 보류를 정하게 한 응답은 `source-evidence/<실행 ID>/<일련번호>.held.xml`에 남깁니다. 이 폴더는 보류가 이어지는 동안 실행마다 하나씩 늘며 자동으로 지우지 않습니다.
 
-다음 실행은 처음부터 다시 판단하므로 원천의 답이 맞으면 저절로 풀리고, 밀린 판을 발령 순서대로 게시합니다. 게시하지 않은 판이 검색 기간을 벗어나면 `held`에 적은 발령일의 연혁 목록에서 찾습니다. 없으면 상세를 받아 지금의 발령일로 한 번 더 찾습니다. 상세가 무결과이면 연혁 목록 전체에서 찾습니다. 목록에도 없으면 원천이 거둔 것으로 보고, 목록에 있으면 중단합니다. 목록에만 없으면 찾을 때까지 보류를 이어 갑니다.
+다음 실행은 처음부터 다시 판단하므로 원천의 답이 맞으면 저절로 풀리고, 밀린 판을 발령 순서대로 게시합니다. 이미 게시한 폐지나 현행 문서보다 이른 판은 [복구 대기](#누락-이력-복구-대기)에 적습니다. 게시하지 않은 판이 검색 기간을 벗어나면 `held`에 적은 발령일의 연혁 목록에서 찾습니다. 없으면 상세를 받아 지금의 발령일로 한 번 더 찾습니다. 상세가 무결과이면 연혁 목록 전체에서 찾습니다. 목록에도 없으면 원천이 거둔 것으로 보고, 목록에 있으면 중단합니다. 목록에만 없으면 찾을 때까지 보류를 이어 갑니다.
 
 ## 원천 응답과 요청 한도
 
