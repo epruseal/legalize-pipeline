@@ -126,11 +126,10 @@ def _row_fields(entry: dict) -> dict:
 
 
 def _older_than_publication(rows: list[dict], repo: Path) -> set[str]:
-    """Return the serials without a detail that the publication would refuse. It decides the others itself.
+    """Return the serials that the publication would refuse.
 
     Many old commits have no date line, so the date of the document decides, as in the publication.
     """
-    rows = [row for row in rows if cache.get_detail(row["자치법규일련번호"], historical=True) is None]
     if not rows:
         return set()
     newest = _committed_metadata(repo)[1]
@@ -196,49 +195,47 @@ def _import_serials(
     return serials
 
 
-def _published_versions(entries: list[dict], metadata: tuple[set[str], dict[str, tuple]]) -> dict[str, tuple]:
-    """Return the newest published version of each ordinance.
+def _unselected_before_range(entries: list[dict], selected: Collection[str], date_range: str) -> list[dict]:
+    """Return the listed revisions that only the start of the search period omits (#263).
 
-    Many old commits have no date line, so the date of the list decides. It is the date that the document has.
-    The commit decides only when the list has no published revision, for example after a new name.
+    They can be older than the publication: the baseline has only one revision of each ordinance.
     """
-    serials, versions = metadata
-    listed: dict[str, tuple] = {}
-    for entry in entries:
-        if entry.get("자치법규일련번호") in serials:
-            identity, version = _document_key(entry)
-            listed[identity] = max(listed.get(identity, version), version)
-    return {**versions, **listed}
+    start = date_range.partition("~")[0]
+    reviewed = deferred_revisions.load_entries()
+    absent = cache.load_no_result_serials()
+    return [
+        entry for entry in entries
+        if (serial := entry.get("자치법규일련번호")) and serial not in selected and serial not in reviewed
+        and "" < _compact_date(entry.get("공포일자", "")) < start
+        and not (serial in absent and cache.get_detail(serial, historical=True) is None)
+    ]
 
 
-def _before_range_and_newer(entry: dict, published: dict[str, tuple], date_range: str) -> bool:
-    """Tell if the search period omits a revision that the publication would still accept (#263)."""
-    identity, version = _document_key(entry)
-    issued = _compact_date(entry.get("공포일자", ""))
-    return identity in published and version > published[identity] and "" < issued < date_range.partition("~")[0]
+def _report_late_revisions(
+    omitted: list[dict], steps: list[tuple[str, tuple, tuple]], held: Collection[str], repo: Path,
+) -> int:
+    """Warn when this run passed an omitted revision, or while a hold still lets it in. Return the count (#263).
 
-
-def _report_late_revisions(late: list[dict], published: dict[str, tuple], held: Collection[str]) -> int:
-    """Warn when a newer revision passed an unselected revision, or while a hold still lets it in (#263).
-
-    A passed revision is older than the publication in the next run, so the warning does not repeat.
+    The publication gives the versions of ``steps``. The next step of an ordinance starts at the end of this one,
+    so a passed revision gives one warning.
     """
-    count = 0
-    for entry in late:
-        identity, version = _document_key(entry)
-        if published[identity] > version:
-            advice = "A newer revision is now published. Only a rebuild can add this revision."
-        elif identity in held:
-            advice = "The ordinance is held. Before the hold ends, a run with more --days can still add this revision."
-        else:
-            continue
-        count += 1
+    passed = {}
+    for identity, before, after in steps:
+        if before:
+            passed.setdefault(identity, []).append((before, after))
+    late = [(entry, "A newer revision is now published. Only a rebuild can add this revision.") for entry in omitted
+            if any(before < _document_key(entry)[1] < after for before, after in passed.get(entry["자치법규ID"], ()))]
+    waiting = [entry for entry in omitted if entry["자치법규ID"] in held]
+    older = _older_than_publication(waiting, repo)
+    late += [(entry, "The ordinance is held. Before the hold ends, a run with more --days can still add this revision.")
+             for entry in waiting if entry["자치법규일련번호"] not in older]
+    for entry, advice in late:
         logger.warning("Late ordinance revision ID=%s MST=%s (%s, %s) is before the search period and is not published. %s",
-                       identity, entry["자치법규일련번호"], entry.get("자치법규명", ""), entry["공포일자"], advice)
-    if count:
-        print(f"::warning title=Late ordinance revisions::{count} revisions are before the search period and are not published. "
+                       entry["자치법규ID"], entry["자치법규일련번호"], entry.get("자치법규명", ""), entry["공포일자"], advice)
+    if late:
+        print(f"::warning title=Late ordinance revisions::{len(late)} revisions are before the search period and are not published. "
               "See \"Late ordinance revision\" in the log.")
-    return count
+    return len(late)
 
 
 def _deferred_serials(serials: list[str]) -> set[str]:
@@ -312,10 +309,9 @@ def run(
         logger.warning("Skipped %s verified unresolved ordinance revisions: %s",
                        len(unresolved), ", ".join(sorted(unresolved)))
         entries = [entry for entry in entries if str(entry.get("자치법규일련번호", "")) not in unresolved]
-    metadata = _committed_metadata(repo) if commit else (set(), {})
     pending = []
     if complete_run:
-        committed_serials, _ = metadata
+        committed_serials, _ = _committed_metadata(repo)
         selected = set(_current_serials(entries))
         pending = [entry for serial, entry in deferred_revisions.load_entries().items()
                    if serial not in committed_serials and entry["자치법규ID"] not in held]
@@ -323,16 +319,6 @@ def run(
     import_serials = _import_serials(entries, repo, date_range, commit=commit, held=held_before)
     import_serials.extend(serial for serial in _current_serials(pending) if serial not in import_serials)
     import_serial_set = set(import_serials)
-    published = _published_versions(entries, metadata)
-    late = [
-        entry for entry in entries
-        if (serial := entry.get("자치법규일련번호"))
-        and serial not in metadata[0]
-        and serial not in import_serial_set
-        and serial not in deferred_revisions.load_entries()
-        and _before_range_and_newer(entry, published, date_range)
-        and not (serial in cache.load_no_result_serials() and cache.get_detail(serial, historical=True) is None)
-    ]
     fetch_entries = [
         entry
         for entry in entries
@@ -344,7 +330,9 @@ def run(
     finally:
         # Also keep the held revisions when the fetch stops with an exception.
         older = _older_than_publication([entry for entry in fetch_entries
-                                         if holds.get(entry.get("자치법규일련번호")) == "HTTP 404"], repo) if commit else set()
+                                         if holds.get(serial := entry.get("자치법규일련번호")) == "HTTP 404"
+                                         # The publication itself decides about a revision with a detail.
+                                         and cache.get_detail(serial, historical=True) is None], repo) if commit else set()
         holds = {serial: reason for serial, reason in holds.items() if serial not in older}
         withheld = _hold_failures(fetch_entries, holds, commit=commit) | older
     cached, fetched, fetch_errors = fetch_counter.snapshot()
@@ -362,12 +350,14 @@ def run(
                 except UnsupportedOrdinanceType:
                     storage_excluded.add(serial)
         attachment_failures = prepare_attachments(ATTACHMENT_CORPUS, [f"history/{serial}" for serial in selected_serials if serial not in storage_excluded], attachment_preparation)
+    steps: list[tuple[str, tuple, tuple]] = []
     import_stats = import_from_cache(
         repo,
         limit=None,
         commit=commit,
         serials=selected_serials,
         skip_dedup=False,
+        steps=steps,
     )
     refused = set(import_stats.pop("older", ()))
     import_stats["errors"] -= len(refused)
@@ -392,16 +382,16 @@ def run(
         **import_stats,
     }
     if commit:
-        metadata = _committed_metadata(repo)
-        committed_serials, _ = metadata
+        committed_serials, _ = _committed_metadata(repo)
         unavailable = {serial for serial in import_serial_set & cache.load_no_result_serials()
                        if cache.get_detail(serial, historical=True) is None}
         missing = import_serial_set - committed_serials - unavailable - deferred - storage_excluded - withheld - older
         stats["missing"] = len(missing)
         if missing:
             logger.error("Selected ordinance revisions are missing from HEAD: %s", ", ".join(sorted(missing)))
+        omitted = _unselected_before_range(entries, committed_serials | import_serial_set, date_range)
         held_identities = {entry["자치법규ID"] for entry in fetch_entries if entry.get("자치법규일련번호") in holds}
-        if count := _report_late_revisions(late, _published_versions(entries, metadata), held_identities):
+        if count := _report_late_revisions(omitted, steps, held_identities, repo):
             stats["late"] = count
     logger.info("ordinance update done: %s", stats)
     if attachment_preparation is not None:

@@ -24,7 +24,7 @@ def test_preparation_excludes_deferred_and_no_result(tmp_path, monkeypatch, fail
     monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: (entries, True))
     monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: (entries, set()))
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
-    monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), {}))
+    monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), set()))
     monkeypatch.setattr(update, "_deferred_serials", lambda serials: {"2"})
     monkeypatch.setattr(update.cache, "load_no_result_serials", lambda: {"3"})
     monkeypatch.setattr(update.cache, "get_detail", lambda *args, **kwargs: None)
@@ -70,11 +70,11 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
         ], set()),
     )
     monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, holds=None, held=(): calls.append(("details", entries, workers, limit, refresh_cached)) or Counter())
-    monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), {}))
+    monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), set()))
     monkeypatch.setattr(
         update,
         "import_from_cache",
-        lambda repo, limit, commit, serials, skip_dedup: calls.append(("import", repo, limit, commit, serials, skip_dedup))
+        lambda repo, limit, commit, serials, skip_dedup, steps: calls.append(("import", repo, limit, commit, serials, skip_dedup))
         or {"written": 4, "committed": 5, "skipped": 6, "errors": 7},
     )
 
@@ -124,11 +124,11 @@ def test_run_imports_only_uncommitted_serials_for_existing_identity(tmp_path, mo
         ], set()),
     )
     monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, holds=None, held=(): Counter())
-    monkeypatch.setattr(update, "_committed_metadata", lambda repo: ({"already"}, {"1": ("2025-01-01", 1)}))
+    monkeypatch.setattr(update, "_committed_metadata", lambda repo: ({"already"}, {"1"}))
     monkeypatch.setattr(
         update,
         "import_from_cache",
-        lambda repo, limit, commit, serials, skip_dedup: imported.extend(serials)
+        lambda repo, limit, commit, serials, skip_dedup, steps: imported.extend(serials)
         or {"written": 1, "committed": 1, "skipped": 0, "errors": 0},
     )
     monkeypatch.setattr(update, "_date_range", lambda days: "20260101~20260115")

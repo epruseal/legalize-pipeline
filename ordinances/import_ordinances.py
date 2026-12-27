@@ -118,7 +118,12 @@ def import_from_cache(
     commit: bool = False,
     serials: list[str] | None = None,
     skip_dedup: bool = False,
+    steps: list[tuple[str, tuple, tuple]] | None = None,
 ) -> dict[str, int]:
+    """Import the cached revisions. Add each committed revision to ``steps``.
+
+    A step is the identity, the version that was published before, and the committed version.
+    """
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     if commit:
         require_own_repository(repo_dir)
@@ -135,7 +140,7 @@ def import_from_cache(
         reset_path_registry(guard.lost_owners() | {path: identity for identity, paths in documents.items() for path in paths})
         entries = _render_candidates(candidates, counters)
         if entries:
-            _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup)
+            _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup, steps=steps)
     return counters
 
 
@@ -223,7 +228,7 @@ def _render_candidates(candidates: dict[str, dict], counters: dict[str, int]) ->
 
 def _publish(
     repo_dir: Path, entries: list[dict], latest_paths: dict[str, str], counters: dict[str, int], guard: RevisionGuard,
-    *, commit: bool, skip_dedup: bool,
+    *, commit: bool, skip_dedup: bool, steps: list[tuple[str, tuple, tuple]] | None = None,
 ) -> None:
     index = SerialIndex() if commit and not skip_dedup else None
     committed_serials, published_versions = committed_metadata(repo_dir, index=index) if commit else (set(), {})
@@ -267,6 +272,8 @@ def _publish(
                             preserve_message=bool(source),
                         ):
                             counters["committed"] += 1
+                            if steps is not None:
+                                steps.append((entry["identity"], published, _sort_key(entry)[:2]))
                     continue
 
                 target = repo_dir / rel_path
@@ -287,6 +294,8 @@ def _publish(
                         stale_paths=stale_paths,
                     ):
                         counters["committed"] += 1
+                        if steps is not None:
+                            steps.append((entry["identity"], published, _sort_key(entry)[:2]))
         except Exception:
             logger.exception("Failed importing ordinance ID=%s", entry["ordinance_id"])
             counters["errors"] += 1

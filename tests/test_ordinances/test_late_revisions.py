@@ -9,7 +9,7 @@ import pytest
 
 from ordinances import cache, detail_failure_allowlist, update
 from tests.test_ordinances.test_incomplete_lists import world  # noqa: F401
-from tests.test_ordinances.test_not_found import ABSENT, hold, period, repository, site  # noqa: F401
+from tests.test_ordinances.test_not_found import ABSENT, period, repository, site  # noqa: F401
 
 PASSED = "A newer revision is now published. Only a rebuild can add this revision."
 HELD = "The ordinance is held. Before the hold ends, a run with more --days can still add this revision."
@@ -168,6 +168,58 @@ def test_old_commit_without_a_date_line(late, commit_day, issued, expected):
                    capture_output=True, env={**os.environ, "GIT_COMMITTER_DATE": f"{commit_day}T12:00:00+09:00"})
     assert update._committed_metadata(repository())[1]["A"] == (commit_day, 10)
     assert warnings() == expected
+
+
+def test_list_without_the_newest_publication_gives_no_second_warning(late):
+    """The publication decides the order. The list can omit a published revision."""
+    source, serials, warnings = late
+    assert warnings() == [("20", PASSED)]
+    source.unlisted.add("30")
+    source.add("40", "A", "가 조례", "20261011")
+    source.status["40"] = 404
+    assert warnings(3) == []
+    source.status.clear()
+    assert warnings() == []
+    assert serials() == ["10", "30", "40"]
+
+
+def test_date_of_the_detail_decides_if_a_revision_passed(late):
+    """The list dates revision 30 after revision 20, but its detail does not."""
+    source, serials, warnings = late
+    source.rows[2]["공포일자"] = "20260915"
+    source.status["30"] = source.request("", {"MST": "30"}).content.decode()
+    source.rows[2]["공포일자"] = "20261010"
+    assert warnings() == []
+    source.add("40", "A", "가 조례", "20261011")
+    assert warnings() == [("20", PASSED)]
+    assert serials() == ["10", "30", "40"]
+
+
+def test_each_revision_gives_one_warning_when_one_run_publishes_two(late):
+    source, serials, warnings = late
+    source.rows.insert(2, {**source.rows[0], "자치법규일련번호": "25", "공포일자": "20261005"})
+    assert warnings() == [("20", PASSED)]
+    assert serials() == ["10", "25", "30"]
+
+
+def test_repeal_passes_a_revision(late):
+    source, serials, warnings = late
+    text = source.request("", {"MST": "30"}).content.decode()
+    source.status["30"] = re.sub(r"(<제개정구분명>|<제개정정보>)[^<]*", r"\1폐지", text)
+    assert source.status["30"] != text
+    assert warnings() == [("20", PASSED)]
+    assert serials() == ["10", "30"]
+    assert not list(repository().rglob("본문.md"))
+
+
+def test_incomplete_history_gives_the_warning_only_after_the_publication(late):
+    source, serials, warnings = late
+    source.rows.insert(2, {**source.rows[0], "자치법규일련번호": "25", "공포일자": "20261005"})
+    source.lost.add("25")
+    assert warnings(1) == []
+    source.lost.clear()
+    assert warnings() == [("20", PASSED)]
+    assert serials() == ["10", "25", "30"]
 
 
 def test_run_without_a_commit_gives_no_warning(late, monkeypatch):
