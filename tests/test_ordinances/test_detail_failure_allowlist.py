@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from xml.etree import ElementTree
 
 import pytest
@@ -36,7 +36,8 @@ def test_only_unconfirmed_failures_are_listed():
 
 @pytest.mark.parametrize("serial", LISTED)
 def test_listed_failures_are_expiring_and_error_specific(serial):
-    last_day, expired = date(2027, 3, 23), date(2027, 3, 24)
+    expired = date.fromisoformat(detail_failure_allowlist.load_allowlist()[serial]["expires_on"])
+    last_day = expired - timedelta(days=1)
     assert detail_failure_allowlist.is_listed(serial, today=last_day)
     assert detail_failure_allowlist.accepted_entry(serial, LISTED[serial], today=last_day)
     assert detail_failure_allowlist.accepted_entry(serial, RuntimeError("500 Server Error"), today=last_day) is None

@@ -143,7 +143,7 @@ def _no_result_serials_path() -> Path:
 
 
 def load_no_result_serials() -> set[str]:
-    """Load serials that previously returned 404 or explicit no-result XML."""
+    """Load serials with explicit no-result XML. Before #256, a 404 also added a serial."""
     path = _no_result_serials_path()
     if not path.exists():
         return set()
@@ -157,3 +157,14 @@ def add_no_result_serial(serial: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as file:
             file.write(f"{serial}\n")
+
+
+def load_held_revisions() -> list[dict]:
+    """Load the list rows of the revisions that an update held because of a 404 (#256)."""
+    path = CACHE_DIR / "_held_revisions.json"
+    return json.loads(path.read_bytes()) if path.exists() else []
+
+
+def save_held_revisions(rows: list[dict]) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(CACHE_DIR / "_held_revisions.json", json.dumps(rows, ensure_ascii=False, indent=2) + "\n")

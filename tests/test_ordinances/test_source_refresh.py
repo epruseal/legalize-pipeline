@@ -100,7 +100,8 @@ def test_failed_refresh_preserves_previous_publication_and_retries(tmp_path, mon
     previous = target.read_bytes()
     response["kind"] = failure
 
-    with pytest.raises(SystemExit, match="fetch_errors=1"):
+    # A 404 holds only its ordinance (#256).
+    with pytest.raises(SystemExit, match="^3$" if failure == "404" else "fetch_errors=1"):
         update.main()
 
     assert git(repo, "rev-parse", "HEAD") == head
