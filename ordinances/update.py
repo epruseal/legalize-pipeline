@@ -6,6 +6,7 @@ import os
 from collections.abc import Collection
 from datetime import datetime, timedelta
 from pathlib import Path
+from xml.etree import ElementTree
 
 from core.attachments import PreparationOptions, add_preparation_arguments, apply_preparation_arguments, log_attachment_failures, prepare_attachments
 from .attachments import CORPUS as ATTACHMENT_CORPUS
@@ -83,87 +84,126 @@ def _within_date_range(entry: dict, date_range: str) -> bool:
 _ROW_FIELDS = ("자치법규ID", "자치법규일련번호", "자치법규명", "자치법규종류", "공포일자", "제개정구분명")
 
 
-def _add_held_rows(entries: list[dict], repo: Path, *, every: bool) -> tuple[list[dict], set[str]]:
-    """Add the revisions that an earlier run held because of a 404. Also return their serials (#256).
+def _key(row: dict) -> tuple[str, str]:
+    return str(row.get("자치법규ID", "")), str(row.get("자치법규일련번호", ""))
 
-    The search does not find them after the search period. A filtered run takes only its own ordinances.
+
+def _add_held_rows(
+    entries: list[dict], repo: Path, *, every: bool,
+) -> tuple[list[dict], set[str], set[tuple[str, str]]]:
+    """Add the revisions that an earlier run held because of a 404 (#256).
+
+    Return the rows, the serials of the held revisions, and the revisions that are too old for the publication.
+    The search does not find the held revisions after the search period. A filtered run takes only its own ordinances.
     """
     rows = cache.load_held_revisions()
     if not rows:
-        return entries, set()
+        return entries, set(), set()
     committed, published = _committed_metadata(repo)
     absent = cache.load_no_result_serials()
-    superseded = _superseded([row for row in rows if row["자치법규일련번호"] not in committed], published, repo)
-    waiting = []
+    listed = {_key(entry) for entry in entries}
+    selected = {identity for identity, _ in listed}
+    old = _superseded([row for row in rows if row["자치법규일련번호"] not in committed], published, repo)
+    kept, waiting, too_old = [], [], set()
     for row in rows:
-        serial = row["자치법규일련번호"]
-        if serial in committed or _listed_missing_detail(row):
+        identity, serial = key = _key(row)
+        if serial in committed:
+            continue
+        if _listed_missing_detail(row):
+            logger.info("End the hold of ordinance ID=%s MST=%s: known_detail_failures.yaml has it", identity, serial)
             continue
         if serial in absent and cache.get_detail(serial, historical=True) is None:
             continue
-        if serial in superseded:
-            logger.warning("Stop the hold of ordinance ID=%s MST=%s: a newer revision is published. "
-                           "Only a rebuild can add this revision.", row["자치법규ID"], serial)
-            continue
-        waiting.append(row)
-    if every and waiting != rows:
+        if key not in old:
+            kept.append(row)
+            if every or identity in selected:
+                waiting.append(row)
+        else:
+            if key in listed:
+                kept.append(row)  # The next list can have it again, and then the publication must not get it.
+            if every or identity in selected:
+                too_old.add(key)
+                _warn_too_old(key)
+    if every and kept != rows:
         # Remove the commits of an earlier run only here. That run can fail to push them, and then its checkout is lost.
-        cache.save_held_revisions(waiting)
-    selected = {str(entry.get("자치법규ID", "")) for entry in entries}
-    listed = {(str(entry.get("자치법규ID", "")), str(entry.get("자치법규일련번호", ""))) for entry in entries}
-    waiting = [row for row in waiting if every or row["자치법규ID"] in selected]
-    return (entries + [row for row in waiting if (row["자치법규ID"], row["자치법규일련번호"]) not in listed],
-            {row["자치법규일련번호"] for row in waiting})
+        cache.save_held_revisions(kept)
+    return ([entry for entry in entries if _key(entry) not in too_old] + [row for row in waiting if _key(row) not in listed],
+            {row["자치법규일련번호"] for row in waiting}, too_old)
 
 
-def _superseded(rows: list[dict], published: dict[str, tuple[str, int]], repo: Path) -> set[str]:
-    """Return the serials that the publication refuses, because it already has a newer revision.
+def _warn_too_old(key: tuple[str, str]) -> None:
+    logger.warning("Skip ordinance ID=%s MST=%s: a newer revision is published. Only a rebuild can add this revision.", *key)
 
-    Many old commits have no date line, so the date of the document decides, as in the publication.
+
+def _superseded(rows: list[dict], published: dict[str, tuple[str, int]], repo: Path) -> set[tuple[str, str]]:
+    """Return the revisions that the publication refuses, because it already has a newer revision.
+
+    Many old commits have no date line, so the date of the document decides, as in the publication. The publication
+    uses the date of the detail, so a cached detail with a later date than the list keeps its revision.
     """
-    newer = [(row, *_document_key(row)) for row in rows if _document_key(row)[0] in published]
-    newer = [(row, identity, version) for row, identity, version in newer if published[identity] > version]
-    documents = _current_paths_by_identity(repo) if newer else {}
-    return {
-        str(row["자치법규일련번호"]) for row, identity, version in newer
-        if identity not in documents
-        or _document_key(_frontmatter_from_markdown(repo / documents[identity][0]))[1] > version
-    }
+    versions = {}
+    for row in rows:
+        identity, version = _document_key(row)
+        if published.get(identity, version) <= version:
+            continue
+        if raw := cache.get_detail(row["자치법규일련번호"], historical=True):
+            try:
+                version = max(version, _document_key(parse_ordinance_xml(raw)["metadata"])[1])
+            except (ValueError, ElementTree.ParseError):
+                continue
+        versions[_key(row)] = version
+    documents = _current_paths_by_identity(repo) if versions else {}
+
+    def newest(identity: str) -> tuple[str, int]:
+        if identity not in documents:
+            return published[identity]
+        return _document_key(_frontmatter_from_markdown(repo / documents[identity][0]))[1]
+
+    return {key for key, version in versions.items() if newest(key[0]) > version}
 
 
-def _hold_failures(entries: list[dict], holds: dict[str, str], repo: Path, *, commit: bool) -> set[str]:
+def _hold_failures(
+    entries: list[dict], holds: dict[str, str], too_old: set[tuple[str, str]], repo: Path, *, commit: bool,
+) -> set[str]:
     """Return the serials that this run must not publish, and keep the held revisions for the next runs.
 
     ``holds`` gives the reason for each revision without a usable detail. The publication refuses a revision that is
     older than the document, so the missing revision must come first (#256). A revision that is already too old does
-    not hold its ordinance. This function removes it from ``holds``.
+    not hold its ordinance. This function moves it from ``holds`` to ``too_old``.
     """
     if not holds:
         return set()
     published = _committed_metadata(repo)[1] if commit else {}
-    too_old = _superseded([entry for entry in entries if str(entry.get("자치법규일련번호", "")) in holds], published, repo)
-    for serial in sorted(too_old):
-        logger.warning("Skip ordinance MST=%s (%s): a newer revision is published", serial, holds.pop(serial))
+    failed = [entry for entry in entries if str(entry.get("자치법규일련번호", "")) in holds]
+    old = _superseded(failed, published, repo)
+    # The list and the record can give one serial to two ordinances. The other ordinance then keeps the hold.
+    waiting = {serial for _, serial in {_key(entry) for entry in failed} - old}
     rows = {row["자치법규일련번호"]: row for row in cache.load_held_revisions()}
     today = f"{datetime.now():%Y-%m-%d}"
     identities: dict[str, list[str]] = {}
-    for entry in entries:
-        if (serial := str(entry.get("자치법규일련번호", ""))) in holds:
-            identities.setdefault(str(entry.get("자치법규ID", "")), []).append(serial)
-    held = [entry for entry in entries if str(entry.get("자치법규ID", "")) in identities]
-    for entry in held:
-        if serial := str(entry.get("자치법규일련번호", "")):
-            since = rows.get(serial, {}).get("first_failure") or (today if serial in holds else None)
+    for entry in failed:
+        identity, serial = key = _key(entry)
+        if key not in old:
+            identities.setdefault(identity, []).append(serial)
+        elif serial not in waiting:
+            too_old.add(key)
+            _warn_too_old(key)
+            logger.warning("The detail of MST=%s failed: %s", serial, holds.pop(serial))
+    held = [entry for entry in entries if _key(entry)[0] in identities]
+    for entry in held + [entry for entry in failed if _key(entry) in too_old]:
+        identity, serial = _key(entry)
+        if serial and rows.get(serial, entry)["자치법규ID"] == identity:
+            since = rows.get(serial, {}).get("first_failure") or (today if entry in failed else None)
             # The detail link of a list row has the API key, so keep only the necessary fields.
             rows[serial] = {**{key: entry[key] for key in _ROW_FIELDS if key in entry}, **({"first_failure": since} if since else {})}
     for identity, serials in identities.items():
-        name = next(entry.get("자치법규명", "") for entry in held if str(entry.get("자치법규ID", "")) == identity)
+        name = next(entry.get("자치법규명", "") for entry in held if _key(entry)[0] == identity)
         logger.error("Hold ordinance ID=%s (%s): %s. To end the hold, see \"상세 요청의 404\" in ordinances/README.md.",
                      identity, name, ", ".join(f"MST={serial} {holds[serial]} since {rows[serial]['first_failure']}"
                                                for serial in serials))
     if commit:
         cache.save_held_revisions(list(rows.values()))
-    return too_old | {str(entry.get("자치법규일련번호", "")) or str(entry.get("자치법규ID", "")) for entry in held}
+    return {serial for _, serial in too_old} | {serial or identity for identity, serial in map(_key, held)}
 
 
 def _import_serials(
@@ -240,7 +280,7 @@ def run(
     if not entries:
         entries = current_entries
     complete_run = commit and limit is None and not (types or org or sborg)
-    entries, held_before = _add_held_rows(entries, repo, every=complete_run) if commit else (entries, set())
+    entries, held_before, too_old = _add_held_rows(entries, repo, every=complete_run) if commit else (entries, set(), set())
     # The publication refuses a revision that is older than the document, so the missing revisions must
     # come first (#212). Remove the held ordinances after the fallback, or it would add other ordinances.
     # A row without a serial uses its ID as the key, and that key can be the serial of a held revision.
@@ -258,7 +298,7 @@ def run(
         committed_serials, _ = _committed_metadata(repo)
         selected = set(_current_serials(entries))
         pending = [entry for serial, entry in deferred_revisions.load_entries().items()
-                   if serial not in committed_serials and entry["자치법규ID"] not in held]
+                   if serial not in committed_serials and entry["자치법규ID"] not in held and _key(entry) not in too_old]
         entries = entries + [entry for entry in pending if entry["자치법규일련번호"] not in selected]
     import_serials = _import_serials(entries, repo, date_range, commit=commit, held=held_before)
     import_serials.extend(serial for serial in _current_serials(pending) if serial not in import_serials)
@@ -273,7 +313,7 @@ def run(
         fetch_counter = fetch_details(fetch_entries, workers=workers, refresh_cached=commit, holds=holds, held=held_before)
     finally:
         # Also keep the held revisions when the fetch stops with an exception.
-        withheld = _hold_failures(fetch_entries, holds, repo, commit=commit)
+        withheld = _hold_failures(fetch_entries, holds, too_old, repo, commit=commit)
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     deferred = _deferred_serials(import_serials) if commit and not fetch_errors else set()
     unavailable = {serial for serial in import_serial_set & cache.load_no_result_serials()
@@ -305,6 +345,7 @@ def run(
         # Not in fetch_errors, because a fetch error stops the publication of all ordinances.
         "list_errors": (not complete) + len(held),
         "held": len(holds),
+        "too_old": len(too_old),
         **import_stats,
     }
     if commit:
@@ -349,12 +390,13 @@ def main() -> None:
     report_partial_fetch("Ordinances", stats)
     failed = stats["errors"] or stats["fetch_errors"] or stats.get("missing", 0) or stats.get("list_errors", 0)
     held = stats.get("held", 0)
-    if failed or held:
+    too_old = stats.get("too_old", 0)
+    if failed or held or too_old:
         message = (f"Ordinance update failed: errors={stats['errors']}, missing={stats.get('missing', 0)}, "
-                   f"fetch_errors={stats['fetch_errors']}, list_errors={stats.get('list_errors', 0)}, held={held}")
+                   f"fetch_errors={stats['fetch_errors']}, list_errors={stats.get('list_errors', 0)}, held={held}, too_old={too_old}")
         if failed:
             raise SystemExit(message)
-        logger.error("%s. Only the held ordinances are not published.", message)
+        logger.error("%s. The other ordinances are published.", message)
         raise SystemExit(INCOMPLETE_EXIT_CODE)
 
 

@@ -55,12 +55,12 @@ def period(monkeypatch):
 @pytest.fixture
 def hold(caplog):
     """Run an update that only holds. The workflow reads its exit code."""
-    def run(count=1):
+    def run(count=1, too_old=0):
         caplog.clear()
         with pytest.raises(SystemExit) as stop:
             update.main()
         assert stop.value.code == 3
-        assert f"errors=0, missing=0, fetch_errors=0, list_errors=0, held={count}" in caplog.text
+        assert f"errors=0, missing=0, fetch_errors=0, list_errors=0, held={count}, too_old={too_old}." in caplog.text
     return run
 
 
@@ -298,7 +298,7 @@ def test_old_negative_record_does_not_end_the_hold_of_a_revision_with_an_origina
     assert serials() == ["20"]
 
 
-def test_revision_that_is_older_than_the_publication_does_not_hold(site, caplog, period):
+def test_revision_that_is_older_than_the_publication_does_not_hold(site, hold, caplog, period):
     """The publication refuses it in any case, so the newer revision does not wait for it."""
     source, serials = site
     source.add("30", "A", "가 조례", "20261005")
@@ -306,9 +306,54 @@ def test_revision_that_is_older_than_the_publication_does_not_hold(site, caplog,
     source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "20", "공포일자": "20261002"})
     source.add("35", "A", "가 조례", "20261010")
     source.status["20"] = 404
+    hold(0, too_old=1)
+    assert "Skip ordinance ID=A MST=20: a newer revision is published" in caplog.text
+    assert "MST=20 failed: HTTP 404" in caplog.text
+    assert serials() == ["30", "35"]
+
+    # While the list has the revision, no later answer of the source stops the publication of the other ordinances.
+    for number, fault in enumerate((None, 500), start=1):
+        source.status = {"20": fault} if fault else {}
+        source.add(f"4{number}", "B", "나 조례", f"2026101{number - 1}")
+        hold(0, too_old=1)
+        assert serials()[-1] == f"4{number}" and held() == ["20"]
+    period("20261101~20261111")
+    hold(0, too_old=1)
+    assert "Skip ordinance ID=A MST=20" in caplog.text and held() == []
     update.main()
-    assert "Skip ordinance MST=20 (HTTP 404): a newer revision is published" in caplog.text
-    assert serials() == ["30", "35"] and held() == []
+
+
+def test_later_date_of_the_cached_detail_keeps_the_hold(site, hold):
+    """The publication compares the date of the detail, not the date of the list."""
+    source, serials = site
+    source.add("10", "A", "가 조례", "20261005")
+    update.main()
+    source.add("20", "A", "가 조례", "20261006")
+    cache.put_detail("20", source.request("", {"MST": "20"}).content, historical=True)
+    source.rows[-1]["공포일자"] = "20261004"
+    source.status["20"] = 404
+    hold()
+    assert held() == ["20"]
+    source.status.clear()
+    source.rows[-1]["공포일자"] = "20261006"
+    update.main()
+    assert serials() == ["10", "20"]
+
+
+def test_publication_of_another_ordinance_does_not_end_the_hold(site, hold):
+    source, serials = site
+    source.add("20", "A", "가 조례", "20261010")
+    source.add("30", "A", "가 조례", "20261011")
+    source.add("25", "B", "나 조례", "20261011")
+    source.status["20"] = 404
+    hold()
+    source.rows[0] = {**source.rows[0], "자치법규ID": "B", "자치법규명": "나 조례"}
+    hold()
+    assert serials() == ["25"] and held() == ["20", "30"]
+    source.rows[0] = {**source.rows[0], "자치법규ID": "A", "자치법규명": "가 조례"}
+    source.status.clear()
+    update.main()
+    assert serials() == ["25", "20", "30"]
 
 
 def test_date_of_the_document_decides_the_order(site, hold):
@@ -341,12 +386,13 @@ def test_hold_ends_when_a_newer_revision_is_published(site, hold, caplog, period
     cache.save_unresolved({})
     source.status.clear()
     period("20261101~20261111")
-    update.main()
-    assert "Stop the hold of ordinance ID=A MST=20: a newer revision is published" in caplog.text
+    hold(0, too_old=1)
+    assert "Skip ordinance ID=A MST=20: a newer revision is published" in caplog.text
     assert serials() == ["30"] and held() == []
+    update.main()
 
 
-def test_hold_stays_when_the_list_gives_the_revision_to_another_ordinance(site, hold):
+def test_hold_stays_when_the_list_gives_the_revision_to_another_ordinance(site, hold, monkeypatch):
     source, serials = site
     source.add("20", "A", "가 조례", "20261010")
     source.add("30", "A", "가 조례", "20261011")
@@ -355,7 +401,12 @@ def test_hold_stays_when_the_list_gives_the_revision_to_another_ordinance(site, 
     source.rows[0] = {**source.rows[0], "자치법규ID": "B", "자치법규명": "나 조례"}
     hold()
     assert serials() == []
-    assert {row["자치법규일련번호"]: row["자치법규ID"] for row in cache.load_held_revisions()} == {"20": "A", "30": "A"}
+    records = {"20": "A", "30": "A"}
+    assert {row["자치법규일련번호"]: row["자치법규ID"] for row in cache.load_held_revisions()} == records
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "argv", sys.argv + ["--limit", "1"])  # This run finds only B.
+        hold()
+    assert {row["자치법규일련번호"]: row["자치법규ID"] for row in cache.load_held_revisions()} == records
     source.rows[0] = {**source.rows[0], "자치법규ID": "A", "자치법규명": "가 조례"}
     source.status.clear()
     update.main()
