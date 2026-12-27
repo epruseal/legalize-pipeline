@@ -615,3 +615,41 @@ def test_law_update_job_pushes_the_other_laws_before_it_fails(tmp_path, identity
     if pushed:
         assert ran[:6] == ["Run update", "Validate", "Audit cache against law repo", "Audit history MSTs against git",
                            "Report import failures", "Push law changes"]
+
+
+@pytest.mark.parametrize("code, last, pushed, status", [
+    (0, "Push changes", True, 0),
+    (3, "Report incomplete update", True, 1),
+    (1, "Run ordinances update", False, 1),
+])
+def test_ordinance_update_job_pushes_the_other_ordinances_before_it_fails(tmp_path, identity, code, last, pushed, status):
+    """The update holds an ordinance with an HTTP 404 (#256)."""
+    from ordinances.update import INCOMPLETE_EXIT_CODE
+
+    assert INCOMPLETE_EXIT_CODE == 3
+    work, origin = clone_with_origin(tmp_path)
+    git(work, "commit", "-q", "--allow-empty", "-m", "another ordinance")
+    bin_dir = tmp_path / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "activate").write_text(f'PATH="{bin_dir}:$PATH"\n')
+    (bin_dir / "python").write_text(f'#!/bin/sh\ncase "$2" in ordinances.update) exit {code};; esac\n')
+    (bin_dir / "python").chmod(0o755)
+    result = tmp_path / "output"
+    result.touch()
+
+    rows = steps("daily-ordinance-update.yml")
+    rows = rows[[step.get("name") for step in rows].index("Run ordinances update"):]
+    assert rows[0]["id"] == "update" and not any("continue-on-error" in step for step in rows)
+    assert rows[-1]["if"] == "${{ steps.update.outputs.incomplete == 'true' }}"
+    ran, returncode = [], 0
+    for step in rows:
+        if step is rows[-1] and result.read_text() != "incomplete=true\n":
+            continue
+        done = run_step(step["run"], work, WORKSPACE_ROOT=str(tmp_path), GITHUB_OUTPUT=str(result),
+                        ORDINANCE_KR_REPO=str(work), LIMIT="")
+        ran.append(step["name"])
+        returncode = done.returncode
+        if returncode:
+            break
+    assert (ran[-1], returncode) == (last, status)
+    assert (origin_tip(origin) == git(work, "rev-parse", "HEAD")) == pushed

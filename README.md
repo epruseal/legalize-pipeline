@@ -346,7 +346,8 @@ LEGALIZE-KR-WORKSPACE-ROOT/
     ordinance/history/{자치법규일련번호}.xml  # 자치법규 연혁 상세 XML
     ordinance/ordinance_history_entries.json  # nw=2 전체 연혁 목록 (상세링크의 OC 매개변수는 저장하지 않음)
     ordinance/unresolved_history.json  # 검증한 원천 CDATA 오류 판본과 마지막 확인 시각
-    ordinance/_no_result_serials.txt    # 상세 API가 404를 반환한 연혁 일련번호
+    ordinance/_no_result_serials.txt    # 원천에 없다고 확인된 연혁 일련번호
+    ordinance/_held_revisions.json      # 상세 404로 게시를 보류한 자치법규 판
     images/                       # 이미지 캐시
     attachments/{shard}/{flSeq}/  # 첨부 원문 캐시 (shard = flSeq 마지막 세 글자, 짧으면 앞을 0으로 채움)
       file.bin                    # 수집한 원문 (수집 성공일 때만)
@@ -733,7 +734,8 @@ MST로 조회해도 응답의 법규 ID와 일련번호가 요청과 일치해�
 수집 오류가 있으면 기존 캐시로 파일을 쓰거나 커밋하지 않고 실패합니다.
 이미 HEAD에 반영한 일반 판본은 중복 방지로 건너뜁니다. 같은 일련번호의 원문 정정은 원본 대조와 별도 정정 커밋으로 반영합니다.
 변환 오류가 있거나 선택한 판본이 HEAD 이력에 남지 않으면 명령은 실패합니다.
-원천의 404 또는 명시적 부재 응답이 `_no_result_serials.txt`에 기록된 판본은 미반영 검사에서 제외합니다.
+원천의 명시적 부재 응답이 `_no_result_serials.txt`에 기록된 판본은 미반영 검사에서 제외합니다.
+상세 요청의 404는 부재로 기록하지 않고 그 자치법규만 보류합니다. 보류만 있으면 나머지를 게시한 뒤 3으로 종료합니다. 자세한 내용은 [`ordinances/README.md`](ordinances/README.md#상세-요청의-404)에 있습니다.
 다시 상세 캐시를 확보한 판본은 과거 부재 기록이 있어도 HEAD 반영을 검사합니다.
 같은 조문 번호가 중복되거나 조문 시작 표기가 연달아 반복되면 `원문오류` 목록과 본문 경고를 추가합니다.
 오류 판본은 조문 번호, 가지번호, 조문 여부, 제목, 내용 및 부칙의 날짜, 번호, 내용을 원천 XML의 필드 순서대로 표시합니다.

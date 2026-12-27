@@ -100,7 +100,8 @@ CI에서는 `LEGALIZE-KR-WORKSPACE-ROOT/` 아래에 로컬과 같은 sibling che
     ordinance/history/{자치법규일련번호}.xml # 자치법규 연혁 상세 XML
     ordinance/ordinance_history_entries.json # nw=2 전체 연혁 목록 (상세링크의 OC 매개변수는 저장하지 않음)
     ordinance/unresolved_history.json  # 검증한 원천 CDATA 오류 판본(다음 전체 연혁 수집에서 재조회)
-    ordinance/_no_result_serials.txt   # 상세 API 영구 404 음성 캐시
+    ordinance/_no_result_serials.txt   # 원천에 없다고 확인된 판의 음성 캐시
+    ordinance/_held_revisions.json     # 상세 404로 게시를 보류한 판
     .checkpoint.json                    # 법령 처리 상태
     .failed_msts.json                   # 법령 실패 ledger
     .held_msts.json                     # 마지막 laws.update가 보류한 판의 MST와 이유
@@ -193,7 +194,7 @@ precedent-kr/{사건종류}/{법원등급}/{법원명}_{선고일자}_{사건번
 | `daily-laws-update.yml` | 매일 19:00 | `python -m laws.update --days 14 --backfill-missing-from-cache` | `laws.validate`, `laws.audit_cache_vs_repo`, `laws.audit_history_vs_git`, `laws._ci.delta_gate`를 차례로 통과하면 `legalize-kr` push. 명령이 종료 코드 3(나머지를 게시하고 metadata를 저장했으며, 일부가 실패하거나 보류됨)으로 끝나도 여기까지 실행하고 마지막 단계에서 실패로 끝남 |
 | `daily-precedent-update.yml` | 매일 20:00 | `python -m precedents.update --days 180 --id-overlap 2000 --id-probe-horizon 500 --refresh-recent` | 파일 이름 길이(255바이트) 점검, `core.git_index`로 index를 확인하며 `metadata.json`과 `stats.json` 추적 해제, 둘 다 통과하면 `precedent-kr` push. 명령이 실패해도 여기까지 실행하고 마지막 단계에서 실패로 끝남 |
 | `daily-admrule-update.yml` | 매일 21:00 | `python -m admrules.update --repo "$ADMRULE_KR_REPO" --days 14 --commit` | `admrules.validate`를 통과하면 `admrule-kr` push |
-| `daily-ordinance-update.yml` | 매일 22:00 | `python -m ordinances.update --repo "$ORDINANCE_KR_REPO" --days 14 --commit` | `ordinances.validate`를 통과하면 `ordinance-kr` push |
+| `daily-ordinance-update.yml` | 매일 22:00 | `python -m ordinances.update --repo "$ORDINANCE_KR_REPO" --days 14 --commit` | `ordinances.validate`를 통과하면 `ordinance-kr` push. 명령이 종료 코드 3(상세가 404인 자치법규만 보류하고 나머지를 게시함)으로 끝나도 같은 검증과 push를 한 뒤 실패로 끝남 |
 | `daily-cache-refresh.yml` | 매일 23:00 | 아래 캐시 수집 명령 네 개 | 캐시 크기 요약, `cache.baseline`으로 파일 수 회귀 점검, 기준선 artifact 보관, 수집 실패 집계. 데이터 저장소에 push하지 않음 |
 
 - cron은 UTC로 적혀 있습니다. 표의 시각은 9시간을 더한 값입니다.

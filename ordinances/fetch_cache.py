@@ -234,10 +234,11 @@ def _fetch_detail_task(
     entry: dict | None = None,
     unsettled: set[str] | None = None,
     defer_source_errors: bool = False,
+    not_found: set[str] | None = None,
 ) -> None:
     unsettled = set() if unsettled is None else unsettled
     cache_key = str(ordinance_mst or ordinance_id)
-    refresh = ordinance_mst in deferred_revisions.load_entries()
+    refresh = reviewed = ordinance_mst in deferred_revisions.load_entries()
     if not refresh and cache.get_detail(cache_key, historical=bool(ordinance_mst)) is not None:
         if not refresh_cached:
             counter.inc("cached")
@@ -260,6 +261,8 @@ def _fetch_detail_task(
     except NoResultError:
         if ordinance_mst and not refresh and ordinance_mst not in unsettled:
             cache.add_no_result_serial(ordinance_mst)
+            logger.warning("Recorded ordinance detail ID=%s MST=%s as absent: %s", ordinance_id, ordinance_mst,
+                           "the source has no such ordinance")
             counter.inc("no_result")
             return
         logger.exception("No ordinance detail ID=%s", ordinance_id)
@@ -271,13 +274,21 @@ def _fetch_detail_task(
         if (
             isinstance(exc, requests.HTTPError)
             and ordinance_mst
-            and not refresh
+            and not reviewed
             and ordinance_mst not in unsettled
             and exc.response is not None
             and exc.response.status_code == 404
+            and (refresh or detail_failure_allowlist.accepted_entry(ordinance_mst, exc) is None)
         ):
-            cache.add_no_result_serial(ordinance_mst)
-            counter.inc("no_result")
+            if ordinance_mst in cache.load_no_result_serials() and cache.get_detail(ordinance_mst, historical=True) is None:
+                logger.warning("HTTP 404 for ordinance detail ID=%s MST=%s, already recorded as absent", ordinance_id, ordinance_mst)
+                counter.inc("no_result")
+                return
+            # The source also sends a 404 for a detail that it has, so this is not an absence (#256).
+            logger.warning("HTTP 404 for ordinance detail ID=%s MST=%s", ordinance_id, ordinance_mst)
+            if not_found is not None:
+                not_found.add(ordinance_mst)
+            counter.inc("not_found")
             return
         known = None
         if not refresh and ordinance_mst not in unsettled:
@@ -304,11 +315,13 @@ def fetch_details(
     refresh_cached: bool = False,
     source_failures: dict[str, str] | None = None,
     unsettled: set[str] | None = None,
+    not_found: set[str] | None = None,
 ) -> Counter:
     """Fetch details. Pass the same ``unsettled`` set to each pass of one run.
 
     It holds the unresolved serials and the serials that returned a CDATA error page in the run.
     An absence response for them contradicts that page, so the run does not record it.
+    This function adds the serials with an HTTP 404 to ``not_found``.
     """
     if unsettled is None:
         unsettled = set(cache.load_unresolved())
@@ -337,7 +350,7 @@ def fetch_details(
         except StopIteration:
             return False
         pending.add(pool.submit(_fetch_detail_task, ordinance_id, ordinance_mst, counter, quota, refresh_cached,
-                                entry, unsettled, source_failures is not None))
+                                entry, unsettled, source_failures is not None, not_found))
         return True
 
     for _ in range(min(workers, len(ids))):
@@ -460,7 +473,8 @@ def main() -> None:
     cached, fetched, errors = counter.snapshot()
     known = counter.snapshot_all().get("known_failures", 0)
     no_result = counter.snapshot_all().get("no_result", 0)
-    if errors:
+    not_found = counter.snapshot_all().get("not_found", 0)
+    if errors or not_found:
         recovery_entries = [e for e in missing_detail_entries(fetch_entries)
                             if e.get("자치법규일련번호") not in source_failures]
         if recovery_entries:
@@ -478,6 +492,7 @@ def main() -> None:
             errors = recovery_stats["errors"]
             known += recovery_stats.get("known_failures", 0)
             no_result += recovery_stats.get("no_result", 0)
+            not_found = recovery_stats.get("not_found", 0)
     if not errors and full_history and (source_failures or had_unresolved):
         # Drop the revisions that this run recovered before the verification selects controls.
         source_errors.reconcile(unresolved, entries)
@@ -501,10 +516,11 @@ def main() -> None:
             unresolved.update(verified)
         cache.save_unresolved(unresolved)
     logger.info(
-        "ordinance fetch done: cached=%s fetched=%s no_result=%s known_failures=%s unresolved_history=%s errors=%s",
+        "ordinance fetch done: cached=%s fetched=%s no_result=%s not_found=%s known_failures=%s unresolved_history=%s errors=%s",
         cached,
         fetched,
         no_result,
+        not_found,
         known,
         len(unresolved),
         errors,
@@ -512,6 +528,8 @@ def main() -> None:
     _exit_if_errors(errors)
     if not complete:
         raise SystemExit("ordinance list is incomplete. The received details are in the cache.")
+    if not_found:
+        raise SystemExit(f"ordinance details gave HTTP 404: not_found={not_found}. The next run tries them again.")
 
 
 if __name__ == "__main__":
