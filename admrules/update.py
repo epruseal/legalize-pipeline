@@ -18,8 +18,8 @@ from core.recovery import pending
 from . import absent_published_details, source_run
 from .api_client import Hold
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
-from .fetch_cache import fetch_all_current, fetch_details, listed_history, recover_details, refresh_in_turn, retry_source_change
-from .import_admrules import import_from_cache, verify_history
+from .fetch_cache import fetch_all_current, fetch_details, listed_history, missing_details, recover_details, refresh_in_turn, retry_source_change
+from .import_admrules import admrule_identity, import_from_cache, verify_history
 from .snapshot import RebuildRequired, check_publishable, commit_current_tree, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
 
 logger = logging.getLogger(__name__)
@@ -143,19 +143,30 @@ def _not_current(identity: str, fields: dict, rules: dict) -> str:
     raise Hold(f"current identity set differs: {identity}/{serial}", {identity, live}, {serial}, retry=False)
 
 
-def _find_held(run: source_run.SourceRun, published: Container[str], listed: set[str]) -> list[dict]:
+def _last_holds() -> list[dict]:
+    """Return the records of the last update about the revisions that a hold kept unpublished."""
+    from .snapshot import load_current_snapshot
+
+    previous = load_current_snapshot() or {}
+    return [*previous.get("held", []), *previous.get("released", [])]
+
+
+def _find_held(run: source_run.SourceRun, published: Container[str], listed: set[str], recheck: dict[str, set]) -> list[dict]:
     """Find the revisions that a hold kept unpublished, also after they left the date window (#190).
 
     Return their list rows. A rule stays held while no list has such a revision but the source still has its detail.
     The source can change an issue date, so read the detail before the search ends.
+    ``recheck`` has the issue dates of the revisions without a detail in an earlier collection of this run. Each one
+    can also leave its date (#272).
     """
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import metadata_from_raw
-    from .snapshot import _source_date, load_current_snapshot
+    from .snapshot import _source_date
 
-    rows = []
-    previous = load_current_snapshot() or {}
-    for item in [*previous.get("held", []), *previous.get("released", [])]:
+    rows, items = [], _last_holds()
+    known = {serial for item in items for serial in item["unpublished"]}
+    items += [{"ids": [], "unpublished": {serial: f"{next(iter(dates)) or ''}"}} for serial, dates in recheck.items() if serial not in known]
+    for item in items:
         for serial, stored in item["unpublished"].items():
             if serial in listed or serial in published:
                 continue
@@ -165,8 +176,9 @@ def _find_held(run: source_run.SourceRun, published: Container[str], listed: set
                 try:
                     present = metadata_from_raw(get_admrule_detail(serial, refresh=True))["발령일자"]
                 except NoResultError:
-                    if listed_history({serial}, {None}):  # The source can also have changed the issue date.
-                        raise NoResultError(f"Missing live details still listed: {[serial]}", {serial: {issued}})
+                    if found := listed_history({serial}, {None}):  # The source can also have changed the issue date.
+                        rows += found
+                        continue
                     logger.warning("The source withdrew the held admrule revision %s", serial)
                     run.withdrawn.add(serial)
                     continue
@@ -176,6 +188,26 @@ def _find_held(run: source_run.SourceRun, published: Container[str], listed: set
                     run.unclear.append((item["ids"], [serial], f"no list has the unpublished revision {serial}"))
             rows += found
     return rows
+
+
+def _hold_missing(run: source_run.SourceRun, serials: set[str], entries: list[dict], ready: set[str]) -> None:
+    """Hold the rule of each listed revision without a live detail (#272).
+
+    ``ready`` has the revisions without a publication that also had no result before this collection.
+    A revision in the recovery ledger is no exception. The import could still publish it after a later revision.
+    """
+    if serials - ready or len(serials) > source_run.HELD_RULE_LIMIT:
+        raise missing_details(serials - ready or serials, entries)
+    from .snapshot import _source_date
+
+    for serial in sorted(serials):
+        rows = [row for row in entries if row.get("행정규칙일련번호") == serial]
+        if not all(_source_date(row, "발령일자") for row in rows):
+            raise missing_details({serial}, entries)
+        run.no_detail[serial] = rows[0]["발령일자"]
+        # Without the detail, each rule of an earlier list or of the last hold can still have this revision.
+        identities = run.listed_ids[serial].union(*(item["ids"] for item in _last_holds() if serial in item["unpublished"]))
+        run.unclear.append((identities, {serial}, f"the listed revision {serial} has no live detail"))
 
 
 def _require_clean_worktree(repo: Path) -> None:
@@ -325,18 +357,28 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
         current_serials = _current_serials(entries + current, limit)
     if run is not None:
         from core.publication import publication_state, revision_evidence
-        entries = entries + _find_held(run, revision_evidence(publication_state(repo)), set(current_serials))
+        entries = entries + _find_held(run, revision_evidence(publication_state(repo)), set(current_serials), _recheck)
         current_serials = _current_serials(entries + current, limit)
     unpublished = None
     if full_run and commit:
         # Use the publication evidence. A commit message alone does not prove a publication.
         from core.publication import publication_state, revision_evidence
         unpublished = set(current_serials) - revision_evidence(publication_state(repo)).keys()
-    import_serials = current_serials
+    import_serials, recheck = current_serials, set(_recheck)
+    if run is not None:
+        # A cached detail must not end a hold. The source can have withdrawn the detail (#272).
+        recheck |= {serial for item in _last_holds() for serial in item["unpublished"]} & unpublished
+        for row in entries + current:
+            if (serial := row.get("행정규칙일련번호")) in unpublished:
+                run.listed_ids.setdefault(serial, set()).add(admrule_identity(row))
+    no_result = set()
     fetch_counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run,
                                   unpublished=unpublished,
-                                  recheck=_recheck)
+                                  recheck=recheck, no_result=no_result if run is not None else None)
     cached, fetched, fetch_errors = fetch_counter.snapshot()
+    if no_result:
+        _hold_missing(run, no_result, entries + current, unpublished & _recheck.keys())
+        fetch_errors = 0  # Else, no_result is empty.
     if full_run and fetch_errors:
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")
     if full_run and commit:

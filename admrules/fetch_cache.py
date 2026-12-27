@@ -213,11 +213,13 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
 
 def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit: int | None = None, *,
                   refresh_current: bool = False, unpublished: set[str] | None = None,
-                  recheck: Collection[str] = (), source_errors: set[str] | None = None) -> Counter:
+                  recheck: Collection[str] = (), source_errors: set[str] | None = None,
+                  no_result: set[str] | None = None) -> Counter:
     """Fetch the details of the listed serials.
 
     ``unpublished`` has the serials without a publication, and ``recheck`` the serials that had no result
     before. ``source_errors`` receives the serials with a repeated XML error page. Without it, each one is an error.
+    ``no_result`` receives the serials without a detail if no other request failed. Without it, they stop the command.
     """
     rows: dict[str, dict] = {}
     for entry in entries:
@@ -229,7 +231,10 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
     current_serials = {entry.get("행정규칙일련번호") for entry in entries if entry.get("현행연혁구분") == "현행"}
     # The current selection checks only current revisions. The source can correct a future or late
     # revision before its first publication, so request it again.
-    forced = ((unpublished or set()) - current_serials) | set(recheck)
+    unpublished = unpublished or set()
+    # In a daily update, a cached detail must not hide that another current revision has none too (#272).
+    recheck_all = no_result is not None and not unpublished.isdisjoint(recheck)
+    forced = (unpublished if recheck_all else unpublished - current_serials) | set(recheck)
     counter = Counter()
     missing = set()
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -247,9 +252,17 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
                 else:
                     source_errors.add(exc.serial)
     if missing and len(missing) == counter.snapshot()[2]:
-        raise NoResultError(f"Missing live details for {len(missing)} listed revisions: {sorted(missing)[:10]}",
-                            {serial: {_source_date(rows[serial], "발령일자")} for serial in missing})
+        if no_result is None:
+            raise missing_details(missing, entries)
+        no_result |= missing
     return counter
+
+
+def missing_details(serials: Collection[str], entries: list[dict]) -> NoResultError:
+    """Name the listed revisions without a live detail, with their issue dates."""
+    return NoResultError(f"Missing live details for {len(serials)} listed revisions: {sorted(serials)[:10]}",
+                         {serial: {_source_date(row, "발령일자") for row in entries if row.get("행정규칙일련번호") == serial}
+                          for serial in serials})
 
 
 def refresh_in_turn(repo: Path, current: list[dict], today: date) -> None:

@@ -211,6 +211,22 @@ def test_refreshed_detail_is_checked_in_its_own_request(settled, monkeypatch):
         source_run.active.reset(token)
 
 
+def test_full_fetch_can_collect_again_after_a_missing_detail(settled, monkeypatch):
+    """Without a run, the first error decides. Only a daily update stops first for the other failure (#272)."""
+    from admrules import api_client
+
+    def request(serial, *, refresh=False, listing=None):
+        if serial == "2":
+            raise RuntimeError("second request failed")
+        raise api_client.NoResultError("no result", {serial: {None}})
+
+    monkeypatch.setattr(api_client, "get_admrule_detail", request)
+    documents = {identity: (path, {}) for identity, path, _ in _current_documents(settled.repo)}
+    with pytest.raises(api_client.NoResultError) as caught:
+        snapshot._refresh_changed_details({"123": "1", "502": "2"}, settled.repo, documents, set(), 1, set(), {"123", "502"})
+    assert caught.value.serials == {"1": {None}}
+
+
 def test_run_does_not_read_a_document_of_the_work_tree(settled, monkeypatch):
     """Git does not report a file with the skip-worktree flag. The documents of the run are those of HEAD."""
     git(settled.repo, "-c", "core.quotePath=false", "update-index", "--skip-worktree", settled.new.relative_to(settled.repo).as_posix())
