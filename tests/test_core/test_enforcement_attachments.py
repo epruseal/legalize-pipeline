@@ -206,11 +206,11 @@ def test_attachment_change_of_a_published_revision_is_refused(root, corpus, chan
     change(store, PUBLISHED_KEY[corpus])
     message = 'Compiler subset build failed' if change is damaged_record else 'An attachment change alters the published revision'
     refused(root, corpus, repo, cache, store, message)
-    # The full build of the same cache differs from the published history, or fails.
-    command = [str(compiler(corpus)[0]), str(cache), '-o', str(root / 'full.git'), '--commit-date-basis', 'enforcement',
-               '--attachments-dir', str(store)]
-    result = subprocess.run(command, capture_output=True)
-    assert result.returncode or history_log(root / 'full.git') != history_log(repo)
+    if change is damaged_record:
+        result = check_build(root, corpus, cache, store)
+        assert result.returncode and b'meta.json' in result.stderr
+    else:
+        assert full_differs(root, corpus, cache, store, repo)
 
 
 def failed_fetch_again(store, key):
@@ -354,12 +354,17 @@ def test_rebuilt_identity_with_the_same_keys_is_checked_again(root):
     assert update(on(root, 'laws', repo, cache, store))['checked_attachment_identities'] == 1
 
 
-def full_differs(root, corpus, cache, store, repo):
-    """Return True when the full build of the same caches fails or differs from ``repo``."""
+def check_build(root, corpus, cache, store):
     command = [str(compiler(corpus)[0]), str(cache), '-o', str(root / 'check.git'), '--commit-date-basis', 'enforcement',
                '--manifest', str(root / 'check.json'), '--attachments-dir', str(store)]
-    result = subprocess.run(command, capture_output=True)
-    return bool(result.returncode) or history_log(root / 'check.git') != history_log(repo)
+    return subprocess.run(command, capture_output=True)
+
+
+def full_differs(root, corpus, cache, store, repo):
+    """Return True when the full build of the same caches passes and differs from ``repo``."""
+    result = check_build(root, corpus, cache, store)
+    assert result.returncode == 0, result.stderr.decode()
+    return history_log(root / 'check.git') != history_log(repo)
 
 
 def updated_with_new_revision(root):
@@ -483,9 +488,13 @@ def test_change_of_convert_json_alone_is_checked(root, corpus):
             if corpus == 'laws' else 'An attachment change alters the published revision 2001 of R2')
 
 
-def test_rebuilt_identity_without_a_new_source_keeps_its_keys(root):
-    # Laws of one name share a qualified path, so a new law of that name rebuilds the published
-    # ones too (path closure), although they have no new source. Their keys stay watched.
+# The published law 000002 has no new source, but the new law 401 has the same name. The laws compiler
+# gives a third law with a law ID its own path (compiler#60), so the update does not rebuild 000002. A
+# new law without a law ID (its identity is its MST) shares the path of 000002 and rebuilds it too.
+@pytest.mark.parametrize('new_id, new_path, rebuilt', [('000004', 'kr/공통법/법률(법률)_000004.md', False),
+                                                       ('', 'kr/공통법/법률(법률).md', True)],
+                         ids=['own_path', 'shared_path'])
+def test_identity_without_a_new_source_stays_watched(root, new_id, new_path, rebuilt):
     store = attachment_store(root)
     sources = {'101': law('000001', '공통법', '101', '20210101', '20210101', '101', ['1001']),
                '201': law('000002', '공통법', '201', '20210105', '20210110', '201', ['1003'])}
@@ -493,12 +502,15 @@ def test_rebuilt_identity_without_a_new_source_keeps_its_keys(root):
     repo = root / 'target.git'
     shutil.copytree(output, repo)
     update(on(root, 'laws', repo, cache, store, manifest))
-    new = {'401': law('000004', '공통법', '401', '20210120', '20210120', '401', ['3001'])}
+    new = {'401': law(new_id, '공통법', '401', '20210120', '20210120', '401', ['3001'])}
     add(cache, 'laws', new)
     assert update(on(root, 'laws', repo, cache, store))['new_sources'] == 1
     assert_same_as_full(root, 'laws', repo, {**sources, **new}, store, 'full')
+    paths = enforcement_update.read_index(enforcement_update.Git(repo), 'refs/heads/main', 'laws').paths
+    assert paths['000002'] == {'kr/공통법/법률(법률).md'} and paths[new_id or '401'] == {new_path}
     memo = json.loads((root / 'work' / 'attachment-index-laws.json').read_text())
-    assert memo['keys']['000002'] == ['1003'] and '000002' not in memo['verified']
+    # The next run checks a rebuilt identity again. The other identity keeps its verified signature.
+    assert memo['keys']['000002'] == ['1003'] and ('000002' not in memo['verified']) == rebuilt
     change_converted_text(store, '1003')
     assert full_differs(root, 'laws', cache, store, repo)
     refused(root, 'laws', repo, cache, store, 'An attachment change alters the published revision 201 of 000002')
