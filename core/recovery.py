@@ -12,6 +12,10 @@ class RecoveryStateError(RuntimeError):
     """The recovery ledger cannot preserve pending revisions."""
 
 
+class RecoveryConflict(RecoveryStateError):
+    """The ledger has the same revision with another identity."""
+
+
 class RecoveryPending(RuntimeError):
     """Pending revisions require a separate history recovery."""
 
@@ -66,7 +70,7 @@ def defer_revision(repo: Path, corpus: str, serial: str, metadata: dict, *, chec
                 if any(str(previous.get(field) if previous.get(field) is not None else "")
                        != str(metadata.get(field) if metadata.get(field) is not None else "")
                        for field in identity_fields):
-                    raise RecoveryStateError(f"Conflicting pending revision: {corpus}/{serial}")
+                    raise RecoveryConflict(f"Conflicting pending revision: {corpus}/{serial}")
                 if previous.get("path") and previous.get("path") != metadata.get("path"):
                     raise RecoveryStateError(f"Conflicting pending revision: {corpus}/{serial}")
                 if not previous.get("path"):
