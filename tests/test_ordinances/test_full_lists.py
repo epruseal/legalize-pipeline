@@ -178,6 +178,7 @@ def test_detail_with_an_earlier_date_than_the_list_does_not_fail_the_run(late, c
     for _ in range(2):
         assert run() == [] and source.requests == ["20"]
         assert "Skipped 1 late ordinance revisions, because their details have an earlier date than the list" in caplog.text
+        assert "'late_older': 1" in caplog.text
     source.status.clear()
     source.add("30", "A", "가 조례", "20260921")
     assert run() == ["20", "30"]

@@ -476,9 +476,11 @@ def run(
     unavailable = {serial for serial in import_serial_set & cache.load_no_result_serials()
                    if cache.get_detail(serial, historical=True) is None}
     selected_serials = [serial for serial in import_serials if serial not in deferred | unavailable | withheld] if not fetch_errors else []
+    late_older: set[str] = set()
     if commit:
         chosen = late & set(selected_serials)
-        withheld |= _late_and_older([entry for entry in fetch_entries if entry.get("자치법규일련번호") in chosen], published)
+        late_older = _late_and_older([entry for entry in fetch_entries if entry.get("자치법규일련번호") in chosen], published)
+        withheld |= late_older
         selected_serials = [serial for serial in selected_serials if serial not in withheld]
         if changed := _changed_repeals(selected_serials, published, allowed):
             limited["repeals_changed"] = len(changed)
@@ -523,6 +525,7 @@ def run(
         **({"held": len(holds)} if holds else {}),
         **({"dropped": len(dropped)} if dropped else {}),
         **limited,
+        **({"late_older": len(late_older)} if late_older else {}),  # This does not fail the run.
         **import_stats,
     }
     if commit:
