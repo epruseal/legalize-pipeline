@@ -89,7 +89,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
         "unresolved": 0,
         "list_errors": 0,
         "held": 0,
-        "too_old": 0,
+        "dropped": 0,
         "written": 4,
         "committed": 5,
         "skipped": 6,

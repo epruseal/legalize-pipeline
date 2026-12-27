@@ -55,12 +55,12 @@ def period(monkeypatch):
 @pytest.fixture
 def hold(caplog):
     """Run an update that only holds. The workflow reads its exit code."""
-    def run(count=1, too_old=0):
+    def run(count=1, dropped=0):
         caplog.clear()
         with pytest.raises(SystemExit) as stop:
             update.main()
         assert stop.value.code == 3
-        assert f"errors=0, missing=0, fetch_errors=0, list_errors=0, held={count}, too_old={too_old}." in caplog.text
+        assert f"errors=0, missing=0, fetch_errors=0, list_errors=0, held={count}, dropped={dropped}." in caplog.text
     return run
 
 
@@ -306,8 +306,8 @@ def test_revision_that_is_older_than_the_publication_does_not_hold(site, hold, c
     source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "20", "공포일자": "20261002"})
     source.add("35", "A", "가 조례", "20261010")
     source.status["20"] = 404
-    hold(0, too_old=1)
-    assert "Skip ordinance ID=A MST=20: a newer revision is published" in caplog.text
+    hold(0, dropped=1)
+    assert "Drop ordinance ID=A MST=20: a newer revision is published" in caplog.text
     assert "MST=20 failed: HTTP 404" in caplog.text
     assert serials() == ["30", "35"]
 
@@ -315,11 +315,11 @@ def test_revision_that_is_older_than_the_publication_does_not_hold(site, hold, c
     for number, fault in enumerate((None, 500), start=1):
         source.status = {"20": fault} if fault else {}
         source.add(f"4{number}", "B", "나 조례", f"2026101{number - 1}")
-        hold(0, too_old=1)
+        hold(0, dropped=1)
         assert serials()[-1] == f"4{number}" and held() == ["20"]
     period("20261101~20261111")
-    hold(0, too_old=1)
-    assert "Skip ordinance ID=A MST=20" in caplog.text and held() == []
+    hold(0, dropped=1)
+    assert "Drop ordinance ID=A MST=20" in caplog.text and held() == []
     update.main()
 
 
@@ -329,7 +329,7 @@ def test_person_ends_the_report_of_a_revision_that_is_too_old(site, hold, caplog
     update.main()
     source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "20", "공포일자": "20261002"})
     source.status["20"] = 404
-    hold(0, too_old=1)
+    hold(0, dropped=1)
     monkeypatch.setattr(detail_failure_allowlist, "load_allowlist", lambda: {
         "20": {"serial": "20", "reason": "newer_revision_published", "expected_error": "404 Client Error",
                "expires_on": "2999-01-01"}})
@@ -339,7 +339,7 @@ def test_person_ends_the_report_of_a_revision_that_is_too_old(site, hold, caplog
         caplog.clear()
         with caplog.at_level("INFO"):
             update.main()
-        assert "Skip ordinance ID=A MST=20: a newer revision is published" in caplog.text
+        assert "Drop ordinance ID=A MST=20: a newer revision is published" in caplog.text
         assert serials()[-1] == serial
 
 
@@ -408,8 +408,8 @@ def test_hold_ends_when_a_newer_revision_is_published(site, hold, caplog, period
     cache.save_unresolved({})
     source.status.clear()
     period("20261101~20261111")
-    hold(0, too_old=1)
-    assert "Skip ordinance ID=A MST=20: a newer revision is published" in caplog.text
+    hold(0, dropped=1)
+    assert "Drop ordinance ID=A MST=20: a newer revision is published" in caplog.text
     assert serials() == ["30"] and held() == []
     update.main()
 
@@ -433,6 +433,75 @@ def test_hold_stays_when_the_list_gives_the_revision_to_another_ordinance(site, 
     source.status.clear()
     update.main()
     assert serials() == ["20", "30"]
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_source_moves_a_held_revision_to_another_ordinance(site, hold, caplog, monkeypatch, filtered):
+    """The list and the detail give it to B. The run tells this, because A does not get the revision."""
+    source, serials = site
+    source.add("20", "A", "가 조례", "20261010")
+    source.add("30", "A", "가 조례", "20261011")
+    source.status["20"] = 404
+    hold()
+    source.rows[0] = {**source.rows[0], "자치법규ID": "B", "자치법규명": "나 조례"}
+    source.status.clear()
+    if filtered:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", sys.argv + ["--limit", "1"])  # This run finds only B.
+            update.main()
+        assert serials() == ["20"] and held() == ["20", "30"]
+    hold(0, dropped=1)
+    assert "Drop ordinance ID=A MST=20: the source gives this revision to ID=B" in caplog.text
+    assert sorted(serials()) == ["20", "30"]
+    update.main()
+    assert held() == []
+
+
+def test_new_detail_with_an_older_date_does_not_stop_the_other_ordinances(site, hold):
+    source, serials = site
+    source.add("10", "A", "가 조례", "20261005")
+    update.main()
+    source.add("20", "A", "가 조례", "20261004")
+    older = source.request("", {"MST": "20"}).content.decode()
+    source.rows[-1]["공포일자"] = "20261006"
+    source.status["20"] = 404
+    hold()
+    source.status["20"] = older  # The list still has the later date.
+    source.add("40", "B", "나 조례", "20261010")
+    hold(0, dropped=1)
+    assert serials() == ["10", "40"]
+
+
+@pytest.mark.parametrize("lost", ["20", "30"])  # The history list, or the search
+def test_incomplete_list_does_not_end_the_record_of_a_revision_that_is_too_old(site, hold, lost):
+    source, serials = site
+    source.add("30", "A", "가 조례", "20261005")
+    update.main()
+    source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "20", "공포일자": "20261002"})
+    source.status["20"] = 404
+    hold(0, dropped=1)
+    source.lost = {lost}
+    with pytest.raises(SystemExit, match="list_errors=1"):
+        update.main()
+    assert held() == ["20"]
+    source.lost = set()
+    source.status.clear()
+    source.add("40", "B", "나 조례", "20261010")
+    hold(0, dropped=1)
+    assert serials() == ["30", "40"]
+
+
+def test_filtered_run_holds_a_revision_that_another_ordinance_waits_with(site, hold, monkeypatch):
+    source, serials = site
+    source.add("20", "A", "가 조례", "20261010")
+    source.add("30", "A", "가 조례", "20261011")
+    source.status["20"] = 404
+    hold()
+    source.rows = [{**source.rows[1], "자치법규ID": "B", "자치법규명": "나 조례"}]
+    source.status["30"] = 404
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--limit", "1"])
+    hold()
+    assert serials() == [] and held() == ["20", "30"]
 
 
 def test_held_revision_stays_when_the_fetch_stops_with_an_exception(site, period, monkeypatch):
