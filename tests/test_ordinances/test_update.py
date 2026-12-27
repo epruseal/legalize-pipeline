@@ -88,8 +88,6 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
         "deferred": 0,
         "unresolved": 0,
         "list_errors": 0,
-        "held": 0,
-        "dropped": 0,
         "written": 4,
         "committed": 5,
         "skipped": 6,
@@ -354,7 +352,7 @@ def test_retry_of_older_revision_does_not_overwrite_newer_revision(tmp_path, mon
     current = next(repo.rglob("본문.md"))
     before = current.read_bytes()
     monkeypatch.setattr(sys, "argv", ["ordinances.update", "--repo", str(repo), "--commit"])
-    with pytest.raises(SystemExit, match="errors=1"):
+    with pytest.raises(SystemExit, match="^3$"):  # The other ordinances are published (#256).
         update.main()
     assert current.read_bytes() == before
 
@@ -371,7 +369,7 @@ def test_daily_backfill_cannot_resurrect_repealed_ordinance(tmp_path, monkeypatc
     assert import_from_cache(repo, commit=True, serials=["12346"])["committed"] == 1
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
     stats = update.run(repo=repo, commit=True)
-    assert stats["errors"] == stats["missing"] == 1
+    assert stats["dropped"] == 1 and stats["errors"] == stats["missing"] == 0
     assert not list(repo.rglob("본문.md"))
     assert head == subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
 

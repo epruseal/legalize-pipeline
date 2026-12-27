@@ -180,7 +180,7 @@ def test_hold_keeps_the_date_of_the_first_404(site, hold, caplog):
     assert [row.get("first_failure") for row in rows] == [str(date.today()), None]
     cache.save_held_revisions([{**row, **({"first_failure": "2026-01-02"} if "first_failure" in row else {})} for row in rows])
     hold()
-    assert "MST=20 HTTP 404 since 2026-01-02" in caplog.text
+    assert "Hold ordinance ID=A (가 조례): MST=20 HTTP 404 since 2026-01-02. To end the hold" in caplog.text
     assert [row.get("first_failure") for row in cache.load_held_revisions()] == ["2026-01-02", None]
     source.status = {"20": 500, "30": 404}  # Another failure of a held revision stops only its ordinance.
     source.add("40", "B", "나 조례", "20261010")
@@ -298,49 +298,82 @@ def test_old_negative_record_does_not_end_the_hold_of_a_revision_with_an_origina
     assert serials() == ["20"]
 
 
+def older_revision(source, serial="20"):
+    """Add an older revision of A to the history list. The last row of an ordinance stays current."""
+    row = next(row for row in source.rows if row["자치법규ID"] == "A")
+    source.rows.insert(0, {**row, "자치법규일련번호": serial, "공포일자": "20261002"})
+
+
 def test_revision_that_is_older_than_the_publication_does_not_hold(site, hold, caplog, period):
-    """The publication refuses it in any case, so the newer revision does not wait for it."""
+    """The publication refuses it in any case, so the newer revision and the other ordinances do not wait for it."""
     source, serials = site
     source.add("30", "A", "가 조례", "20261005")
     update.main()
-    source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "20", "공포일자": "20261002"})
+    older_revision(source)
     source.add("35", "A", "가 조례", "20261010")
     source.status["20"] = 404
     hold(0, dropped=1)
     assert "Drop ordinance ID=A MST=20: a newer revision is published" in caplog.text
-    assert "MST=20 failed: HTTP 404" in caplog.text
-    assert serials() == ["30", "35"]
-
-    # While the list has the revision, no later answer of the source stops the publication of the other ordinances.
-    for number, fault in enumerate((None, 500), start=1):
-        source.status = {"20": fault} if fault else {}
-        source.add(f"4{number}", "B", "나 조례", f"2026101{number - 1}")
-        hold(0, dropped=1)
-        assert serials()[-1] == f"4{number}" and held() == ["20"]
-    period("20261101~20261111")
+    assert serials() == ["30", "35"] and held() == []
+    source.status.clear()
+    source.add("40", "B", "나 조례", "20261011")
     hold(0, dropped=1)
-    assert "Drop ordinance ID=A MST=20" in caplog.text and held() == []
+    assert "Drop ordinance ID=A MST=20: a newer revision is published" in caplog.text
+    assert serials() == ["30", "35", "40"] and held() == []
+    period("20261101~20261111")
     update.main()
 
 
-def test_person_ends_the_report_of_a_revision_that_is_too_old(site, hold, caplog, monkeypatch):
+def test_older_revision_that_leaves_the_list_and_returns_does_not_stop_the_others(site, hold):
     source, serials = site
     source.add("30", "A", "가 조례", "20261005")
     update.main()
-    source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "20", "공포일자": "20261002"})
+    older_revision(source)
     source.status["20"] = 404
     hold(0, dropped=1)
+    source.unlisted = {"20"}
+    update.main()
+    source.unlisted = set()
+    source.status.clear()
+    source.add("40", "B", "나 조례", "20261010")
+    hold(0, dropped=1)
+    assert serials() == ["30", "40"]
+
+
+def test_corrected_date_lets_the_revision_in(site, hold):
+    source, serials = site
+    source.add("30", "A", "가 조례", "20261005")
+    update.main()
+    older_revision(source)
+    source.status["20"] = 404
+    hold(0, dropped=1)
+    source.rows.append({**source.rows.pop(0), "공포일자": "20261006"})
+    source.status.clear()
+    update.main()
+    assert serials() == ["30", "20"]
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_person_ends_the_report_of_a_revision_that_is_too_old(site, hold, caplog, monkeypatch, cached):
+    source, serials = site
+    source.add("30", "A", "가 조례", "20261005")
+    update.main()
+    older_revision(source)
+    source.status["20"] = 404
+    hold(0, dropped=1)
+    if cached:
+        source.status.clear()
+        hold(0, dropped=1)
+        assert cache.get_detail("20", historical=True)
     monkeypatch.setattr(detail_failure_allowlist, "load_allowlist", lambda: {
         "20": {"serial": "20", "reason": "newer_revision_published", "expected_error": "404 Client Error",
                "expires_on": "2999-01-01"}})
-    for serial, fault in (("40", {"20": 404}), ("41", {})):  # Also when the source recovers.
-        source.status = fault
-        source.add(serial, "B", "나 조례", f"202610{int(serial) - 30}")
-        caplog.clear()
-        with caplog.at_level("INFO"):
-            update.main()
-        assert "Drop ordinance ID=A MST=20: a newer revision is published" in caplog.text
-        assert serials()[-1] == serial
+    source.add("40", "B", "나 조례", "20261010")
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        update.main()
+    assert ("Drop ordinance ID=A MST=20" if cached else "known_detail_failures.yaml: 20") in caplog.text
+    assert serials() == ["30", "40"]
 
 
 def test_later_date_of_the_cached_detail_keeps_the_hold(site, hold):
@@ -360,20 +393,27 @@ def test_later_date_of_the_cached_detail_keeps_the_hold(site, hold):
     assert serials() == ["10", "20"]
 
 
-def test_publication_of_another_ordinance_does_not_end_the_hold(site, hold):
+def move(source, serial, identity, name):
+    row = next(row for row in source.rows if row["자치법규일련번호"] == serial)
+    row.update({"자치법규ID": identity, "자치법규명": name})
+
+
+def test_wrong_move_of_a_held_revision_is_visible(site, hold, caplog):
+    """The run follows the list. If the source moves the revision back, it is too old: see ordinances/README.md."""
     source, serials = site
     source.add("20", "A", "가 조례", "20261010")
     source.add("30", "A", "가 조례", "20261011")
     source.add("25", "B", "나 조례", "20261011")
     source.status["20"] = 404
     hold()
-    source.rows[0] = {**source.rows[0], "자치법규ID": "B", "자치법규명": "나 조례"}
-    hold()
-    assert serials() == ["25"] and held() == ["20", "30"]
-    source.rows[0] = {**source.rows[0], "자치법규ID": "A", "자치법규명": "가 조례"}
+    move(source, "20", "B", "나 조례")
+    hold(0, dropped=1)
+    assert "The source moved ordinance MST=20 from ID=A to ID=B" in caplog.text
+    assert sorted(serials()) == ["25", "30"]
+    move(source, "20", "A", "가 조례")
     source.status.clear()
-    update.main()
-    assert serials() == ["25", "20", "30"]
+    hold(0, dropped=1)
+    assert "Drop ordinance ID=A MST=20" in caplog.text
 
 
 def test_date_of_the_document_decides_the_order(site, hold):
@@ -414,50 +454,80 @@ def test_hold_ends_when_a_newer_revision_is_published(site, hold, caplog, period
     update.main()
 
 
-def test_hold_stays_when_the_list_gives_the_revision_to_another_ordinance(site, hold, monkeypatch):
-    source, serials = site
-    source.add("20", "A", "가 조례", "20261010")
-    source.add("30", "A", "가 조례", "20261011")
-    source.status["20"] = 404
-    hold()
-    source.rows[0] = {**source.rows[0], "자치법규ID": "B", "자치법규명": "나 조례"}
-    hold()
-    assert serials() == []
-    records = {"20": "A", "30": "A"}
-    assert {row["자치법규일련번호"]: row["자치법규ID"] for row in cache.load_held_revisions()} == records
-    with monkeypatch.context() as patch:
-        patch.setattr(sys, "argv", sys.argv + ["--limit", "1"])  # This run finds only B.
-        hold()
-    assert {row["자치법규일련번호"]: row["자치법규ID"] for row in cache.load_held_revisions()} == records
-    source.rows[0] = {**source.rows[0], "자치법규ID": "A", "자치법규명": "가 조례"}
-    source.status.clear()
-    update.main()
-    assert serials() == ["20", "30"]
-
-
 @pytest.mark.parametrize("filtered", [False, True])
-def test_source_moves_a_held_revision_to_another_ordinance(site, hold, caplog, monkeypatch, filtered):
-    """The list and the detail give it to B. The run tells this, because A does not get the revision."""
+def test_source_moves_a_held_revision_to_another_ordinance(site, hold, caplog, period, monkeypatch, filtered):
     source, serials = site
     source.add("20", "A", "가 조례", "20261010")
     source.add("30", "A", "가 조례", "20261011")
     source.status["20"] = 404
     hold()
-    source.rows[0] = {**source.rows[0], "자치법규ID": "B", "자치법규명": "나 조례"}
+    move(source, "20", "B", "나 조례")
+    before = repository().with_name("before")
+    shutil.copytree(repository(), before)
+    source.status = {"30": 404}  # Another failure of A does not hold the revision that B now has.
+    with monkeypatch.context() as patch:
+        if filtered:
+            patch.setattr(sys, "argv", sys.argv + ["--type", "조례"])
+        hold()
+    assert "The source moved ordinance MST=20 from ID=A to ID=B" in caplog.text
+    assert serials() == ["20"] and held() == ["20", "30"]
+    # The push failed. The next run has a new checkout, and the search period is over.
+    shutil.rmtree(repository())
+    before.rename(repository())
     source.status.clear()
-    if filtered:
-        with monkeypatch.context() as patch:
-            patch.setattr(sys, "argv", sys.argv + ["--limit", "1"])  # This run finds only B.
-            update.main()
-        assert serials() == ["20"] and held() == ["20", "30"]
-    hold(0, dropped=1)
-    assert "Drop ordinance ID=A MST=20: the source gives this revision to ID=B" in caplog.text
+    period("20261101~20261111")
+    if filtered:  # Only a full run records the new owner.
+        period("20261001~20261011")
+    update.main()
     assert sorted(serials()) == ["20", "30"]
     update.main()
     assert held() == []
 
 
-def test_new_detail_with_an_older_date_does_not_stop_the_other_ordinances(site, hold):
+def test_detail_of_another_ordinance_stays_held(site, hold, caplog):
+    """The list still gives the revision to A. The run reports it each time: see ordinances/README.md."""
+    source, serials = site
+    source.add("20", "A", "가 조례", "20261010")
+    source.add("40", "B", "나 조례", "20261010")
+    source.status["20"] = 404
+    hold()
+    move(source, "20", "C", "다 조례")
+    source.status["20"] = source.request("", {"MST": "20"}).content.decode()
+    move(source, "20", "A", "가 조례")
+    hold()
+    hold()
+    assert "Hold ordinance ID=A (가 조례): MST=20" in caplog.text
+    assert serials() == ["40"] and held() == ["20"]
+
+
+def test_verified_cdata_error_skips_only_the_revision_of_its_ordinance(site, hold):
+    source, serials = site
+    source.add("20", "A", "가 조례", "20261001")
+    source.status["20"] = 404
+    hold()
+    cache.save_unresolved({"20": {"id": "A"}})
+    move(source, "20", "B", "나 조례")
+    source.add("30", "B", "나 조례", "20261011")
+    source.status.clear()
+    update.main()
+    assert serials() == ["20", "30"]
+
+
+def test_absence_response_with_a_corrected_date_ends_the_hold(site, hold):
+    source, serials = site
+    source.add("10", "A", "가 조례", "20261005")
+    update.main()
+    source.add("20", "A", "가 조례", "20261006")
+    source.status["20"] = 404
+    hold()
+    source.rows[-1]["공포일자"] = "20261004"
+    source.status["20"] = ABSENT
+    update.main()
+    update.main()
+    assert serials() == ["10"] and held() == []
+
+
+def test_new_detail_with_an_older_date_ends_the_hold(site, hold, period):
     source, serials = site
     source.add("10", "A", "가 조례", "20261005")
     update.main()
@@ -469,26 +539,26 @@ def test_new_detail_with_an_older_date_does_not_stop_the_other_ordinances(site, 
     source.status["20"] = older  # The list still has the later date.
     source.add("40", "B", "나 조례", "20261010")
     hold(0, dropped=1)
-    assert serials() == ["10", "40"]
-
-
-@pytest.mark.parametrize("lost", ["20", "30"])  # The history list, or the search
-def test_incomplete_list_does_not_end_the_record_of_a_revision_that_is_too_old(site, hold, lost):
-    source, serials = site
-    source.add("30", "A", "가 조례", "20261005")
+    assert serials() == ["10", "40"] and held() == []
+    period("20261101~20261111")
     update.main()
-    source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "20", "공포일자": "20261002"})
-    source.status["20"] = 404
-    hold(0, dropped=1)
-    source.lost = {lost}
-    with pytest.raises(SystemExit, match="list_errors=1"):
-        update.main()
-    assert held() == ["20"]
-    source.lost = set()
-    source.status.clear()
+
+
+def test_usual_run_is_the_same_as_before_256(site, caplog):
+    """No held record, no 404 and no older revision: the statistics, the log and the files have nothing new."""
+    source, serials = site
+    source.add("10", "A", "가 조례", "20261001")
+    source.add("20", "A", "가 조례", "20261010")
     source.add("40", "B", "나 조례", "20261010")
-    hold(0, dropped=1)
-    assert serials() == ["30", "40"]
+    files = set(cache.CACHE_DIR.rglob("*"))
+    with caplog.at_level("INFO"):
+        update.main()
+    assert [record.getMessage() for record in caplog.records if record.name == "ordinances.update"][1:] == [
+        "ordinance update done: {'cached': 0, 'fetched': 3, 'fetch_errors': 0, 'deferred': 0, 'unresolved': 0, "
+        "'list_errors': 0, 'written': 3, 'deleted': 0, 'committed': 3, 'skipped': 0, 'errors': 0, 'missing': 0}"]
+    assert not [record for record in caplog.records if record.levelname != "INFO"]
+    assert {path.name for path in set(cache.CACHE_DIR.rglob("*")) - files} <= {"history", "10.xml", "20.xml", "40.xml"}
+    assert serials() == ["10", "20", "40"]
 
 
 def test_filtered_run_holds_a_revision_that_another_ordinance_waits_with(site, hold, monkeypatch):

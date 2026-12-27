@@ -245,6 +245,7 @@ def _publish(
                 published = _document_key(current)[1]
             published = max(published or (), guard.newest_lost(entry["identity"]))
             if published and published > _sort_key(entry)[:2]:
+                counters.setdefault("older", []).append(entry["serial"])  # ordinances.update does not stop for it (#256).
                 raise ValueError(
                     f"Older revision {entry['serial']} would replace a newer ordinance; "
                     "rebuild its history in an isolated repository before publication"

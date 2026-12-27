@@ -534,11 +534,10 @@ def main() -> None:
             unresolved.update(verified)
         cache.save_unresolved(unresolved)
     logger.info(
-        "ordinance fetch done: cached=%s fetched=%s no_result=%s not_found=%s known_failures=%s unresolved_history=%s errors=%s",
+        "ordinance fetch done: cached=%s fetched=%s no_result=%s known_failures=%s unresolved_history=%s errors=%s",
         cached,
         fetched,
         no_result,
-        not_found,
         known,
         len(unresolved),
         errors,
