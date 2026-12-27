@@ -158,6 +158,17 @@ def test_absent_detail_is_asked_once_and_does_not_use_the_limit(late, caplog):
         assert "Skipped 2 late ordinance revisions, because the source has no detail: MST=" in caplog.text
 
 
+@pytest.mark.parametrize("count, end", [(10, "109"), (11, "109, ...")])
+def test_daily_log_shows_the_full_number_and_only_the_first_serials(late, caplog, count, end):
+    source, run = late
+    add_ordinances(source, count)
+    for serial in range(100, 100 + count):
+        cache.add_no_result_serial(str(serial))
+    assert run() == []
+    first = ", ".join(str(serial) for serial in range(100, 109))
+    assert f"Skipped {count} late ordinance revisions, because the source has no detail: MST={first}, {end}" in caplog.messages
+
+
 def test_detail_with_an_earlier_date_than_the_list_fails_only_one_run(late, caplog):
     """The list puts revision 20 after the publication, but its detail does not. The next runs only log it."""
     source, run = late

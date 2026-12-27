@@ -228,11 +228,16 @@ def _import_serials(
     # Log them in each run, so they do not disappear without a sign.
     if skipped_absent:
         logger.info("Skipped %s late ordinance revisions, because the source has no detail: MST=%s",
-                    len(skipped_absent), ", ".join(skipped_absent))
+                    len(skipped_absent), _first(skipped_absent))
     if skipped_older:
         logger.warning("Skipped %s late ordinance revisions, because their details have an earlier date than the list, "
-                       "and a newer revision is published: MST=%s", len(skipped_older), ", ".join(skipped_older))
+                       "and a newer revision is published: MST=%s", len(skipped_older), _first(skipped_older))
     return list(serials)
+
+
+def _first(names: Collection[str], count: int = 10) -> str:
+    """Return the first names for a log line that comes in each run."""
+    return ", ".join(list(names)[:count]) + (", ..." if len(names) > count else "")
 
 
 def _detail_is_older(raw: bytes, identity: str, published: _Publication) -> bool:
@@ -258,7 +263,7 @@ def _limit_changes(
     if waiting := repeals.keys() - set(removed):
         excluded |= {serial for identity in waiting for serial in repeals[identity]}
         logger.info("%s repealed ordinances wait, because the current list has them or was not compared: ID=%s",
-                    len(waiting), ", ".join(sorted(waiting)))
+                    len(waiting), _first(sorted(waiting)))
     confirmed = repeals.keys() & set(removed)
     if len(confirmed) > max_repeals:
         excluded |= {serial for identity in confirmed for serial in repeals[identity]}
