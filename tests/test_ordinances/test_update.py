@@ -311,12 +311,17 @@ def test_coverage_accepts_repeal_commit_without_current_document(tmp_path, monke
     from tests.test_ordinances.test_converter import SAMPLE_XML
 
     repo = _prepare_update(tmp_path, monkeypatch)
-    cache.put_detail("12345", SAMPLE_XML.replace("일부개정", "폐지").encode(), historical=True)
+    assert update.run(repo=repo, commit=True)["committed"] == 1
+    cache.put_detail("12346", SAMPLE_XML.replace("12345", "12346").replace("일부개정", "폐지").encode(), historical=True)
+    repeal = {"자치법규ID": "2000111", "자치법규일련번호": "12346", "공포일자": "20261011", "제개정구분명": "폐지"}
+    other = {"자치법규ID": "9", "자치법규일련번호": "9", "자치법규종류": "기타"}
+    monkeypatch.setattr(update, "fetch_all_current",
+                        lambda *args, history=False, **kwargs: ([repeal, other] if history else [other], True))
     stats = update.run(repo=repo, commit=True)
     assert stats["committed"] == 1
     assert stats["missing"] == stats["errors"] == 0
     assert not list(repo.rglob("본문.md"))
-    assert update._committed_metadata(repo)[0] == {"12345"}
+    assert update._committed_metadata(repo)[0] == {"12345", "12346"}
 
 
 def test_cli_rejects_fetch_failure_before_publish(tmp_path, monkeypatch):

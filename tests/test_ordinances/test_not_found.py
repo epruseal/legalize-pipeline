@@ -621,7 +621,7 @@ def test_held_revision_stays_when_the_fetch_stops_with_an_exception(site, period
     source.status.clear()
     period("20261101~20261111")
     update.main()
-    assert serials() == ["20"]
+    assert serials() == ["20", "40"] and held() == ["20"]
 
 
 def test_filtered_run_takes_only_its_own_held_revisions(site, hold, period, monkeypatch):

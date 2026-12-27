@@ -196,7 +196,8 @@ def _import_serials(
     """Select the revisions to publish. Without a publication, select all.
 
     A revision that is newer than the publication is selected on each date (#270). An older one is selected only
-    in the search period, and the run reports it as dropped.
+    in the search period, and the run reports it as dropped. After the period, do not try a revision that an earlier
+    run could not publish: the source has no detail, or the detail has an earlier date than the list.
     """
     current_serials = _current_serials(entries)
     if published is None:
@@ -204,18 +205,42 @@ def _import_serials(
 
     end = date_range.partition("~")[2]
     absent = cache.load_no_result_serials()
-    serials = []
+    serials = {}
+    skipped_absent, skipped_older = {}, {}
     for entry in entries:
         serial = str(entry.get("자치법규일련번호", "")) or str(entry.get("자치법규ID", ""))
         identity = str(entry.get("자치법규ID", ""))
         if not serial or serial in published.serials or serial in serials:
             continue
-        if (identity not in published.newest_commits or serial in held or _within_date_range(entry, date_range)
-                or "" < _compact_date(entry.get("공포일자", "")) <= end
-                and _document_key(entry)[1] > published.versions[identity]
-                and not (serial in absent and cache.get_detail(serial, historical=True) is None)):
-            serials.append(serial)
-    return serials
+        if serial not in held and not _within_date_range(entry, date_range):
+            new = identity not in published.newest_commits
+            if not new and not ("" < _compact_date(entry.get("공포일자", "")) <= end
+                                and _document_key(entry)[1] > published.versions[identity]):
+                continue
+            raw = cache.get_detail(serial, historical=True)
+            if raw is None and serial in absent:
+                skipped_absent[serial] = True
+                continue
+            if raw is not None and not new and _detail_is_older(raw, identity, published):
+                skipped_older[serial] = True
+                continue
+        serials[serial] = True
+    # Log them in each run, so they do not disappear without a sign.
+    if skipped_absent:
+        logger.info("Skipped %s late ordinance revisions, because the source has no detail: MST=%s",
+                    len(skipped_absent), ", ".join(skipped_absent))
+    if skipped_older:
+        logger.warning("Skipped %s late ordinance revisions, because their details have an earlier date than the list, "
+                       "and a newer revision is published: MST=%s", len(skipped_older), ", ".join(skipped_older))
+    return list(serials)
+
+
+def _detail_is_older(raw: bytes, identity: str, published: _Publication) -> bool:
+    try:
+        owner, version = _document_key(parse_ordinance_xml(raw)["metadata"])
+    except ValueError:
+        return False  # The import reports it.
+    return owner == identity and version < published.versions[identity]
 
 
 def _limit_changes(
@@ -365,10 +390,8 @@ def run(
     removed: set[str] = set()
     limited: dict[str, int] = {}
     if commit:
-        # A revision that the source does not have cannot be published, so it does not use the limit.
-        possible = {serial for serial in import_serials if serial not in cache.load_no_result_serials()
-                    or cache.get_detail(serial, historical=True) is not None}
-        rows = [entry for entry in entries if entry.get("자치법규일련번호") in possible]
+        selected = set(import_serials)
+        rows = [entry for entry in entries if entry.get("자치법규일련번호") in selected]
         if current_ids is not None and (repealed := full_lists.ending_repeals(rows, published.versions).keys() - current_ids):
             absent = full_lists.absent_ids(fetch_all_current, repealed)
             complete = absent is not None

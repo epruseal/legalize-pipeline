@@ -15,9 +15,10 @@ from tests.test_ordinances.test_not_found import ABSENT, held, period, repositor
 
 @pytest.fixture
 def late(site, period, caplog, monkeypatch):  # noqa: F811
-    """Publish revision 10 of A. Then the search period is one month later."""
+    """Publish revision 10 of A. Then the search period is one month later. Z keeps the current list from being empty."""
     source, serials = site
     source.add("10", "A", "가 조례", "20260901")
+    source.add("1", "Z", "하 조례", "20260901")
     period("20260901~20260911")
     update.main()
     period("20261001~20261011")
@@ -48,7 +49,10 @@ def late(site, period, caplog, monkeypatch):  # noqa: F811
 
 
 def documents():
-    return sorted(path.parent.name for path in repository().rglob("본문.md"))
+    """Return the names of the documents, without the document of Z."""
+    names = sorted(path.parent.name for path in repository().rglob("본문.md"))
+    names.remove("하 조례")
+    return names
 
 
 def older_row(source, position, serial, day, **fields):
@@ -141,14 +145,31 @@ def test_recorded_revision_does_not_stop_the_others(late, monkeypatch):
     assert run() == [] and held() == []
 
 
-def test_absent_detail_is_asked_once_and_does_not_use_the_limit(late):
+def test_absent_detail_is_asked_once_and_does_not_use_the_limit(late, caplog):
     """The source lists the revisions, but it does not have their details."""
     source, run = late
     source.add("20", "A", "가 조례", "20260920")
     source.add("30", "B", "나 조례", "20200101")
     source.status.update({"20": ABSENT, "30": ABSENT})
     assert run() == [] and sorted(source.requests) == ["20", "30"]
-    assert run("--max-late", "0") == [] and source.requests == []
+    assert "Recorded ordinance detail ID=B MST=30 as absent" in caplog.text
+    for _ in range(2):
+        assert run("--max-late", "0") == [] and source.requests == []
+        assert "Skipped 2 late ordinance revisions, because the source has no detail: MST=" in caplog.text
+
+
+def test_detail_with_an_earlier_date_than_the_list_fails_only_one_run(late, caplog):
+    """The list puts revision 20 after the publication, but its detail does not. The next runs only log it."""
+    source, run = late
+    source.add("20", "A", "가 조례", "20260815")
+    source.status["20"] = source.request("", {"MST": "20"}).content.decode()
+    source.rows[-1]["공포일자"] = "20260920"
+    assert run(code=3, dropped=1) == [] and "Drop ordinance ID=A MST=20" in caplog.text
+    for _ in range(2):
+        assert run("--max-late", "0") == [] and source.requests == []
+        assert "Skipped 1 late ordinance revisions, because their details have an earlier date than the list" in caplog.text
+    source.add("30", "A", "가 조례", "20260921")
+    assert run() == ["30"] and source.requests == ["30"]
 
 
 # The current list and the history list disagree
@@ -257,7 +278,7 @@ def test_repeal_that_only_the_detail_shows_waits(late, caplog):
     assert run(code=3, repeals_unlisted=1) == ["40"]
     assert "Hold ordinance repeals that the lists do not confirm: MST=20" in caplog.text
     assert documents() == ["가 조례", "나 조례"]
-    source.rows[1]["제개정구분명"] = "폐지"
+    source.rows[-2]["제개정구분명"] = "폐지"
     assert run() == ["20"] and documents() == ["나 조례"]
 
 
