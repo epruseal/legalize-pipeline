@@ -490,7 +490,8 @@ def test_change_of_convert_json_alone_is_checked(root, corpus):
 
 # The published law 000002 has no new source, but the new law 401 has the same name. The laws compiler
 # gives a third law with a law ID its own path (compiler#60), so the update does not rebuild 000002. A
-# new law without a law ID (its identity is its MST) shares the path of 000002 and rebuilds it too.
+# new law without a law ID (its identity is its MST) shares the path of 000002 and rebuilds it too. The
+# collector does not store a response without a law ID (#205), so only a test makes the second input.
 @pytest.mark.parametrize('new_id, new_path, rebuilt', [('000004', 'kr/공통법/법률(법률)_000004.md', False),
                                                        ('', 'kr/공통법/법률(법률).md', True)],
                          ids=['own_path', 'shared_path'])

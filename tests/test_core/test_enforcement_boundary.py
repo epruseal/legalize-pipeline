@@ -506,7 +506,8 @@ def path_holders(repo, path):
 # law without a law ID still shares the qualified path; its identity is its MST. A new revision that
 # writes that path between two commits of other identities changes what the later repeal deletes, so
 # every identity on that path replays from the subset build. The repeal 302 has the explicit law ID
-# '301', so it belongs to the identity of the revision 301 and deletes its path.
+# '301', so it belongs to the identity of the revision 301 and deletes its path. The collector does not
+# store a response without a law ID (#205), so only a test makes this input.
 def test_identities_on_a_shared_path_replay_from_the_subset(root):
     def entry(identity, serial, day, amendment='일부개정'):
         date = f'202101{day:02d}'
