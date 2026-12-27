@@ -109,21 +109,21 @@ def _add_held_rows(
         identity, serial = key = _key(row)
         if serial in committed:
             continue
-        if _listed_missing_detail(row):
-            logger.info("End the hold of ordinance ID=%s MST=%s: known_detail_failures.yaml has it", identity, serial)
-            continue
         if serial in absent and cache.get_detail(serial, historical=True) is None:
             continue
-        if key not in old:
-            kept.append(row)
-            if every or identity in selected:
-                waiting.append(row)
-        else:
+        if key in old:
             if key in listed:
                 kept.append(row)  # The next list can have it again, and then the publication must not get it.
             if every or identity in selected:
                 too_old.add(key)
                 _warn_too_old(key)
+            continue
+        if _listed_missing_detail(row):
+            logger.info("End the hold of ordinance ID=%s MST=%s: known_detail_failures.yaml has it", identity, serial)
+            continue
+        kept.append(row)
+        if every or identity in selected:
+            waiting.append(row)
     if every and kept != rows:
         # Remove the commits of an earlier run only here. That run can fail to push them, and then its checkout is lost.
         cache.save_held_revisions(kept)
@@ -131,8 +131,18 @@ def _add_held_rows(
             {row["자치법규일련번호"] for row in waiting}, too_old)
 
 
+def _is_reviewed(key: tuple[str, str]) -> bool:
+    """Tell if a person listed the failure of a revision, or if the full fetch verified its CDATA error (#156)."""
+    identity, serial = key
+    return detail_failure_allowlist.is_listed(serial) or (
+        cache.load_unresolved().get(serial, {}).get("id") == identity
+        and cache.get_detail(serial, historical=True) is None
+    )
+
+
 def _warn_too_old(key: tuple[str, str]) -> None:
-    logger.warning("Skip ordinance ID=%s MST=%s: a newer revision is published. Only a rebuild can add this revision.", *key)
+    logger.log(logging.INFO if _is_reviewed(key) else logging.WARNING,
+               "Skip ordinance ID=%s MST=%s: a newer revision is published. Only a rebuild can add this revision.", *key)
 
 
 def _superseded(rows: list[dict], published: dict[str, tuple[str, int]], repo: Path) -> set[tuple[str, str]]:
@@ -345,7 +355,7 @@ def run(
         # Not in fetch_errors, because a fetch error stops the publication of all ordinances.
         "list_errors": (not complete) + len(held),
         "held": len(holds),
-        "too_old": len(too_old),
+        "too_old": sum(not _is_reviewed(key) for key in too_old),
         **import_stats,
     }
     if commit:

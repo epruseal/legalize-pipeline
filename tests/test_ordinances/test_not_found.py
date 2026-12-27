@@ -323,6 +323,26 @@ def test_revision_that_is_older_than_the_publication_does_not_hold(site, hold, c
     update.main()
 
 
+def test_person_ends_the_report_of_a_revision_that_is_too_old(site, hold, caplog, monkeypatch):
+    source, serials = site
+    source.add("30", "A", "가 조례", "20261005")
+    update.main()
+    source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "20", "공포일자": "20261002"})
+    source.status["20"] = 404
+    hold(0, too_old=1)
+    monkeypatch.setattr(detail_failure_allowlist, "load_allowlist", lambda: {
+        "20": {"serial": "20", "reason": "newer_revision_published", "expected_error": "404 Client Error",
+               "expires_on": "2999-01-01"}})
+    for serial, fault in (("40", {"20": 404}), ("41", {})):  # Also when the source recovers.
+        source.status = fault
+        source.add(serial, "B", "나 조례", f"202610{int(serial) - 30}")
+        caplog.clear()
+        with caplog.at_level("INFO"):
+            update.main()
+        assert "Skip ordinance ID=A MST=20: a newer revision is published" in caplog.text
+        assert serials()[-1] == serial
+
+
 def test_later_date_of_the_cached_detail_keeps_the_hold(site, hold):
     """The publication compares the date of the detail, not the date of the list."""
     source, serials = site
@@ -383,6 +403,8 @@ def test_hold_ends_when_a_newer_revision_is_published(site, hold, caplog, period
     cache.save_unresolved({"20": {"id": "A"}})
     update.main()
     assert serials() == ["30"] and held() == ["20", "30"]
+    update.main()  # The error is verified, so it does not fail the run.
+    assert serials() == ["30"] and held() == ["20"]
     cache.save_unresolved({})
     source.status.clear()
     period("20261101~20261111")
