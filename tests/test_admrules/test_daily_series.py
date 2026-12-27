@@ -1006,6 +1006,13 @@ LATE = {
     "발령일이 폐지와 같음": ({0: dict(a=rev(day=-1)), 1: dict(a=EARLY, c=repealed(1)),
                       2: dict(a=EARLY, c=repealed(1), b=rev(day=1, state="past"), r=rev(day=1, state="past"))},
                      [(1, "c", "", ""), (2, "r", "b", ""), (2, "", "b", "")]),
+    # The source uses the serial of the published repeal for an older body of another rule.
+    "폐지의 상세가 다른 규칙이 됨": ({0: dict(a=rev(day=0)), 1: dict(a=B, r=repealed(1)), 2: dict(a=B, b=EARLY, r=rev("C", day=-2, state="past"))},
+                         [(1, "r", "", ""), (2, "", "b", ""), (2, "", "b", "")]),
+    "문서를 뺀 실행": (
+        {0: dict(a=rev(day=0)), 1: dict(a=rev(day=0), r=repealed(1, effective=9)),
+         2: dict(a=B, r=repealed(1, effective=9), b=rev(day=1, effective=8, state="past"))},
+        [(1, "r", "", "a"), (2, "", "b", ""), (2, "", "b", "")]),
     "문서 없이 함께 나옴": ({0: {}, 2: dict(b=EARLY, r=repealed(2))}, [(2, "br", "", ""), (2, "", "", "")]),
     "폐지보다 나중 판": ({0: dict(a=rev(day=0)), 1: dict(a=B, r=repealed(1)), 2: dict(a=B, r=repealed(1), b=rev(day=2, state="past"))},
                   [(1, "r", "", ""), (2, "b", "", ""), (2, "", "", "")]),
@@ -1025,17 +1032,17 @@ LATE = {
 
 
 def run_with_ledger(world, title="규정"):
-    """Run once. Return the published revisions, the waiting revisions and the documents of the rule, by key."""
+    """Run once. Return the published revisions in their order, the waiting revisions and the documents of the rule, by key."""
     publication._SESSION_RECORDS.clear()
     head = git(world.repo, "rev-parse", "HEAD")
     names = {serial: key for (name, key), serial in world.serials.items() if name == title}
     waiting = lambda: "".join(sorted(names[key.partition(":")[2]] for key in pending(world.repo)))
     stats = update.run(repo=world.repo, workers=1, commit=True)
     assert stats.get("recovery_pending", 0) == len(waiting()) and "held" not in stats
-    log = git(world.repo, "log", "--format=%B", f"{head}..HEAD")
+    log = git(world.repo, "log", "--reverse", "--format=%B", f"{head}..HEAD")
     published = [names[serial] for serial in re.findall(r"(?m)^행정규칙일련번호: (.+)$", log) if serial in names]
     assert len(published) == len(set(published))
-    return "".join(sorted(published)), waiting(), "".join(sorted(names[serial] for serial in world.documents() if serial in names)), log
+    return "".join(published), waiting(), "".join(sorted(names[serial] for serial in world.documents() if serial in names)), log
 
 
 @pytest.mark.parametrize("title", LATE)
@@ -1055,6 +1062,18 @@ def test_an_older_body_does_not_follow_a_published_repeal(tmp_path, monkeypatch,
     assert results == runs
 
 
+def test_a_released_revision_waits_after_a_published_repeal(tmp_path, monkeypatch):
+    before = dict(a=PAST, r=repealed(0))
+    world = World(tmp_path, monkeypatch, {"규정": {0: before, 1: dict(before, b=rev(day=1, wrong="owner")), 2: dict(before, b=EARLY)}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    assert world.held().keys() == {"규정"}
+    for world.day in (2, 2, 3):
+        assert run_with_ledger(world) == ("", "b", "", "")
+    assert not world.held()
+
+
 @pytest.mark.parametrize("ended", [False, True], ids=["document", "repeal"])
 def test_a_waiting_revision_that_gets_another_id_does_not_stop_the_update(tmp_path, monkeypatch, caplog, ended):
     """The ledger refuses the new ID. The other rule ID has a newer document, or a newer repeal (#239)."""
@@ -1070,7 +1089,7 @@ def test_a_waiting_revision_that_gets_another_id_does_not_stop_the_update(tmp_pa
         assert (world.day, *result) == (world.day, published, "b" if world.day > 1 else "", current)
     record = pending(world.repo)["admrules:" + world.serials["규정", "b"]]
     assert record["metadata"]["행정규칙ID"] == world.identity("규정", A)
-    assert "the source changed ID" in caplog.text and world.serials["기준", "b"] in world.documents()
+    assert "the source changed its ID" in caplog.text and world.serials["기준", "b"] in world.documents()
 
 
 def test_the_same_disagreement_again_stops_the_update(tmp_path, monkeypatch):

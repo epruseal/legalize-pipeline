@@ -305,6 +305,14 @@ def test_source_can_correct_the_date_of_a_published_repeal(tmp_path, monkeypatch
     assert (counters["committed"], counters.get("recovery_pending", 0)) == (int(not waits), int(waits))
 
 
+@pytest.mark.parametrize("identity, kind", [("2", "폐지"), ("1", "제정")])
+def test_another_revision_with_the_serial_of_a_published_repeal_does_not_give_its_date(tmp_path, monkeypatch, identity, kind):
+    collector = Collector("admrules", monkeypatch)
+    repo = seeded(collector, tmp_path / "repo", FIRST, REPEAL)
+    collector.cached = {"103": ADMRULE.format(id=identity, serial="103", name="대상", date="20200301", kind=kind).encode()}
+    assert collector.run(repo, BODY)["recovery_pending"] == 1
+
+
 @pytest.mark.parametrize(("serial", "waits"), [("102", True), ("104", False)])
 def test_serial_gives_the_order_on_the_day_of_a_repeal(tmp_path, monkeypatch, serial, waits):
     collector = Collector("admrules", monkeypatch)
