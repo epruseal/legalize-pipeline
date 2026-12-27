@@ -196,8 +196,8 @@ def _import_serials(
     """Select the revisions to publish. Without a publication, select all.
 
     A revision that is newer than the publication is selected on each date (#270). An older one is selected only
-    in the search period, and the run reports it as dropped. After the period, do not try a revision that an earlier
-    run could not publish: the source has no detail, or the detail has an earlier date than the list.
+    in the search period, and the run reports it as dropped. After the period, do not request again a detail that
+    the source does not have.
     """
     current_serials = _current_serials(entries)
     if published is None:
@@ -206,32 +206,23 @@ def _import_serials(
     end = date_range.partition("~")[2]
     absent = cache.load_no_result_serials()
     serials = {}
-    skipped_absent, skipped_older = {}, {}
+    skipped = {}
     for entry in entries:
         serial = str(entry.get("자치법규일련번호", "")) or str(entry.get("자치법규ID", ""))
         identity = str(entry.get("자치법규ID", ""))
         if not serial or serial in published.serials or serial in serials:
             continue
         if serial not in held and not _within_date_range(entry, date_range):
-            new = identity not in published.newest_commits
-            if not new and not ("" < _compact_date(entry.get("공포일자", "")) <= end
-                                and _document_key(entry)[1] > published.versions[identity]):
+            if identity in published.newest_commits and not ("" < _compact_date(entry.get("공포일자", "")) <= end
+                    and _document_key(entry)[1] > published.versions[identity]):
                 continue
-            raw = cache.get_detail(serial, historical=True)
-            if raw is None and serial in absent:
-                skipped_absent[serial] = True
-                continue
-            if raw is not None and not new and _detail_is_older(raw, identity, published):
-                skipped_older[serial] = True
+            if serial in absent and cache.get_detail(serial, historical=True) is None:
+                skipped[serial] = True
                 continue
         serials[serial] = True
-    # Log them in each run, so they do not disappear without a sign.
-    if skipped_absent:
+    if skipped:  # Log them in each run, so they do not disappear without a sign.
         logger.info("Skipped %s late ordinance revisions, because the source has no detail: MST=%s",
-                    len(skipped_absent), _first(skipped_absent))
-    if skipped_older:
-        logger.warning("Skipped %s late ordinance revisions, because their details have an earlier date than the list, "
-                       "and a newer revision is published: MST=%s", len(skipped_older), _first(skipped_older))
+                    len(skipped), _first(skipped))
     return list(serials)
 
 
@@ -251,10 +242,10 @@ def _detail_is_older(raw: bytes, identity: str, published: _Publication) -> bool
 def _limit_changes(
     rows: list[dict], published: _Publication, date_range: str, removed: Collection[str], held: Collection[str],
     max_late: int, max_repeals: int,
-) -> tuple[set[str], dict[str, int]]:
-    """Return the serials that this run must not publish, and the numbers of their ordinances (#269).
+) -> tuple[set[str], dict[str, set[str]], dict[str, int]]:
+    """Return the serials that this run must not publish, the repeals that it can publish, and the held numbers (#269).
 
-    ``removed`` has the ordinances that the current list does not have. Only their repeals remove a document.
+    ``removed`` has the ordinances whose repeal both lists confirm. Only their repeals remove a document.
     The limits keep an old backlog or a source error out of a scheduled run. A run with a higher limit adds it.
     """
     excluded: set[str] = set()
@@ -262,7 +253,7 @@ def _limit_changes(
     repeals = full_lists.ending_repeals(rows, published.versions)
     if waiting := repeals.keys() - set(removed):
         excluded |= {serial for identity in waiting for serial in repeals[identity]}
-        logger.info("%s repealed ordinances wait, because the current list has them or was not compared: ID=%s",
+        logger.info("%s repealed ordinances wait, because the full lists do not confirm the repeal: ID=%s",
                     len(waiting), _first(sorted(waiting)))
     confirmed = repeals.keys() & set(removed)
     if len(confirmed) > max_repeals:
@@ -281,23 +272,46 @@ def _limit_changes(
         counts["late_limited"] = len(identities)
         logger.error("Hold %s ordinances with %s revisions from before the search period: the limit is %s. "
                      "Check them, and then run with a higher --max-late.", len(identities), len(late), max_late)
-    return excluded, counts
+    return excluded, {identity: repeals[identity] for identity in confirmed}, counts
 
 
-def _unlisted_repeals(serials: list[str], published: _Publication, removed: Collection[str]) -> set[str]:
-    """Return the repeals that only the details show. The detail decides the removal, so check it again."""
-    details = []
+def _changed_repeals(serials: list[str], published: _Publication, allowed: dict[str, set[str]]) -> set[str]:
+    """Return the serials of the ordinances whose details do not end with the repeals that the lists gave.
+
+    The detail decides the removal. So a detail must not remove a document that the lists or the limit keep.
+    """
+    details = {}
     for serial in serials:
         if raw := cache.get_detail(serial, historical=True):
             try:
-                details.append(parse_ordinance_xml(raw)["metadata"])
+                details[serial] = parse_ordinance_xml(raw)["metadata"]
             except ValueError:
                 continue  # The import reports it.
-    repeals = full_lists.ending_repeals(details, published.versions)
-    found = {serial for identity in repeals.keys() - set(removed) for serial in repeals[identity]}
+    found = full_lists.ending_repeals(list(details.values()), published.versions)
+    expected = {identity: kept for identity, repeals in allowed.items() if (kept := repeals & details.keys())}
+    changed = {identity for identity in found.keys() | expected.keys() if found.get(identity) != expected.get(identity)}
+    if changed:
+        logger.error("Hold %s ordinances: the lists and the details do not agree about the repeals: ID=%s. "
+                     "See \"폐지 판\" in ordinances/README.md.", len(changed), ", ".join(sorted(changed)))
+    return {serial for serial, detail in details.items() if str(detail["자치법규ID"]) in changed}
+
+
+def _late_and_older(rows: list[dict], published: _Publication, date_range: str) -> set[str]:
+    """Return the late revisions whose list date is newer than the publication, but whose detail date is not.
+
+    The source can correct a detail, so each run gets it again. These revisions do not fail the run.
+    """
+    found = {}
+    for row in rows:
+        serial, identity = row["자치법규일련번호"], row["자치법규ID"]
+        if not _within_date_range(row, date_range) and identity in published.versions:
+            raw = cache.get_detail(serial, historical=True)
+            if raw is not None and _detail_is_older(raw, identity, published):
+                found[serial] = True
     if found:
-        logger.error("Hold ordinance repeals that the lists do not confirm: MST=%s", ", ".join(sorted(found)))
-    return found
+        logger.warning("Skipped %s late ordinance revisions, because their details have an earlier date than the list, "
+                       "and a newer revision is published: MST=%s", len(found), _first(found))
+    return set(found)
 
 
 def _deferred_serials(serials: list[str]) -> set[str]:
@@ -358,17 +372,28 @@ def run(
     if compared:
         entries, current_entries, held = compared
         complete = True
-        current_ids = {entry["자치법규ID"] for entry in current_entries}
+        listed = {entry["자치법규일련번호"] for entry in entries}
     else:
         if complete_run:
-            logger.error("The full lists are not available. This run uses the search period, and it publishes no repeal.")
+            logger.error("The full lists are not available. This run uses the search period, no late revision and no repeal.")
         current_entries, complete = fetch_all_current(types, org=org, sborg=sborg, max_entries=limit, date_range=date_range)
         entries, held = fetch_history_for_entries(current_entries, types) if current_entries else ([], set())
         if not entries:
             entries = current_entries
         complete = complete and not complete_run
-        current_ids = None
+        listed = set()
+        if complete_run:
+            max_late = 0  # This list shows only a part of a backlog, so the limit cannot find it.
+    current_ids = {str(entry.get("자치법규ID", "")) for entry in current_entries}
     entries, held_before = _add_held_rows(entries, published.serials, every=complete_run) if commit else (entries, set())
+    if commit:
+        # An ordinance can leave the current list while it waits. Do not publish it for the first time then.
+        left = {entry["자치법규일련번호"] for entry in entries if entry.get("자치법규일련번호") in held_before
+                and entry["자치법규ID"] not in current_ids and entry["자치법규ID"] not in published.versions}
+        if left:
+            logger.info("%s held ordinance revisions wait, because their new ordinances are not in the current list: MST=%s",
+                        len(left), _first(sorted(left)))
+        entries = [entry for entry in entries if entry.get("자치법규일련번호") not in left]
     # The publication refuses a revision that is older than the document, so the missing revisions must
     # come first (#212). Remove the held ordinances after the fallback, or it would add other ordinances.
     # A row without a serial uses its ID as the key, and that key can be the serial of a held revision.
@@ -392,16 +417,20 @@ def run(
         entries = entries + [entry for entry in pending if entry["자치법규일련번호"] not in selected]
     import_serials = _import_serials(entries, published, date_range, held=held_before)
     import_serials.extend(serial for serial in _current_serials(pending) if serial not in import_serials)
-    removed: set[str] = set()
+    allowed: dict[str, set[str]] = {}
     limited: dict[str, int] = {}
     if commit:
         selected = set(import_serials)
         rows = [entry for entry in entries if entry.get("자치법규일련번호") in selected]
-        if current_ids is not None and (repealed := full_lists.ending_repeals(rows, published.versions).keys() - current_ids):
-            absent = full_lists.absent_ids(fetch_all_current, repealed)
+        # A record of a held revision does not prove a repeal. The history list of this run must have it.
+        removed = {identity for identity, repeals in full_lists.ending_repeals(rows, published.versions).items()
+                   if repeals <= listed and identity not in current_ids}
+        if removed:
+            absent = full_lists.absent_ids(fetch_all_current, removed)
             complete = absent is not None
             removed = absent or set()
-        excluded, limited = _limit_changes(rows, published, date_range, removed, held_before, max_late, max_repeals)
+        excluded, allowed, limited = _limit_changes(
+            rows, published, date_range, removed, held_before | set(_current_serials(pending)), max_late, max_repeals)
         import_serials = [serial for serial in import_serials if serial not in excluded]
     import_serial_set = set(import_serials)
     fetch_entries = [
@@ -425,10 +454,15 @@ def run(
     unavailable = {serial for serial in import_serial_set & cache.load_no_result_serials()
                    if cache.get_detail(serial, historical=True) is None}
     selected_serials = [serial for serial in import_serials if serial not in deferred | unavailable | withheld] if not fetch_errors else []
-    if commit and (unlisted := _unlisted_repeals(selected_serials, published, removed)):
-        limited["repeals_unlisted"] = len(unlisted)
-        withheld |= unlisted
-        selected_serials = [serial for serial in selected_serials if serial not in unlisted]
+    if commit:
+        chosen = set(selected_serials) - held_before
+        withheld |= _late_and_older([entry for entry in fetch_entries if entry.get("자치법규일련번호") in chosen],
+                                    published, date_range)
+        selected_serials = [serial for serial in selected_serials if serial not in withheld]
+        if changed := _changed_repeals(selected_serials, published, allowed):
+            limited["repeals_changed"] = len(changed)
+            withheld |= changed
+            selected_serials = [serial for serial in selected_serials if serial not in changed]
     storage_excluded = set()
     if attachment_preparation is not None:
         for serial in selected_serials:
@@ -518,7 +552,7 @@ def main() -> None:
     report_partial_fetch("Ordinances", stats)
     failed = stats["errors"] or stats["fetch_errors"] or stats.get("missing", 0)
     names = ("list_errors", "held", "dropped")
-    limited = {name: stats[name] for name in ("late_limited", "repeals_limited", "repeals_unlisted") if name in stats}
+    limited = {name: stats[name] for name in ("late_limited", "repeals_limited", "repeals_changed") if name in stats}
     if failed or limited or any(stats.get(name, 0) for name in names):
         counts = {name: stats.get(name, 0) for name in ("errors", "missing", "fetch_errors", *names)} | limited
         message = "Ordinance update failed: " + ", ".join(f"{name}={count}" for name, count in counts.items())

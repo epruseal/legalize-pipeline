@@ -175,10 +175,11 @@ def _prepare_update(tmp_path, monkeypatch):
     entry = {"자치법규ID": "2000111", "자치법규일련번호": "12345", "공포일자": "20261011"}
     monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: ([entry], set()))
 
-    def fetch_all(*args, date_range="", history=False, **kwargs):
+    def fetch_all(*args, date_range="", history=False, keep=None, **kwargs):
         """The date search finds only ``entry``. The full lists agree with the history of the test."""
         rows = [entry] if date_range else update.fetch_history_for_entries([entry])[0]
-        return (rows if history or date_range else list({row["자치법규ID"]: row for row in rows}.values())), True
+        rows = rows if history or date_range else list({row["자치법규ID"]: row for row in rows}.values())
+        return [row for row in rows if keep is None or keep(row)], True
     monkeypatch.setattr(update, "fetch_all_current", fetch_all)
     monkeypatch.setattr(update, "_date_range", lambda days: "20261001~20261011")
     return repo
@@ -316,7 +317,7 @@ def test_coverage_accepts_repeal_commit_without_current_document(tmp_path, monke
     repeal = {"자치법규ID": "2000111", "자치법규일련번호": "12346", "공포일자": "20261011", "제개정구분명": "폐지"}
     other = {"자치법규ID": "9", "자치법규일련번호": "9", "자치법규종류": "기타"}
     monkeypatch.setattr(update, "fetch_all_current",
-                        lambda *args, history=False, **kwargs: ([repeal, other] if history else [other], True))
+                        lambda *args, history=False, **kwargs: ([repeal] if history else [other], True))
     stats = update.run(repo=repo, commit=True)
     assert stats["committed"] == 1
     assert stats["missing"] == stats["errors"] == 0

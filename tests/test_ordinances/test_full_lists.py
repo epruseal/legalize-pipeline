@@ -40,7 +40,7 @@ def late(site, period, caplog, monkeypatch):  # noqa: F811
         assert status == code, caplog.text
         text = re.search(r"ordinance update done: (\{.*\})", caplog.text)[1]
         stats = {name: int(count) for name, count in re.findall(r"'(\w+)': (\d+)", text)}
-        names = ("list_errors", "held", "dropped", "missing", "late_limited", "repeals_limited", "repeals_unlisted")
+        names = ("list_errors", "held", "dropped", "missing", "late_limited", "repeals_limited", "repeals_changed")
         assert {name: stats[name] for name in names if stats.get(name)} == expected
         after = serials()
         assert after[:len(before)] == before
@@ -169,18 +169,18 @@ def test_daily_log_shows_the_full_number_and_only_the_first_serials(late, caplog
     assert f"Skipped {count} late ordinance revisions, because the source has no detail: MST={first}, {end}" in caplog.messages
 
 
-def test_detail_with_an_earlier_date_than_the_list_fails_only_one_run(late, caplog):
-    """The list puts revision 20 after the publication, but its detail does not. The next runs only log it."""
+def test_detail_with_an_earlier_date_than_the_list_does_not_fail_the_run(late, caplog):
+    """The list puts revision 20 after the publication, but its detail does not. The source can correct the detail."""
     source, run = late
     source.add("20", "A", "가 조례", "20260815")
     source.status["20"] = source.request("", {"MST": "20"}).content.decode()
     source.rows[-1]["공포일자"] = "20260920"
-    assert run(code=3, dropped=1) == [] and "Drop ordinance ID=A MST=20" in caplog.text
     for _ in range(2):
-        assert run("--max-late", "0") == [] and source.requests == []
+        assert run() == [] and source.requests == ["20"]
         assert "Skipped 1 late ordinance revisions, because their details have an earlier date than the list" in caplog.text
+    source.status.clear()
     source.add("30", "A", "가 조례", "20260921")
-    assert run() == ["30"] and source.requests == ["30"]
+    assert run() == ["20", "30"]
 
 
 # The current list and the history list disagree
@@ -286,8 +286,8 @@ def test_repeal_that_only_the_detail_shows_waits(late, caplog):
     source.status["20"] = source.request("", {"MST": "20"}).content.decode()
     source.rows[-1]["제개정구분명"] = "일부개정"
     source.add("40", "B", "나 조례", "20260920")
-    assert run(code=3, repeals_unlisted=1) == ["40"]
-    assert "Hold ordinance repeals that the lists do not confirm: MST=20" in caplog.text
+    assert run(code=3, repeals_changed=1) == ["40"]
+    assert "the lists and the details do not agree about the repeals: ID=A." in caplog.text
     assert documents() == ["가 조례", "나 조례"]
     source.rows[-2]["제개정구분명"] = "폐지"
     assert run() == ["20"] and documents() == ["나 조례"]
@@ -300,8 +300,40 @@ def test_date_of_the_detail_can_make_the_repeal_the_last_revision(late):
     source.add("30", "A", "가 조례", "20260915")
     source.status["30"] = source.request("", {"MST": "30"}).content.decode()
     source.rows[-1]["공포일자"] = "20260921"
-    assert run(code=3, repeals_unlisted=1) == ["30"]
+    assert run(code=3, repeals_changed=2) == []
     assert documents() == ["가 조례"]
+
+
+@pytest.mark.parametrize("limit", [0, 300])
+def test_detail_does_not_pass_the_limit_of_the_repeals(late, limit):
+    """The lists show a revision and then a repeal, but the detail of the revision is a repeal too."""
+    source, run = late
+    source.add("20", "A", "가 조례", "20260920", "폐지")
+    source.status["20"] = source.request("", {"MST": "20"}).content.decode()
+    source.rows[-1]["제개정구분명"] = "일부개정"
+    source.add("30", "A", "가 조례", "20260921", "폐지")
+    if limit:
+        assert run(code=3, repeals_changed=2) == []
+    else:
+        assert run("--max-repeals", "0", code=3, repeals_changed=1, repeals_limited=1) == []
+    assert documents() == ["가 조례"]
+
+
+def test_repeal_of_the_lists_that_the_detail_does_not_show_waits(late):
+    source, run = late
+    source.add("20", "A", "가 조례", "20260920")
+    source.status["20"] = source.request("", {"MST": "20"}).content.decode()
+    source.rows[-1]["제개정구분명"] = "폐지"
+    assert run(code=3, repeals_changed=1) == [] and documents() == ["가 조례"]
+
+
+def test_repeal_waits_when_only_the_first_current_list_has_the_ordinance(late, monkeypatch):
+    source, run = late
+    source.add("20", "A", "가 조례", "20260920", "폐지")
+    source.add("21", "B", "나 조례", "20200101")
+    source.remaining.add("A")
+    monkeypatch.setattr(full_lists, "absent_ids", lambda fetch, identities: set(identities))
+    assert run() == ["21"] and documents() == ["가 조례", "나 조례"]
 
 
 def test_repeal_with_a_404_waits_for_its_detail(late):
@@ -309,9 +341,24 @@ def test_repeal_with_a_404_waits_for_its_detail(late):
     source.add("20", "A", "가 조례", "20260920", "폐지")
     source.status["20"] = 404
     assert run(code=3, held=1) == [] and documents() == ["가 조례"]
-    source.unlisted.add("20")  # The record keeps the revision when the list omits it.
+    source.unlisted.add("20")  # The record keeps the revision, but it does not prove the repeal.
     source.status.clear()
+    assert run() == [] and documents() == ["가 조례"]
+    source.unlisted.clear()
     assert run() == ["20"] and documents() == []
+
+
+def test_new_ordinance_that_is_repealed_while_it_waits_stays_out(late, caplog):
+    source, run = late
+    source.add("20", "B", "나 조례", "20261010")
+    source.status["20"] = 404
+    assert run(code=3, held=1) == []
+    source.add("21", "B", "나 조례", "20261011", "폐지")
+    source.status.clear()
+    assert run() == [] and documents() == ["가 조례"]
+    assert "1 held ordinance revisions wait, because their new ordinances are not in the current list: MST=20" in caplog.text
+    source.rows.pop()
+    assert run() == ["20"]
 
 
 # The limits
@@ -391,13 +438,14 @@ def test_limit_and_a_missing_detail_in_one_run(late):
 # The full lists are not available
 
 
-@pytest.mark.parametrize("fault", ["rows", "total", "network"])
+@pytest.mark.parametrize("fault", ["rows", "total", "network", "value"])
 def test_run_without_the_full_lists_uses_the_search_period(late, monkeypatch, caplog, fault):
     source, run = late
     source.add("20", "A", "가 조례", "20260920", "폐지")
     source.add("30", "B", "나 조례", "20200101")
     source.add("31", "B", "나 조례", "20261010")
     source.add("40", "C", "다 조례", "20260920")
+    source.add("50", "D", "라 조례", "20261010")
     search = fetch_cache.search_ordinances
 
     def break_history(**kwargs):
@@ -406,14 +454,29 @@ def test_run_without_the_full_lists_uses_the_search_period(late, monkeypatch, ca
             return result
         if fault == "network":
             raise requests.ConnectionError("https://example.invalid/?OC=secret-key")
+        if fault == "value":
+            raise ValueError("invalid literal for int()")
         return {**result, "totalCnt": 0, "ordinances": []} if fault == "total" else {**result, "ordinances": result["ordinances"][1:]}
     with monkeypatch.context() as patch:
         patch.setattr(fetch_cache, "search_ordinances", break_history)
-        assert run(code=3, list_errors=1) == ["30", "31"]
-    assert source.searches == ["current", "history", "history", "period", "나 조례"]
-    assert "This run uses the search period, and it publishes no repeal" in caplog.text and "secret-key" not in caplog.text
-    assert documents() == ["가 조례", "나 조례"]
-    assert run() == ["20", "40"]
+        assert run(code=3, list_errors=1, late_limited=1) == ["50"]
+    assert source.searches == ["current", "history", "history", "period", "나 조례", "라 조례"]
+    assert "This run uses the search period, and it publishes no late revision and no repeal" in caplog.text and "secret-key" not in caplog.text
+    assert documents() == ["가 조례", "라 조례"]
+    assert run() == ["30", "20", "40", "31"]
+
+
+def test_run_without_the_full_lists_does_not_publish_a_backlog(late, monkeypatch):
+    """The date search shows only a part of the backlog, so its number does not pass the limit."""
+    source, run = late
+    add_ordinances(source, 3)
+    source.add("300", "N100", "새 조례 100", "20261010")
+    source.add("301", "B", "나 조례", "20261010")
+    assert run("--max-late", "2", code=3, late_limited=3) == ["301"]
+    with monkeypatch.context() as patch:
+        patch.setattr(full_lists, "compare", lambda *args: None)
+        assert run("--max-late", "2", code=3, list_errors=1, late_limited=1) == []
+    assert run("--max-late", "3") == ["100", "101", "102", "300"]
 
 
 def test_run_without_the_full_lists_publishes_no_repeal(late, monkeypatch):

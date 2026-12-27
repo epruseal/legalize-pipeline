@@ -24,7 +24,7 @@ def _full_list(fetch: Callable, **options) -> list[dict] | None:
             reason = "incomplete"
         except RuntimeError as error:
             reason = str(error)
-        except (requests.RequestException, ElementTree.ParseError) as error:
+        except (requests.RequestException, ElementTree.ParseError, ValueError) as error:
             reason = type(error).__name__  # Its text can have the API key.
         logger.warning("Cannot get the full ordinance list (try %s of 2): %s", attempt, reason)
     return None
@@ -54,10 +54,9 @@ def compare(
         return day <= end and (day >= start or _document_key(entry)[1] > versions[identity])
 
     # The full history has about 900,000 rows, so keep only the necessary ones.
-    history = _full_list(fetch, history=True, keep=keep)
-    if history is None:
+    rows = _full_list(fetch, history=True, keep=keep)
+    if rows is None:
         return None
-    rows = [entry for entry in history if keep(entry)]
     listed = {entry["자치법규일련번호"] for entry in rows}
     gaps = {entry["자치법규ID"] for entry in current if keep(entry) and entry["자치법규일련번호"] not in listed}
     for identity in sorted(gaps):

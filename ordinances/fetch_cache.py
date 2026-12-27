@@ -163,9 +163,9 @@ def fetch_all_current(
             # Request a few pages at a time, so the received pages do not fill the memory behind a slow one.
             for first_page in range(0, len(pages), 4 * list_workers):
                 batch = pages[first_page:first_page + 4 * list_workers]
+                record_requests(len(batch), corpus="ordinances")
                 for page, result in zip(batch, pool.map(fetch_page, batch), strict=True):
                     append_page(result, page)
-        record_requests(total_pages - 1, corpus="ordinances")
         return finish()
 
     for page in range(2, total_pages + 1):
