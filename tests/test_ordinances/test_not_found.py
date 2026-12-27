@@ -84,7 +84,7 @@ def test_404_holds_only_that_ordinance_and_the_next_run_publishes_in_order(site,
     before = serials()
     source.status["20"] = 404
     hold()
-    assert f"Hold ordinance ID=A (가 조례): MST=20 HTTP 404 since {date.today()}. To end the hold, see " in caplog.text
+    assert f"Hold ordinance ID=A (가 조례): MST=20 HTTP 404 since {date.today()}. These revisions wait for it: MST=30. To end the hold, see " in caplog.text
     assert serials() == before + ["40"]
     assert cache.load_no_result_serials() == set()
     assert held() == ["20", "30"]
@@ -180,7 +180,7 @@ def test_hold_keeps_the_date_of_the_first_404(site, hold, caplog):
     assert [row.get("first_failure") for row in rows] == [str(date.today()), None]
     cache.save_held_revisions([{**row, **({"first_failure": "2026-01-02"} if "first_failure" in row else {})} for row in rows])
     hold()
-    assert "Hold ordinance ID=A (가 조례): MST=20 HTTP 404 since 2026-01-02. To end the hold" in caplog.text
+    assert "Hold ordinance ID=A (가 조례): MST=20 HTTP 404 since 2026-01-02. These revisions wait for it: MST=30. To end the hold" in caplog.text
     assert [row.get("first_failure") for row in cache.load_held_revisions()] == ["2026-01-02", None]
     source.status = {"20": 500, "30": 404}  # Another failure of a held revision stops only its ordinance.
     source.add("40", "B", "나 조례", "20261010")
@@ -416,6 +416,38 @@ def test_wrong_move_of_a_held_revision_is_visible(site, hold, caplog):
     assert "Drop ordinance ID=A MST=20" in caplog.text
 
 
+def commit_date(day):
+    """Make the last commit an old one: it has no date line."""
+    subprocess.run(["git", "-C", str(repository()), "commit", "-q", "--amend", f"--date={day}T00:00:00+0900",
+                    "-m", "가 조례\n\n자치법규ID: A\n자치법규일련번호: 30"], check=True)
+
+
+def test_early_date_of_a_commit_does_not_hold_an_older_revision(site, hold):
+    source, serials = site
+    source.add("30", "A", "가 조례", "20261005")
+    update.main()
+    commit_date("2026-10-01")
+    older_revision(source)
+    source.status["20"] = 404
+    hold(0, dropped=1)
+    assert held() == []
+
+
+def test_unknown_owner_does_not_drop_the_revision(site, hold):
+    """The list gives the revision to B, which has a newer one, but the detail still gives it to A."""
+    source, serials = site
+    source.add("20", "A", "가 조례", "20261001")
+    detail = source.request("", {"MST": "20"}).content.decode()
+    source.add("25", "B", "나 조례", "20261005")
+    source.status["20"] = 404
+    hold()
+    move(source, "20", "B", "나 조례")
+    source.status["20"] = detail
+    hold()
+    hold()
+    assert serials() == ["25"] and held() == ["20"]
+
+
 def test_date_of_the_document_decides_the_order(site, hold):
     """Old commits have no date line, and the date of such a commit can be later than the date of the revision."""
     source, serials = site
@@ -476,8 +508,6 @@ def test_source_moves_a_held_revision_to_another_ordinance(site, hold, caplog, p
     before.rename(repository())
     source.status.clear()
     period("20261101~20261111")
-    if filtered:  # Only a full run records the new owner.
-        period("20261001~20261011")
     update.main()
     assert sorted(serials()) == ["20", "30"]
     update.main()

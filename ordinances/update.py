@@ -92,23 +92,27 @@ def _add_held_rows(entries: list[dict], repo: Path, *, every: bool) -> tuple[lis
     committed, _ = _committed_metadata(repo)
     absent = cache.load_no_result_serials()
     listed = {str(entry.get("자치법규일련번호", "")): entry for entry in entries}
-    waiting = []
+    records, waiting = [], []
     for row in rows:
         serial = row["자치법규일련번호"]
         if serial in committed or _listed_missing_detail(row) or (
             serial in absent and cache.get_detail(serial, historical=True) is None
         ):
-            logger.info("End the hold of ordinance ID=%s MST=%s", row["자치법규ID"], serial)
+            # Remove the commits of an earlier run only in a full run. That run can fail to push them, and then its
+            # checkout is lost.
+            if every:
+                logger.info("End the hold of ordinance ID=%s MST=%s", row["자치법규ID"], serial)
+            else:
+                records.append(row)
             continue
         if entry := listed.get(serial):
             if entry["자치법규ID"] != row["자치법규ID"]:
                 logger.warning("The source moved ordinance MST=%s from ID=%s to ID=%s. ID=%s does not wait for it.",
                                serial, row["자치법규ID"], entry["자치법규ID"], row["자치법규ID"])
             row = {**row, **_row_fields(entry)}
+        records.append(row)
         waiting.append(row)
-    if every:
-        # Remove the commits of an earlier run only here. That run can fail to push them, and then its checkout is lost.
-        cache.save_held_revisions(waiting)
+    cache.save_held_revisions(records)
     selected = {str(entry.get("자치법규ID", "")) for entry in entries}
     waiting = [row for row in waiting if every or row["자치법규ID"] in selected]
     return (entries + [row for row in waiting if row["자치법규일련번호"] not in listed],
@@ -126,13 +130,19 @@ def _older_than_publication(rows: list[dict], repo: Path) -> set[str]:
 
     Many old commits have no date line, so the date of the document decides, as in the publication.
     """
-    published = _committed_metadata(repo)[1]
-    older = [(row["자치법규일련번호"], *_document_key(row)) for row in rows
-             if cache.get_detail(row["자치법규일련번호"], historical=True) is None]
-    older = [(serial, identity, version) for serial, identity, version in older if published.get(identity, version) > version]
-    paths = _current_paths_by_identity(repo) if older else {}
-    return {serial for serial, identity, version in older if identity not in paths
-            or _document_key(_frontmatter_from_markdown(repo / paths[identity][0]))[1] > version}
+    rows = [row for row in rows if cache.get_detail(row["자치법규일련번호"], historical=True) is None]
+    if not rows:
+        return set()
+    newest = _committed_metadata(repo)[1]
+    paths = _current_paths_by_identity(repo)
+    older = set()
+    for row in rows:
+        identity, version = _document_key(row)
+        if identity in paths:
+            newest[identity] = _document_key(_frontmatter_from_markdown(repo / paths[identity][0]))[1]
+        if newest.get(identity, version) > version:
+            older.add(row["자치법규일련번호"])
+    return older
 
 
 def _hold_failures(entries: list[dict], holds: dict[str, str], *, commit: bool) -> set[str]:
@@ -144,22 +154,27 @@ def _hold_failures(entries: list[dict], holds: dict[str, str], *, commit: bool) 
     if not holds:
         return set()
     rows = {row["자치법규일련번호"]: row for row in cache.load_held_revisions()}
-    failed: dict[str, list[dict]] = {}
-    for entry in entries:
-        if (serial := str(entry.get("자치법규일련번호", ""))) in holds:
-            since = rows.get(serial, {}).get("first_failure") or f"{datetime.now():%Y-%m-%d}"
-            failed.setdefault(entry["자치법규ID"], []).append({**_row_fields(entry), "first_failure": since})
-    held = [entry for entry in entries if entry.get("자치법규ID") in failed]
-    for identity, group in failed.items():
-        logger.error("Hold ordinance ID=%s (%s): %s. To end the hold, see \"상세 요청의 404\" in ordinances/README.md.",
-                     identity, group[0].get("자치법규명", ""),
-                     ", ".join("MST={0} {1} since {first_failure}".format(row["자치법규일련번호"], holds[row["자치법규일련번호"]], **row)
-                               for row in group))
+    today = f"{datetime.now():%Y-%m-%d}"
+    identities = {entry["자치법규ID"] for entry in entries if entry.get("자치법규일련번호") in holds}
+    withheld = set()
+    for identity in sorted(identities):
+        group = [entry for entry in entries if entry.get("자치법규ID") == identity]
+        reasons, others = [], []
+        for entry in group:
+            serial = entry.get("자치법규일련번호", "")
+            withheld.add(serial or identity)
+            if serial in holds:
+                rows[serial] = {"first_failure": today, **rows.get(serial, {}), **_row_fields(entry)}
+                reasons.append(f"MST={serial} {holds[serial]} since {rows[serial]['first_failure']}")
+            elif serial:
+                rows[serial] = {**rows.get(serial, {}), **_row_fields(entry)}
+                others.append(serial)
+        logger.error("Hold ordinance ID=%s (%s): %s.%s To end the hold, see \"상세 요청의 404\" in ordinances/README.md.",
+                     identity, group[0].get("자치법규명", ""), ", ".join(reasons),
+                     f" These revisions wait for it: MST={', '.join(others)}." if others else "")
     if commit:
-        for row in [_row_fields(entry) for entry in held if entry.get("자치법규일련번호")] + sum(failed.values(), []):
-            rows[row["자치법규일련번호"]] = {**rows.get(row["자치법규일련번호"], {}), **row}
         cache.save_held_revisions(list(rows.values()))
-    return {str(entry.get("자치법규일련번호", "")) or entry["자치법규ID"] for entry in held}
+    return withheld
 
 
 def _import_serials(
@@ -272,8 +287,8 @@ def run(
         fetch_counter = fetch_details(fetch_entries, workers=workers, refresh_cached=commit, holds=holds, held=held_before)
     finally:
         # Also keep the held revisions when the fetch stops with an exception.
-        older = _older_than_publication([entry for entry in fetch_entries if entry.get("자치법규일련번호") in holds],
-                                        repo) if commit and holds else set()
+        older = _older_than_publication([entry for entry in fetch_entries
+                                         if holds.get(entry.get("자치법규일련번호")) == "HTTP 404"], repo) if commit else set()
         holds = {serial: reason for serial, reason in holds.items() if serial not in older}
         withheld = _hold_failures(fetch_entries, holds, commit=commit) | older
     cached, fetched, fetch_errors = fetch_counter.snapshot()
