@@ -183,6 +183,55 @@ def test_detail_with_an_earlier_date_than_the_list_does_not_fail_the_run(late, c
     assert run() == ["20", "30"]
 
 
+def test_old_detail_in_the_cache_does_not_let_the_newer_revision_pass(late):
+    """An earlier run or the full fetch stored the detail, and then the source corrected its date."""
+    source, run = late
+    source.add("20", "A", "가 조례", "20260815")
+    cache.put_detail("20", source.request("", {"MST": "20"}).content, historical=True)
+    source.rows[-1]["공포일자"] = "20260920"
+    source.add("30", "A", "가 조례", "20261010")
+    assert run() == ["20", "30"]
+
+
+def test_failed_detail_of_a_late_revision_holds_only_its_ordinance(late):
+    """The newer revision waits for it, and the next run publishes both in order."""
+    source, run = late
+    source.add("20", "A", "가 조례", "20260920")
+    source.add("30", "A", "가 조례", "20261010")
+    source.add("40", "B", "나 조례", "20261010")
+    source.status["20"] = 500
+    assert run(code=3, held=1) == ["40"] and held() == ["20", "30"]
+    assert run(code=3, held=1) == []
+    source.status.clear()
+    assert run() == ["20", "30"]
+
+
+def test_failed_detail_of_the_search_period_stops_the_run(late):
+    source, run = late
+    source.add("20", "A", "가 조례", "20261010")
+    source.add("40", "B", "나 조례", "20260920")
+    source.status["20"] = 500
+    assert run(code=1, missing=2) == []
+
+
+@pytest.mark.parametrize("status, count, code", [(500, 10, 3), (500, 11, 1), (404, 11, 3)])
+def test_many_failed_details_stop_the_run(late, caplog, status, count, code):
+    """A general fault of the source must not become a hold of each ordinance, also not in the next run."""
+    source, run = late
+    add_ordinances(source, count)
+    source.add("300", "B", "나 조례", "20261010")
+    source.status.update({str(serial): status for serial in range(100, 100 + count)})
+    if code == 1:
+        for _ in range(2):
+            assert run(code=1, missing=12) == [] and held() == []
+            assert "the details of 11 late ordinance revisions failed, and the limit is 10" in caplog.text
+            assert "fetch_errors=11" in caplog.text
+    else:
+        assert run(code=3, held=count) == ["300"] and len(held()) == count
+    source.status.clear()
+    assert len(run()) == count + (code == 1)
+
+
 # The current list and the history list disagree
 
 
@@ -301,6 +350,18 @@ def test_date_of_the_detail_can_make_the_repeal_the_last_revision(late):
     source.status["30"] = source.request("", {"MST": "30"}).content.decode()
     source.rows[-1]["공포일자"] = "20260921"
     assert run(code=3, repeals_changed=2) == []
+    assert documents() == ["가 조례"]
+
+
+def test_run_without_repeals_keeps_the_document_when_the_detail_is_a_repeal(late, monkeypatch):
+    source, _ = late
+    source.add("20", "A", "가 조례", "20260920", "폐지")
+    source.status["20"] = source.request("", {"MST": "20"}).content.decode()
+    source.rows[-1]["제개정구분명"] = "일부개정"
+    source.add("30", "A", "가 조례", "20260921", "폐지")
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--max-repeals", "0"])
+    with pytest.raises(SystemExit):
+        update.main()
     assert documents() == ["가 조례"]
 
 

@@ -194,6 +194,23 @@ def test_incomplete_date_search_publishes_the_received_ordinances(world, caplog,
     assert serials() == ["30", "40"]
 
 
+@pytest.mark.parametrize("options", [["--type", "조례"], ["--limit", "9"]])
+def test_filtered_run_publishes_a_repeal_that_an_enactment_follows(world, monkeypatch, options):
+    """The run was the same before #269. The document stays, and the history has each revision in order."""
+    source, serials = world
+    source.add("10", "A", "가 조례", "20261001")
+    update.main()
+    source.add("20", "A", "가 조례", "20261002", "폐지")
+    source.add("30", "A", "가 조례", "20261003", "제정")
+    monkeypatch.setattr(sys, "argv", [*sys.argv, *options])
+    update.main()
+    assert serials() == ["10", "20", "30"]
+    repo = sys.argv[sys.argv.index("--repo") + 1]
+    tree = subprocess.run(["git", "-C", repo, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "HEAD"],
+                          check=True, capture_output=True, text=True).stdout
+    assert tree.count("본문.md") == 1
+
+
 def pages(monkeypatch, *answers):
     """Answer page N with answers[N - 1]: the serials and the total."""
     def search(page, **kwargs):

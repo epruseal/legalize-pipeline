@@ -25,6 +25,7 @@ INCOMPLETE_EXIT_CODE = 3  # daily-ordinance-update.yml pushes the commits of suc
 # We set these limits. The largest estimated day since July 2026 had 489 late revisions and 208 repeals (#269).
 MAX_LATE = 500
 MAX_REPEALS = 300
+MAX_LATE_ERRORS = 10  # We also set this. More failed details of late revisions mean that the source has a general fault.
 
 
 def _date_range(days: int) -> str:
@@ -82,6 +83,10 @@ def _within_date_range(entry: dict, date_range: str) -> bool:
         return True
     value = _compact_date(entry.get("공포일자", ""))
     return bool(value) and start <= value <= end
+
+
+def _is_late(entry: dict, date_range: str) -> bool:
+    return "" < _compact_date(entry.get("공포일자", "")) < date_range.partition("~")[0]
 
 
 def _add_held_rows(entries: list[dict], committed: Collection[str], *, every: bool) -> tuple[list[dict], set[str]]:
@@ -190,6 +195,20 @@ def _hold_failures(entries: list[dict], holds: dict[str, str], *, commit: bool) 
     return withheld
 
 
+def _stop_for_many_errors(holds: dict[str, str], late: Collection[str]) -> tuple[dict[str, str], int]:
+    """Remove the failures of the late revisions from the holds, if there are too many. Also return their number.
+
+    A failed detail of a late revision holds only its ordinance. It has no search period that ends the failure.
+    But a general fault of the source must stop the run. A 404 is not a general fault (#256).
+    """
+    failed = {serial for serial, reason in holds.items() if serial in late and reason != "HTTP 404"}
+    if len(failed) <= MAX_LATE_ERRORS:
+        return holds, 0
+    logger.error("Stop the publication: the details of %s late ordinance revisions failed, and the limit is %s: MST=%s",
+                 len(failed), MAX_LATE_ERRORS, _first(sorted(failed)))
+    return {serial: reason for serial, reason in holds.items() if serial not in failed}, len(failed)
+
+
 def _import_serials(
     entries: list[dict], published: _Publication | None, date_range: str, *, held: Collection[str] = (),
 ) -> list[str]:
@@ -262,9 +281,8 @@ def _limit_changes(
         logger.error("Hold %s repeals: the limit is %s. Check them, and then run with a higher --max-repeals.",
                      len(confirmed), max_repeals)
         confirmed = set()
-    start = date_range.partition("~")[0]
     late = [row for row in rows if row["자치법규ID"] not in confirmed and row.get("자치법규일련번호") not in excluded
-            and row.get("자치법규일련번호") not in held and "" < _compact_date(row.get("공포일자", "")) < start]
+            and row.get("자치법규일련번호") not in held and _is_late(row, date_range)]
     if len(late) > max_late:
         identities = {row["자치법규ID"] for row in late}
         # A newer revision must not pass the late one, so the whole ordinance waits.
@@ -296,15 +314,15 @@ def _changed_repeals(serials: list[str], published: _Publication, allowed: dict[
     return {serial for serial, detail in details.items() if str(detail["자치법규ID"]) in changed}
 
 
-def _late_and_older(rows: list[dict], published: _Publication, date_range: str) -> set[str]:
-    """Return the late revisions whose list date is newer than the publication, but whose detail date is not.
+def _late_and_older(rows: list[dict], published: _Publication) -> set[str]:
+    """Return those of the late revisions whose list date is newer than the publication, but whose detail date is not.
 
     The source can correct a detail, so each run gets it again. These revisions do not fail the run.
     """
     found = {}
     for row in rows:
         serial, identity = row["자치법규일련번호"], row["자치법규ID"]
-        if not _within_date_range(row, date_range) and identity in published.versions:
+        if identity in published.versions:
             raw = cache.get_detail(serial, historical=True)
             if raw is not None and _detail_is_older(raw, identity, published):
                 found[serial] = True
@@ -439,9 +457,12 @@ def run(
         if (str(entry.get("자치법규일련번호", "")) or str(entry.get("자치법규ID", ""))) in import_serial_set
     ]
     holds: dict[str, str] = {}
+    late = {serial for entry in fetch_entries if (serial := entry.get("자치법규일련번호"))
+            and serial not in held_before and _is_late(entry, date_range)} if commit else set()
     try:
-        fetch_counter = fetch_details(fetch_entries, workers=workers, refresh_cached=commit, holds=holds, held=held_before)
+        fetch_counter = fetch_details(fetch_entries, workers=workers, refresh_cached=commit, holds=holds, held=held_before | late)
     finally:
+        holds, late_errors = _stop_for_many_errors(holds, late)
         # Also keep the held revisions when the fetch stops with an exception.
         older = _older_than_publication([entry for entry in fetch_entries
                                          if holds.get(serial := entry.get("자치법규일련번호")) == "HTTP 404"
@@ -450,14 +471,14 @@ def run(
         holds = {serial: reason for serial, reason in holds.items() if serial not in older}
         withheld = _hold_failures(fetch_entries, holds, commit=commit) | older
     cached, fetched, fetch_errors = fetch_counter.snapshot()
+    fetch_errors += late_errors
     deferred = _deferred_serials(import_serials) if commit and not fetch_errors else set()
     unavailable = {serial for serial in import_serial_set & cache.load_no_result_serials()
                    if cache.get_detail(serial, historical=True) is None}
     selected_serials = [serial for serial in import_serials if serial not in deferred | unavailable | withheld] if not fetch_errors else []
     if commit:
-        chosen = set(selected_serials) - held_before
-        withheld |= _late_and_older([entry for entry in fetch_entries if entry.get("자치법규일련번호") in chosen],
-                                    published, date_range)
+        chosen = late & set(selected_serials)
+        withheld |= _late_and_older([entry for entry in fetch_entries if entry.get("자치법규일련번호") in chosen], published)
         selected_serials = [serial for serial in selected_serials if serial not in withheld]
         if changed := _changed_repeals(selected_serials, published, allowed):
             limited["repeals_changed"] = len(changed)
