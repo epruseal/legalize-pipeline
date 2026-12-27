@@ -3,7 +3,7 @@
 import argparse
 import datetime
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -119,6 +119,7 @@ def import_from_cache(
     serials: list[str] | None = None,
     skip_dedup: bool = False,
     documents: dict[str, list[str]] | None = None,
+    check_rendered: Callable[[list[dict]], list[dict]] | None = None,
 ) -> dict[str, int]:
     """Import the cached revisions. ``documents`` is the result of ``_current_paths_by_identity``, if the caller has it."""
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
@@ -139,6 +140,8 @@ def import_from_cache(
         guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit and bool(candidates), older=older)
         reset_path_registry(guard.lost_owners() | {path: identity for identity, paths in documents.items() for path in paths})
         entries = _render_candidates(candidates, counters)
+        if check_rendered is not None:
+            entries = check_rendered(entries)
         if entries:
             _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup)
     return counters

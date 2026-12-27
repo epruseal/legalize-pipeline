@@ -405,7 +405,9 @@ def test_repeal_with_a_404_waits_for_its_detail(late):
     assert run(code=3, held=1) == [] and documents() == ["가 조례"]
     source.unlisted.add("20")  # The record keeps the revision, but it does not prove the repeal.
     source.status.clear()
-    assert run() == [] and documents() == ["가 조례"]
+    stats = update.run(repo=repository(), commit=True, workers=1)
+    assert documents() == ["가 조례"] and stats["committed"] == 0
+    assert stats["held"] == 1
     source.unlisted.clear()
     assert run() == ["20"] and documents() == []
 
@@ -523,7 +525,7 @@ def test_run_without_the_full_lists_uses_the_search_period(late, monkeypatch, ca
         patch.setattr(fetch_cache, "search_ordinances", break_history)
         assert run(code=3, list_errors=1, late_limited=1) == ["50"]
     assert source.searches == ["current", "history", "history", "period", "나 조례", "라 조례"]
-    assert "This run uses the search period, and it publishes no late revision and no repeal" in caplog.text and "secret-key" not in caplog.text
+    assert "This run uses the search period. It holds late ordinances and final repeals." in caplog.text and "secret-key" not in caplog.text
     assert documents() == ["가 조례", "라 조례"]
     assert run() == ["30", "20", "40", "31"]
 
@@ -621,3 +623,135 @@ def test_run_without_a_commit_does_not_read_the_full_lists(late, monkeypatch):
     update.main()
     assert source.searches == ["period", "가 조례"]
     assert cache.load_held_revisions() == []
+
+
+@pytest.mark.parametrize('prepare', [False, True])
+def test_review_1_unusable_enactment_cannot_authorize_removal(late, prepare, monkeypatch):
+    source, run = late
+    source.add('20', 'A', '가 조례', '20260920', '폐지')
+    source.add('30', 'A', '가 조례', '20260921', '제정')
+    raw = source.request('', {'MST': '30'}).content.decode()
+    source.status['30'] = raw.replace('>조례<', '>기타<')
+    if prepare:
+        monkeypatch.setattr(update, 'apply_preparation_arguments', lambda args: update.PreparationOptions())
+        monkeypatch.setattr(update, 'prepare_attachments', lambda *args: {})
+    assert run('--max-repeals', '0', code=3, repeals_changed=2) == []
+    assert documents() == ['가 조례']
+    source.status.clear()
+    assert run('--max-repeals', '0') == ['20', '30']
+
+
+def test_review_2_older_detail_cannot_shorten_the_approved_set(late):
+    source, run = late
+    source.add('20', 'A', '가 조례', '20260920', '폐지')
+    source.add('30', 'A', '가 조례', '20260801')
+    source.status['30'] = source.request('', {'MST': '30'}).content.decode()
+    source.rows[-1].update(공포일자='20260921', 제개정구분명='폐지')
+    assert run(code=3, repeals_changed=2) == [] and documents() == ['가 조례']
+    source.status.clear()
+    assert run() == ['20', '30'] and documents() == []
+
+
+@pytest.mark.parametrize('record', ['held', 'pending'])
+def test_review_3_fallback_holds_late_records(late, monkeypatch, record):
+    source, run = late
+    source.add('20', 'A', '가 조례', '20260920')
+    source.add('30', 'A', '가 조례', '20261010')
+    if record == 'held':
+        source.status['20'] = 500
+        assert run(code=3, held=1) == []
+        source.status.clear()
+    else:
+        monkeypatch.setattr(update.deferred_revisions, 'load_entries', lambda: {'20': source.rows[2]})
+    source.add('25', 'A', '옛 이름', '20260925')
+    source.rows.append(source.rows.pop(-2))
+    with monkeypatch.context() as patch:
+        patch.setattr(full_lists, 'compare', lambda *args: None)
+        assert run(code=3, list_errors=1, late_limited=1) == [] and not source.requests
+    assert run() == ['20', '25', '30']
+
+
+def test_review_4_mixed_errors_do_not_hide_an_outage(late):
+    source, run = late
+    for n in range(100, 112):
+        source.add(str(n), 'A', '가 조례', '20260920')
+        source.status[str(n)] = 500 if n < 111 else 404
+    source.add('200', 'B', '나 조례', '20261010')
+    for _ in range(2):
+        assert run(code=1, held=1, missing=12) == []
+        assert held() == ['111']
+    source.status.clear()
+    assert run() == [str(n) for n in range(100, 112)] + ['200']
+
+
+@pytest.mark.parametrize('fault', [404, 500, None])
+def test_review_5_only_explicit_absence_releases_a_withdrawn_repeal(late, fault):
+    source, run = late
+    source.add('20', 'A', '가 조례', '20260920', '폐지')
+    source.status['20'] = 404
+    assert run(code=3, held=1) == []
+    source.unlisted.add('20')
+    source.add('30', 'A', '가 조례', '20260921', '폐지')
+    source.status['20'] = fault
+    assert run(code=3, held=1) == [] and source.requests == ['20']
+    assert documents() == ['가 조례'] and held() == ['20']
+    if fault is None:
+        # A cached original contradicts an absence. The operator must first move that original.
+        source.status['20'] = ABSENT
+        assert run(code=3, held=1) == [] and held() == ['20']
+        cache.detail_path('20', historical=True).unlink()
+    source.status['20'] = ABSENT
+    assert run('--max-repeals', '0', code=3, repeals_limited=1) == [] and held() == []
+    assert run() == ['30'] and documents() == []
+
+
+def test_review_5_absence_allows_new_repeal_in_same_run(late):
+    source, run = late
+    source.add('20', 'A', '가 조례', '20260920', '폐지')
+    source.status['20'] = 404
+    assert run(code=3, held=1) == []
+    source.unlisted.add('20')
+    source.add('30', 'A', '가 조례', '20260921', '폐지')
+    source.status['20'] = ABSENT
+    assert run() == ['30'] and held() == [] and documents() == []
+
+
+@pytest.mark.parametrize('first', [True, False])
+def test_review_quota_counts_attempts_not_scheduled_pages(monkeypatch, first):
+    from ordinances import api_client
+    from types import SimpleNamespace
+    attempts, recorded = [], []
+
+    def request(url, params, **kwargs):
+        page = int(params['page'])
+        for _ in range(2 if first else 20):
+            attempts.append(page)
+            if kwargs.get('on_attempt'):
+                kwargs['on_attempt']()
+        if first or page > 1:
+            raise requests.ConnectionError('offline')
+        xml = '<LawSearch><totalCnt>50</totalCnt><page>1</page><ordin><자치법규일련번호>1</자치법규일련번호></ordin></LawSearch>'
+        return SimpleNamespace(content=xml.encode())
+
+    monkeypatch.setattr(api_client, 'make_request', request)
+    monkeypatch.setattr(fetch_cache, 'record_requests', lambda count, **kw: recorded.append(count))
+    with pytest.raises(requests.ConnectionError):
+        fetch_cache.fetch_all_current(display=1, list_workers=3)
+    assert sum(recorded) == len(attempts) > 0
+
+
+def test_review_fallback_preserves_intermediate_repeal(late, monkeypatch):
+    source, run = late
+    source.add('20', 'A', '가 조례', '20261003', '폐지')
+    source.add('30', 'A', '가 조례', '20261004', '제정')
+    monkeypatch.setattr(full_lists, 'compare', lambda *args: None)
+    assert run(code=3, list_errors=1) == ['20', '30'] and documents() == ['가 조례']
+
+
+@pytest.mark.parametrize("status", [404, 500])
+def test_review_deferred_detail_still_stops_publication(late, monkeypatch, status):
+    source, run = late
+    source.add("20", "A", "가 조례", "20260920")
+    monkeypatch.setattr(update.deferred_revisions, "load_entries", lambda: {"20": source.rows[-1]})
+    source.status["20"] = status
+    assert run(code=1, missing=1) == [] and not held()
