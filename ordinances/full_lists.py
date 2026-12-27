@@ -1,0 +1,94 @@
+"""Compare the full source lists with the publication, and select the repeals that a run can publish (#268, #269)."""
+
+import logging
+from collections.abc import Callable, Collection
+from xml.etree import ElementTree
+
+import requests
+
+from .config import API_TYPES, STORAGE_TYPES
+from .import_ordinances import _document_key, _is_repeal_revision
+
+logger = logging.getLogger(__name__)
+PAGE_ROWS = 500  # The API guide says 100, but the source gives 500. A smaller page ends the list with an error.
+LIST_WORKERS = 5
+
+
+def _full_list(fetch: Callable, **options) -> list[dict] | None:
+    """Return the exact list, or None after two tries. A try stops at the first page that does not agree with the total."""
+    for attempt in (1, 2):
+        try:
+            entries, complete = fetch(display=PAGE_ROWS, list_workers=LIST_WORKERS, require_complete=True, **options)
+            if complete:
+                return entries
+            reason = "incomplete"
+        except RuntimeError as error:
+            reason = str(error)
+        except (requests.RequestException, ElementTree.ParseError) as error:
+            reason = type(error).__name__  # Its text can have the API key.
+        logger.warning("Cannot get the full ordinance list (try %s of 2): %s", attempt, reason)
+    return None
+
+
+def compare(
+    fetch: Callable, serials: Collection[str], versions: dict[str, tuple], date_range: str,
+) -> tuple[list[dict], list[dict], set[str]] | None:
+    """Return the unpublished revisions to consider, the current list, and the ordinances with a gap between the lists.
+
+    Consider a revision that is newer than the publication, or that is in the search period. An ordinance without a
+    publication must be in the current list. The baseline omits the ordinances that were repealed before it.
+    """
+    current = _full_list(fetch)
+    if current is None:
+        return None
+    start, _, end = date_range.partition("~")
+    current_ids = {entry["자치법규ID"] for entry in current}
+
+    def keep(entry: dict) -> bool:
+        serial, identity = entry.get("자치법규일련번호"), entry.get("자치법규ID")
+        if not serial or serial in serials or entry.get("자치법규종류") in set(API_TYPES) - set(STORAGE_TYPES):
+            return False
+        if identity not in versions:
+            return identity in current_ids
+        day = "".join(ch for ch in entry.get("공포일자", "") if ch.isdigit())
+        return day <= end and (day >= start or _document_key(entry)[1] > versions[identity])
+
+    # The full history has about 900,000 rows, so keep only the necessary ones.
+    history = _full_list(fetch, history=True, keep=keep)
+    if history is None:
+        return None
+    rows = [entry for entry in history if keep(entry)]
+    listed = {entry["자치법규일련번호"] for entry in rows}
+    gaps = {entry["자치법규ID"] for entry in current if keep(entry) and entry["자치법규일련번호"] not in listed}
+    for identity in sorted(gaps):
+        logger.error("Hold ordinance ID=%s: the history list does not have its current revision", identity)
+    return rows, current, gaps
+
+
+def absent_ids(fetch: Callable, identities: Collection[str]) -> set[str] | None:
+    """Return the ordinances that a second current list also omits. A row that moves between pages can hide one."""
+    current = _full_list(fetch)
+    return None if current is None else set(identities) - {entry["자치법규ID"] for entry in current}
+
+
+def ending_repeals(rows: list[dict], versions: dict[str, tuple]) -> dict[str, set[str]]:
+    """Return the serials of the repeals that no other revision follows, for each ordinance. They remove its document.
+
+    The rows are list rows or the metadata of details. Ignore an ordinance that has a newer publication.
+    """
+    groups: dict[str, list[tuple]] = {}
+    for row in rows:
+        identity, version = _document_key(row)
+        kind = {"제개정구분": row.get("제개정구분명") or row.get("제개정구분", "")}
+        groups.setdefault(identity, []).append((version, _is_repeal_revision(kind), row.get("자치법규일련번호", "")))
+    found = {}
+    for identity, group in groups.items():
+        group.sort()
+        if identity in versions and versions[identity] > group[-1][0]:
+            continue
+        serials = set()
+        while group and group[-1][1]:
+            serials.add(group.pop()[2])
+        if serials:
+            found[identity] = serials
+    return found

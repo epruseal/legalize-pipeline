@@ -20,11 +20,11 @@ def test_preparation_excludes_deferred_and_no_result(tmp_path, monkeypatch, fail
         def snapshot(self):
             return 0, 3, 0
 
-    entries = [{"자치법규일련번호": serial} for serial in ["1", "2", "3"]]
+    entries = [{"자치법규ID": serial, "자치법규일련번호": serial} for serial in ["1", "2", "3"]]
     monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: (entries, True))
     monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: (entries, set()))
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
-    monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), set()))
+    monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), {}))
     monkeypatch.setattr(update, "_deferred_serials", lambda serials: {"2"})
     monkeypatch.setattr(update.cache, "load_no_result_serials", lambda: {"3"})
     monkeypatch.setattr(update.cache, "get_detail", lambda *args, **kwargs: None)
@@ -70,11 +70,11 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
         ], set()),
     )
     monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, holds=None, held=(): calls.append(("details", entries, workers, limit, refresh_cached)) or Counter())
-    monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), set()))
+    monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), {}))
     monkeypatch.setattr(
         update,
         "import_from_cache",
-        lambda repo, limit, commit, serials, skip_dedup, steps: calls.append(("import", repo, limit, commit, serials, skip_dedup))
+        lambda repo, limit, commit, serials, skip_dedup, documents: calls.append(("import", repo, limit, commit, serials, skip_dedup))
         or {"written": 4, "committed": 5, "skipped": 6, "errors": 7},
     )
 
@@ -111,24 +111,17 @@ def test_run_imports_only_uncommitted_serials_for_existing_identity(tmp_path, mo
     monkeypatch.setattr(
         update,
         "fetch_all_current",
-        lambda types, **kwargs: ([
+        lambda types=None, history=False, **kwargs: ([
+            *([{"자치법규ID": "1", "자치법규일련번호": "old-missing", "자치법규명": "이전 조례", "공포일자": "20200101"}] if history else []),
             {"자치법규ID": "1", "자치법규일련번호": "new", "자치법규명": "현재 조례", "공포일자": "20260102"},
         ], True),
     )
-    monkeypatch.setattr(
-        update,
-        "fetch_history_for_entries",
-        lambda entries, types: ([
-            {"자치법규ID": "1", "자치법규일련번호": "old-missing", "자치법규명": "이전 조례", "공포일자": "20200101"},
-            {"자치법규ID": "1", "자치법규일련번호": "new", "자치법규명": "현재 조례", "공포일자": "20260102"},
-        ], set()),
-    )
     monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, holds=None, held=(): Counter())
-    monkeypatch.setattr(update, "_committed_metadata", lambda repo: ({"already"}, {"1"}))
+    monkeypatch.setattr(update, "_committed_metadata", lambda repo: ({"already"}, {"1": ("2025-12-31", 1)}))
     monkeypatch.setattr(
         update,
         "import_from_cache",
-        lambda repo, limit, commit, serials, skip_dedup, steps: imported.extend(serials)
+        lambda repo, limit, commit, serials, skip_dedup, documents: imported.extend(serials)
         or {"written": 1, "committed": 1, "skipped": 0, "errors": 0},
     )
     monkeypatch.setattr(update, "_date_range", lambda days: "20260101~20260115")
@@ -180,8 +173,13 @@ def _prepare_update(tmp_path, monkeypatch):
     monkeypatch.setattr(api_client, "_request", lambda url, params, **kwargs: SimpleNamespace(content=cache.get_detail(params["MST"], historical=True)))
     cache.put_detail("12345", SAMPLE_XML.encode(), historical=True)
     entry = {"자치법규ID": "2000111", "자치법규일련번호": "12345", "공포일자": "20261011"}
-    monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: ([entry], True))
     monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: ([entry], set()))
+
+    def fetch_all(*args, date_range="", history=False, **kwargs):
+        """The date search finds only ``entry``. The full lists agree with the history of the test."""
+        rows = [entry] if date_range else update.fetch_history_for_entries([entry])[0]
+        return (rows if history or date_range else list({row["자치법규ID"]: row for row in rows}.values())), True
+    monkeypatch.setattr(update, "fetch_all_current", fetch_all)
     monkeypatch.setattr(update, "_date_range", lambda days: "20261001~20261011")
     return repo
 
@@ -546,7 +544,7 @@ def test_update_does_not_trust_an_outdated_unresolved_record(listed_update, monk
         monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: ([row], True))
     if change == "deferred":
         monkeypatch.setattr(update.deferred_revisions, "load_entries", lambda: {"777": row})
-    stats = update.run(repo=repo, commit=True)
+    stats = update.run(repo=repo, commit=True, limit=10)  # The date search does not have the row.
     assert calls == [("88", "777", change == "deferred")]
     assert stats["unresolved"] == 0
     assert stats["fetch_errors"] == stats["missing"] == 1
@@ -556,7 +554,7 @@ def test_update_does_not_trust_an_outdated_unresolved_record(listed_update, monk
 def test_update_keeps_id_fallback_that_matches_listed_serial(listed_update, first):
     repo, entries, calls = listed_update
     entries.insert(0 if first else len(entries), {"자치법규ID": "555"})
-    stats = update.run(repo=repo, commit=True)
+    stats = update.run(repo=repo, commit=True, limit=10)  # A full list without a serial is not complete.
     assert calls == [("555", "", False)]
     assert stats["fetch_errors"] == stats["missing"] == 1
 

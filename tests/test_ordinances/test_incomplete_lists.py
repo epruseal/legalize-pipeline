@@ -13,35 +13,42 @@ from tests.test_ordinances.test_update import _prepare_update
 
 
 class Source:
-    """Answer the date search and the history search from a table of revisions. The last one of an ID is current."""
+    """Answer the searches from a table of revisions. The last one of an ID is current, and a repeal is not."""
 
     def __init__(self):
         self.rows = []
         self.lost = set()      # serials that each list omits
         self.unlisted = set()  # serials that the history list omits, also from its total
         self.blank = set()     # serials without a serial in the history list
+        self.remaining = set() # repealed IDs that the current list still has
+        self.page_rows = 500   # the largest page that the source gives
+        self.searches = []     # the kind of each request: the query, or the full list, or the date search
 
-    def add(self, serial, identity, name, day):
+    def add(self, serial, identity, name, day, kind="일부개정"):
         self.rows.append({"자치법규ID": identity, "자치법규일련번호": serial, "자치법규명": name, "자치법규종류": "조례",
-                          "공포일자": day})
+                          "공포일자": day, "제개정구분명": kind})
 
     def search(self, *, query="", page=1, display=100, date_range="", nw="1", **kwargs):
-        if query:
-            rows = [row for row in self.rows if row["자치법규명"] == query and row["자치법규일련번호"] not in self.unlisted]
+        self.searches.append(query or ("period" if date_range else {"1": "current", "2": "history"}[nw]))
+        display = min(display, self.page_rows)
+        if nw == "2":
+            rows = [row for row in self.rows if query in ("", row["자치법규명"]) and row["자치법규일련번호"] not in self.unlisted]
         else:
-            start, end = date_range.split("~")
+            start, end = date_range.split("~") if date_range else ("", "99999999")
             current = {row["자치법규ID"]: row for row in self.rows}
-            rows = [row for row in current.values() if start <= row["공포일자"] <= end]
+            rows = [row for row in current.values() if start <= row["공포일자"] <= end
+                    and ("폐지" not in row["제개정구분명"] or row["자치법규ID"] in self.remaining)]
         total = len(rows)
         rows = [row for row in rows if row["자치법규일련번호"] not in self.lost]
-        if query:
+        if nw == "2":
             rows = [{**row, "자치법규일련번호": ""} if row["자치법규일련번호"] in self.blank else row for row in rows]
         return {"totalCnt": total, "page": page, "ordinances": rows[(page - 1) * display:page * display]}
 
     def request(self, url, params, **kwargs):
         row = next(row for row in self.rows if row["자치법규일련번호"] == params["MST"])
         text = (SAMPLE_XML.replace("12345", row["자치법규일련번호"]).replace("2000111", row["자치법규ID"])
-                .replace("서울특별시 테스트 조례", row["자치법규명"]).replace("20210930", row["공포일자"]))
+                .replace("서울특별시 테스트 조례", row["자치법규명"]).replace("20210930", row["공포일자"])
+                .replace("일부개정", row["제개정구분명"]))
         return SimpleNamespace(content=text.encode())
 
 
@@ -63,9 +70,21 @@ def world(tmp_path, monkeypatch):
     return source, serials
 
 
+@pytest.fixture
+def incomplete(caplog):
+    """Run an update that publishes only a part. The workflow pushes it after exit code 3."""
+    def run(list_errors):
+        with pytest.raises(SystemExit) as stop:
+            update.main()
+        assert stop.value.code == 3
+        assert f"errors=0, missing=0, fetch_errors=0, list_errors={list_errors}, held=0, dropped=0" in caplog.text
+    return run
+
+
 @pytest.mark.parametrize("fault", ["lost", "blank"])
 @pytest.mark.parametrize("published", [False, True])
-def test_incomplete_history_holds_only_that_ordinance(world, caplog, fault, published):
+def test_incomplete_history_holds_only_that_ordinance(world, caplog, incomplete, fault, published):
+    """The full list is incomplete too, so the run uses the date search and the history of each name."""
     source, serials = world
     if published:
         source.add("10", "A", "가 조례", "20261001")
@@ -75,8 +94,7 @@ def test_incomplete_history_holds_only_that_ordinance(world, caplog, fault, publ
     source.add("40", "B", "나 조례", "20261010")
     before = serials()
     getattr(source, fault).add("20")
-    with pytest.raises(SystemExit, match="errors=0, missing=0, fetch_errors=0, list_errors=1"):
-        update.main()
+    incomplete(2)
     assert serials() == before + ["40"]
     count = 3 if published else 2
     received = count if fault == "blank" else count - 1
@@ -89,12 +107,8 @@ def test_incomplete_history_holds_only_that_ordinance(world, caplog, fault, publ
     assert serials() == before + ["40", "20", "30"]
 
 
-@pytest.mark.parametrize("period, result", [
-    ("20261001~20261012", ["10", "20", "30"]),  # a run with more --days before the next scheduled run
-    ("20261002~20261012", ["10", "30"]),        # the next scheduled run: the documented limit
-])
-def test_hold_and_the_first_day_of_the_search_period(world, monkeypatch, caplog, period, result):
-    """A published ordinance gets only the revisions of the search period. The run warns about the omission (#263)."""
+def test_hold_and_the_first_day_of_the_search_period(world, monkeypatch, incomplete):
+    """The next run also publishes the revision that is no longer in the search period (#270)."""
     source, serials = world
     source.add("10", "A", "가 조례", "20260901")
     monkeypatch.setattr(update, "_date_range", lambda days: "20260901~20260911")
@@ -103,17 +117,15 @@ def test_hold_and_the_first_day_of_the_search_period(world, monkeypatch, caplog,
     source.add("30", "A", "가 조례", "20261011")
     source.lost.add("20")
     monkeypatch.setattr(update, "_date_range", lambda days: "20261001~20261011")
-    with pytest.raises(SystemExit, match="list_errors=1"):
-        update.main()
+    incomplete(2)
     assert serials() == ["10"]
     source.lost.clear()
-    monkeypatch.setattr(update, "_date_range", lambda days: period)
+    monkeypatch.setattr(update, "_date_range", lambda days: "20261002~20261012")
     update.main()
-    assert serials() == result
-    assert ("Late ordinance revision ID=A MST=20" in caplog.text) == ("20" not in result)
+    assert serials() == ["10", "20", "30"]
 
 
-def test_held_ordinance_does_not_change_an_ordinance_without_history(world):
+def test_held_ordinance_does_not_change_an_ordinance_without_history(world, incomplete):
     """The current list replaces the history only when no history exists at all."""
     source, serials = world
     source.add("20", "A", "가 조례", "20200101")
@@ -121,26 +133,24 @@ def test_held_ordinance_does_not_change_an_ordinance_without_history(world):
     source.add("40", "B", "나 조례", "20261010")
     source.unlisted.add("40")
     source.lost.add("20")
-    with pytest.raises(SystemExit, match="list_errors=1"):
-        update.main()
+    incomplete(2)
     assert serials() == []
 
 
 @pytest.mark.parametrize("pending", [False, True])
-def test_held_ordinance_does_not_return_from_another_list(world, monkeypatch, pending):
+def test_held_ordinance_does_not_return_from_another_list(world, monkeypatch, incomplete, pending):
     """Not from the current list, which replaces an empty history, and not from the deferred revisions."""
     source, serials = world
     source.add("30", "A", "가 조례", "20261011")
     if pending:
         monkeypatch.setattr(update.deferred_revisions, "load_entries", lambda: {"30": source.rows[0]})
     monkeypatch.setattr(fetch_cache, "search_ordinances", lambda **kw: {
-        **source.search(**kw), **({"ordinances": []} if kw.get("query") else {})})
-    with pytest.raises(SystemExit, match="missing=0, fetch_errors=0, list_errors=1"):
-        update.main()
+        **source.search(**kw), **({"ordinances": []} if kw["nw"] == "2" else {})})
+    incomplete(2)
     assert serials() == []
 
 
-def test_id_of_an_ordinance_without_a_serial_does_not_publish_a_held_revision(world, monkeypatch):
+def test_id_of_an_ordinance_without_a_serial_does_not_publish_a_held_revision(world, monkeypatch, incomplete):
     """The ID of B equals the serial of a held revision, and the detail of that revision is in the cache."""
     source, serials = world
     source.add("30", "A", "가 조례", "20261011")
@@ -148,12 +158,11 @@ def test_id_of_an_ordinance_without_a_serial_does_not_publish_a_held_revision(wo
     cache.put_detail("30", source.request("", {"MST": "30"}).content, historical=True)
     monkeypatch.setattr(fetch_cache, "search_ordinances", lambda **kw: {
         **source.search(**kw), **({"totalCnt": int(kw["query"] == "가 조례"), "ordinances": []} if kw.get("query") else {})})
-    with pytest.raises(SystemExit, match="missing=0, fetch_errors=0, list_errors=2"):
-        update.main()
+    incomplete(2)
     assert serials() == []
 
 
-def test_empty_page_does_not_end_the_history(world, monkeypatch):
+def test_empty_page_does_not_end_the_history(world, monkeypatch, incomplete):
     """The next page has a revision, so the current list does not replace the history."""
     source, serials = world
     source.add("30", "A", "가 조례", "20261011")
@@ -164,20 +173,20 @@ def test_empty_page_does_not_end_the_history(world, monkeypatch):
         result = source.search(**kw)
         if kw.get("query") == "가 조례":
             return {**result, "totalCnt": 101, "ordinances": source.rows[:1] if kw["page"] == 2 else []}
+        if kw["nw"] == "2" and not kw.get("query"):
+            return {**result, "ordinances": []}
         return result
     monkeypatch.setattr(fetch_cache, "search_ordinances", search)
-    with pytest.raises(SystemExit, match="list_errors=1"):
-        update.main()
+    incomplete(2)
     assert serials() == []
 
 
-def test_incomplete_date_search_publishes_the_received_ordinances(world, caplog):
+def test_incomplete_date_search_publishes_the_received_ordinances(world, caplog, incomplete):
     source, serials = world
     source.add("30", "A", "가 조례", "20261011")
     source.add("40", "B", "나 조례", "20261010")
     source.lost.add("40")
-    with pytest.raises(SystemExit, match="fetch_errors=0, list_errors=1"):
-        update.main()
+    incomplete(1)
     assert serials() == ["30"]
     assert "The ordinance list is incomplete: totalCnt=2 received=1 without_serial=0" in caplog.text
     source.lost.clear()

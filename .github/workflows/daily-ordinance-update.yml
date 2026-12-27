@@ -85,7 +85,7 @@ jobs:
           else
             python -m ordinances.update --repo "$ORDINANCE_KR_REPO" --days 14 --commit || status=$?
           fi
-          # 3: the update held or dropped some revisions, and published the others. Check and push them, then fail in the last step.
+          # 3: the update did not publish some ordinances, and published the others. Check and push them, then fail in the last step.
           if [ "$status" = 3 ]; then
             echo "incomplete=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -123,5 +123,5 @@ jobs:
       - name: Report incomplete update
         if: ${{ steps.update.outputs.incomplete == 'true' }}
         run: |
-          echo "::error::The update did not publish some revisions: the source gave no detail, or a newer revision is already published. It published the other ordinances. See the step \"Run ordinances update\"."
+          echo "::error::The update did not publish some revisions: a source list was incomplete, the source gave no detail, a newer revision is already published, or there were too many changes. It published the other ordinances. See the step \"Run ordinances update\"."
           exit 1

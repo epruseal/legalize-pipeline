@@ -4,7 +4,7 @@ import argparse
 import logging
 import math
 import threading
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -87,8 +87,11 @@ def fetch_all_current(
     list_workers: int = 1,
     check_quota: bool = False,
     require_complete: bool = False,
+    keep: Callable[[dict], bool] | None = None,
 ) -> tuple[list[dict], bool]:
     """Fetch ordinance list pages and filter selected types client-side. Tell if the list is complete.
+
+    ``keep`` selects the rows to return. The full history does not fit in the memory of the server.
 
     The law.go.kr ordinance ``knd`` parameter has shown inconsistent behavior
     during probes. Fetching unfiltered pages once and classifying by
@@ -120,6 +123,7 @@ def fetch_all_current(
             entry
             for entry in result["ordinances"]
             if entry.get("자치법규종류", "") in wanted and _within_date_range(entry, "공포일자", date_range)
+            and (keep is None or keep(entry))
         )
         logger.info(
             "ordin types=%s org=%s sborg=%s page=%s: %s/%s",
@@ -156,8 +160,11 @@ def fetch_all_current(
     if list_workers > 1 and max_entries is None:
         pages = range(2, total_pages + 1)
         with ThreadPoolExecutor(max_workers=list_workers) as pool:
-            for page, result in zip(pages, pool.map(fetch_page, pages), strict=True):
-                append_page(result, page)
+            # Request a few pages at a time, so the received pages do not fill the memory behind a slow one.
+            for first_page in range(0, len(pages), 4 * list_workers):
+                batch = pages[first_page:first_page + 4 * list_workers]
+                for page, result in zip(batch, pool.map(fetch_page, batch), strict=True):
+                    append_page(result, page)
         record_requests(total_pages - 1, corpus="ordinances")
         return finish()
 
