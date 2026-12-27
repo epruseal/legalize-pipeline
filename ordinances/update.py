@@ -393,7 +393,7 @@ def run(
         listed = {entry["자치법규일련번호"] for entry in entries}
     else:
         if complete_run:
-            logger.error("The full lists are not available. This run uses the search period, no late revision and no repeal.")
+            logger.error("The full lists are not available. This run uses the search period, and it publishes no late revision and no repeal.")
         current_entries, complete = fetch_all_current(types, org=org, sborg=sborg, max_entries=limit, date_range=date_range)
         entries, held = fetch_history_for_entries(current_entries, types) if current_entries else ([], set())
         if not entries:

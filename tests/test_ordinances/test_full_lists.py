@@ -226,7 +226,7 @@ def test_many_failed_details_stop_the_run(late, caplog, status, count, code):
         for _ in range(2):
             assert run(code=1, missing=12) == [] and held() == []
             assert "the details of 11 late ordinance revisions failed, and the limit is 10" in caplog.text
-            assert "fetch_errors=11" in caplog.text
+            assert "'fetch_errors': 11" in caplog.text
     else:
         assert run(code=3, held=count) == ["300"] and len(held()) == count
     source.status.clear()
