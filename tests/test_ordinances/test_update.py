@@ -74,7 +74,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
     monkeypatch.setattr(
         update,
         "import_from_cache",
-        lambda repo, limit, commit, serials, skip_dedup: calls.append(("import", repo, limit, commit, serials, skip_dedup))
+        lambda repo, limit, commit, serials, skip_dedup, steps: calls.append(("import", repo, limit, commit, serials, skip_dedup))
         or {"written": 4, "committed": 5, "skipped": 6, "errors": 7},
     )
 
@@ -128,7 +128,7 @@ def test_run_imports_only_uncommitted_serials_for_existing_identity(tmp_path, mo
     monkeypatch.setattr(
         update,
         "import_from_cache",
-        lambda repo, limit, commit, serials, skip_dedup: imported.extend(serials)
+        lambda repo, limit, commit, serials, skip_dedup, steps: imported.extend(serials)
         or {"written": 1, "committed": 1, "skipped": 0, "errors": 0},
     )
     monkeypatch.setattr(update, "_date_range", lambda days: "20260101~20260115")
