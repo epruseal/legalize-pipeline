@@ -4,6 +4,7 @@ import argparse
 import logging
 import math
 import threading
+from collections.abc import Collection
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -234,7 +235,8 @@ def _fetch_detail_task(
     entry: dict | None = None,
     unsettled: set[str] | None = None,
     defer_source_errors: bool = False,
-    not_found: set[str] | None = None,
+    holds: dict[str, str] | None = None,
+    held: Collection[str] = (),
 ) -> None:
     unsettled = set() if unsettled is None else unsettled
     cache_key = str(ordinance_mst or ordinance_id)
@@ -244,6 +246,16 @@ def _fetch_detail_task(
             counter.inc("cached")
             return
         refresh = True
+
+    def hold(reason: str) -> bool:
+        """An ordinance that is already held stops only itself, also with another failure (#256)."""
+        if holds is None or reviewed or ordinance_mst not in held:
+            return False
+        logger.warning("Ordinance detail ID=%s MST=%s stays held: %s", ordinance_id, ordinance_mst, reason)
+        holds[ordinance_mst] = reason
+        counter.inc("held")
+        return True
+
     try:
         get_ordinance_detail(
             ordinance_id,
@@ -261,9 +273,11 @@ def _fetch_detail_task(
     except NoResultError:
         if ordinance_mst and not refresh and ordinance_mst not in unsettled:
             cache.add_no_result_serial(ordinance_mst)
-            logger.warning("Recorded ordinance detail ID=%s MST=%s as absent: %s", ordinance_id, ordinance_mst,
-                           "the source has no such ordinance")
+            logger.warning("Recorded ordinance detail ID=%s MST=%s as absent: the source has no such ordinance",
+                           ordinance_id, ordinance_mst)
             counter.inc("no_result")
+            return
+        if hold("the source has no such ordinance, but the cache has its detail"):
             return
         logger.exception("No ordinance detail ID=%s", ordinance_id)
         append_failure({"자치법규ID": ordinance_id, "자치법규일련번호": ordinance_mst, "reason": "detail_fetch_failed"})
@@ -286,8 +300,8 @@ def _fetch_detail_task(
                 return
             # The source also sends a 404 for a detail that it has, so this is not an absence (#256).
             logger.warning("HTTP 404 for ordinance detail ID=%s MST=%s", ordinance_id, ordinance_mst)
-            if not_found is not None:
-                not_found.add(ordinance_mst)
+            if holds is not None:
+                holds[ordinance_mst] = "HTTP 404"
             counter.inc("not_found")
             return
         known = None
@@ -302,6 +316,8 @@ def _fetch_detail_task(
             )
             counter.inc("known_failures")
             return
+        if hold(type(exc).__name__):
+            return
         logger.exception("Failed ordinance detail ID=%s MST=%s", ordinance_id, ordinance_mst)
         append_failure({"자치법규ID": ordinance_id, "자치법규일련번호": ordinance_mst, "reason": "detail_fetch_failed"})
         counter.inc("errors")
@@ -315,13 +331,15 @@ def fetch_details(
     refresh_cached: bool = False,
     source_failures: dict[str, str] | None = None,
     unsettled: set[str] | None = None,
-    not_found: set[str] | None = None,
+    holds: dict[str, str] | None = None,
+    held: Collection[str] = (),
 ) -> Counter:
     """Fetch details. Pass the same ``unsettled`` set to each pass of one run.
 
     It holds the unresolved serials and the serials that returned a CDATA error page in the run.
     An absence response for them contradicts that page, so the run does not record it.
-    This function adds the serials with an HTTP 404 to ``not_found``.
+    This function adds the serials with an HTTP 404 to ``holds``, with the reason. It also adds each other
+    failure of the serials in ``held``.
     """
     if unsettled is None:
         unsettled = set(cache.load_unresolved())
@@ -350,7 +368,7 @@ def fetch_details(
         except StopIteration:
             return False
         pending.add(pool.submit(_fetch_detail_task, ordinance_id, ordinance_mst, counter, quota, refresh_cached,
-                                entry, unsettled, source_failures is not None, not_found))
+                                entry, unsettled, source_failures is not None, holds, held))
         return True
 
     for _ in range(min(workers, len(ids))):
@@ -475,7 +493,7 @@ def main() -> None:
     no_result = counter.snapshot_all().get("no_result", 0)
     not_found = counter.snapshot_all().get("not_found", 0)
     if errors or not_found:
-        recovery_entries = [e for e in missing_detail_entries(fetch_entries)
+        recovery_entries = [e for e in missing_detail_entries(fetch_entries, retry_no_results=not args.history)
                             if e.get("자치법규일련번호") not in source_failures]
         if recovery_entries:
             logger.warning(

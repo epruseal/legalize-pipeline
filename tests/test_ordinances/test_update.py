@@ -69,7 +69,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
             {"자치법규ID": "1", "자치법규일련번호": "current", "자치법규명": "현재 조례", "공포일자": "20260101"},
         ], set()),
     )
-    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, not_found=None: calls.append(("details", entries, workers, limit, refresh_cached)) or Counter())
+    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, holds=None, held=(): calls.append(("details", entries, workers, limit, refresh_cached)) or Counter())
     monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), set()))
     monkeypatch.setattr(
         update,
@@ -88,7 +88,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
         "deferred": 0,
         "unresolved": 0,
         "list_errors": 0,
-        "not_found": 0,
+        "held": 0,
         "written": 4,
         "committed": 5,
         "skipped": 6,
@@ -124,7 +124,7 @@ def test_run_imports_only_uncommitted_serials_for_existing_identity(tmp_path, mo
             {"자치법규ID": "1", "자치법규일련번호": "new", "자치법규명": "현재 조례", "공포일자": "20260102"},
         ], set()),
     )
-    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, not_found=None: Counter())
+    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, holds=None, held=(): Counter())
     monkeypatch.setattr(update, "_committed_metadata", lambda repo: ({"already"}, {"1"}))
     monkeypatch.setattr(
         update,

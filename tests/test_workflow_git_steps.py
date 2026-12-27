@@ -617,12 +617,13 @@ def test_law_update_job_pushes_the_other_laws_before_it_fails(tmp_path, identity
                            "Report import failures", "Push law changes"]
 
 
-@pytest.mark.parametrize("code, last, pushed, status", [
-    (0, "Push changes", True, 0),
-    (3, "Report incomplete update", True, 1),
-    (1, "Run ordinances update", False, 1),
+@pytest.mark.parametrize("code, invalid, last, pushed, status", [
+    (0, 0, "Push changes", True, 0),
+    (3, 0, "Report incomplete update", True, 1),
+    (1, 0, "Run ordinances update", False, 1),
+    (3, 1, "Validate Markdown after revision coverage passes", False, 1),
 ])
-def test_ordinance_update_job_pushes_the_other_ordinances_before_it_fails(tmp_path, identity, code, last, pushed, status):
+def test_ordinance_update_job_pushes_the_other_ordinances_before_it_fails(tmp_path, identity, code, invalid, last, pushed, status):
     """The update holds an ordinance with an HTTP 404 (#256)."""
     from ordinances.update import INCOMPLETE_EXIT_CODE
 
@@ -632,7 +633,7 @@ def test_ordinance_update_job_pushes_the_other_ordinances_before_it_fails(tmp_pa
     bin_dir = tmp_path / ".venv" / "bin"
     bin_dir.mkdir(parents=True)
     (bin_dir / "activate").write_text(f'PATH="{bin_dir}:$PATH"\n')
-    (bin_dir / "python").write_text(f'#!/bin/sh\ncase "$2" in ordinances.update) exit {code};; esac\n')
+    (bin_dir / "python").write_text(f'#!/bin/sh\ncase "$2" in ordinances.update) exit {code};; ordinances.validate) exit {invalid};; esac\n')
     (bin_dir / "python").chmod(0o755)
     result = tmp_path / "output"
     result.touch()
@@ -640,6 +641,7 @@ def test_ordinance_update_job_pushes_the_other_ordinances_before_it_fails(tmp_pa
     rows = steps("daily-ordinance-update.yml")
     rows = rows[[step.get("name") for step in rows].index("Run ordinances update"):]
     assert rows[0]["id"] == "update" and not any("continue-on-error" in step for step in rows)
+    assert [step.get("if") for step in rows[:-1]] == [None, None, "${{ inputs.limit == '' }}"]
     assert rows[-1]["if"] == "${{ steps.update.outputs.incomplete == 'true' }}"
     ran, returncode = [], 0
     for step in rows:

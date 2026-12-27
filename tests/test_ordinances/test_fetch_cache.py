@@ -200,7 +200,7 @@ def test_fetch_details_records_detail_failures(monkeypatch):
 def test_fetch_details_does_not_record_the_first_404_as_no_result(monkeypatch):
     recorded = []
     no_results = []
-    not_found = set()
+    holds = {}
 
     def raise_404(ordinance_id, mst="", on_request_attempt=None, **kwargs):
         on_request_attempt()
@@ -216,12 +216,12 @@ def test_fetch_details_does_not_record_the_first_404_as_no_result(monkeypatch):
     counter = fetch_cache.fetch_details(
         [{"자치법규ID": "1", "자치법규일련번호": "missing-mst"}],
         workers=1,
-        not_found=not_found,
+        holds=holds,
     )
 
     assert counter.snapshot_all() == {"cached": 0, "fetched": 0, "errors": 0, "not_found": 1}
     assert no_results == []
-    assert not_found == {"missing-mst"}
+    assert holds == {"missing-mst": "HTTP 404"}
     assert recorded == [(1, "ordinances")]
 
 

@@ -123,5 +123,5 @@ jobs:
       - name: Report incomplete update
         if: ${{ steps.update.outputs.incomplete == 'true' }}
         run: |
-          echo "::error::The source gave HTTP 404 for some ordinances. The commits of the others are pushed. See the step \"Run ordinances update\"."
+          echo "::error::The source did not give a detail of some ordinances. The update held only those ordinances. See the step \"Run ordinances update\"."
           exit 1

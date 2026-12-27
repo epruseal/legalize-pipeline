@@ -55,12 +55,12 @@ def period(monkeypatch):
 @pytest.fixture
 def hold(caplog):
     """Run an update that only holds. The workflow reads its exit code."""
-    def run():
+    def run(count=1):
         caplog.clear()
         with pytest.raises(SystemExit) as stop:
             update.main()
         assert stop.value.code == 3
-        assert "errors=0, missing=0, fetch_errors=0, list_errors=0, not_found=1" in caplog.text
+        assert f"errors=0, missing=0, fetch_errors=0, list_errors=0, held={count}" in caplog.text
     return run
 
 
@@ -84,8 +84,7 @@ def test_404_holds_only_that_ordinance_and_the_next_run_publishes_in_order(site,
     before = serials()
     source.status["20"] = 404
     hold()
-    assert f"Hold ordinance ID=A (가 조례): the source gave HTTP 404 for MST=20 since {date.today()}. " in caplog.text
-    assert "known_detail_failures.yaml" in caplog.text
+    assert f"Hold ordinance ID=A (가 조례): MST=20 HTTP 404 since {date.today()}. To end the hold, see " in caplog.text
     assert serials() == before + ["40"]
     assert cache.load_no_result_serials() == set()
     assert held() == ["20", "30"]
@@ -172,20 +171,23 @@ def test_serial_in_the_negative_cache_does_not_hold(site):
 
 
 def test_hold_keeps_the_date_of_the_first_404(site, hold, caplog):
-    source, _ = site
+    source, serials = site
     source.add("20", "A", "가 조례", "20261010")
     source.add("30", "A", "가 조례", "20261011")
     source.status["20"] = 404
     hold()
     rows = cache.load_held_revisions()
-    assert [row.get("first_404") for row in rows] == [str(date.today()), None]
-    cache.save_held_revisions([{**row, **({"first_404": "2026-01-02"} if "first_404" in row else {})} for row in rows])
+    assert [row.get("first_failure") for row in rows] == [str(date.today()), None]
+    cache.save_held_revisions([{**row, **({"first_failure": "2026-01-02"} if "first_failure" in row else {})} for row in rows])
     hold()
-    assert "MST=20 since 2026-01-02" in caplog.text
-    assert [row.get("first_404") for row in cache.load_held_revisions()] == ["2026-01-02", None]
-    source.status = {"30": 404}  # Now the source gives the first revision, but not the other one.
-    hold()
-    assert [row.get("first_404") for row in cache.load_held_revisions()] == [None, str(date.today())]
+    assert "MST=20 HTTP 404 since 2026-01-02" in caplog.text
+    assert [row.get("first_failure") for row in cache.load_held_revisions()] == ["2026-01-02", None]
+    source.status = {"20": 500, "30": 404}  # Another failure of a held revision stops only its ordinance.
+    source.add("40", "B", "나 조례", "20261010")
+    hold(2)
+    assert "MST=20 HTTPError since 2026-01-02, MST=30 HTTP 404 since" in caplog.text
+    assert [row.get("first_failure") for row in cache.load_held_revisions()] == ["2026-01-02", str(date.today())]
+    assert serials() == ["40"]
 
 
 def test_absence_response_ends_the_hold(site, hold, period, caplog):
@@ -232,12 +234,12 @@ def test_held_revision_stays_when_another_failure_stops_the_publication(site, pe
     source.add("30", "A", "가 조례", "20261011")
     source.add("40", "B", "나 조례", "20261010")
     source.status.update({"20": 404, "40": 500})
-    with pytest.raises(SystemExit, match="fetch_errors=1, list_errors=0, not_found=1"):
+    with pytest.raises(SystemExit, match="fetch_errors=1, list_errors=0, held=1"):
         update.main()
     assert serials() == [] and held() == ["20", "30"]
     source.status.clear()
     source.lost.add("20")  # The history list is incomplete, so #212 holds the ordinance.
-    with pytest.raises(SystemExit, match="list_errors=1, not_found=0"):
+    with pytest.raises(SystemExit, match="list_errors=1, held=0"):
         update.main()
     assert serials() == ["40"] and held() == ["20", "30"]
     source.lost.clear()
@@ -262,6 +264,122 @@ def test_held_revision_stays_when_its_commit_fails(site, hold, period, monkeypat
     assert serials() == ["20"]
 
 
+def test_absence_response_for_a_held_revision_with_an_original(site, hold, period):
+    """The source withdraws the revision after a run got its detail. A person ends the hold: see ordinances/README.md."""
+    source, serials = site
+    source.add("20", "A", "가 조례", "20261001")
+    source.add("30", "A", "가 조례", "20261011")
+    source.status["20"] = 404
+    hold()
+    cache.put_detail("20", source.request("", {"MST": "20"}).content, historical=True)
+    source.status["20"] = ABSENT
+    source.add("40", "B", "나 조례", "20261101")
+    period("20261101~20261111")
+    hold()
+    assert serials() == ["40"] and held() == ["20", "30"]
+    cache.detail_path("20", historical=True).unlink()
+    update.main()
+    assert serials() == ["40", "30"]
+    update.main()
+    assert held() == []
+
+
+def test_old_negative_record_does_not_end_the_hold_of_a_revision_with_an_original(site, hold, period):
+    source, serials = site
+    source.add("20", "A", "가 조례", "20261001")
+    cache.put_detail("20", source.request("", {"MST": "20"}).content, historical=True)
+    cache.add_no_result_serial("20")
+    source.status["20"] = 404
+    hold()
+    period("20261101~20261111")
+    hold()
+    source.status.clear()
+    update.main()
+    assert serials() == ["20"]
+
+
+def test_revision_that_is_older_than_the_publication_does_not_hold(site, caplog, period):
+    """The publication refuses it in any case, so the newer revision does not wait for it."""
+    source, serials = site
+    source.add("30", "A", "가 조례", "20261005")
+    update.main()
+    source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "20", "공포일자": "20261002"})
+    source.add("35", "A", "가 조례", "20261010")
+    source.status["20"] = 404
+    update.main()
+    assert "Skip ordinance MST=20 (HTTP 404): a newer revision is published" in caplog.text
+    assert serials() == ["30", "35"] and held() == []
+
+
+def test_date_of_the_document_decides_the_order(site, hold):
+    """Old commits have no date line, and the date of such a commit can be later than the date of the revision."""
+    source, serials = site
+    source.add("10", "A", "가 조례", "20261001")
+    update.main()
+    subprocess.run(["git", "-C", str(repository()), "commit", "-q", "--amend", "--date=2026-12-01T00:00:00+0900",
+                    "-m", "가 조례\n\n자치법규ID: A\n자치법규일련번호: 10"], check=True)
+    source.add("20", "A", "가 조례", "20261010")
+    source.status["20"] = 404
+    hold()
+    hold()
+    assert held() == ["20"]
+    source.status.clear()
+    update.main()
+    assert serials() == ["10", "20"]
+
+
+def test_hold_ends_when_a_newer_revision_is_published(site, hold, caplog, period):
+    """The full fetch verified a CDATA error of the held revision. Then the update skips it, as before #256."""
+    source, serials = site
+    source.add("20", "A", "가 조례", "20261001")
+    source.add("30", "A", "가 조례", "20261011")
+    source.status["20"] = 404
+    hold()
+    cache.save_unresolved({"20": {"id": "A"}})
+    update.main()
+    assert serials() == ["30"] and held() == ["20", "30"]
+    cache.save_unresolved({})
+    source.status.clear()
+    period("20261101~20261111")
+    update.main()
+    assert "Stop the hold of ordinance ID=A MST=20: a newer revision is published" in caplog.text
+    assert serials() == ["30"] and held() == []
+
+
+def test_hold_stays_when_the_list_gives_the_revision_to_another_ordinance(site, hold):
+    source, serials = site
+    source.add("20", "A", "가 조례", "20261010")
+    source.add("30", "A", "가 조례", "20261011")
+    source.status["20"] = 404
+    hold()
+    source.rows[0] = {**source.rows[0], "자치법규ID": "B", "자치법규명": "나 조례"}
+    hold()
+    assert serials() == []
+    assert {row["자치법규일련번호"]: row["자치법규ID"] for row in cache.load_held_revisions()} == {"20": "A", "30": "A"}
+    source.rows[0] = {**source.rows[0], "자치법규ID": "A", "자치법규명": "가 조례"}
+    source.status.clear()
+    update.main()
+    assert serials() == ["20", "30"]
+
+
+def test_held_revision_stays_when_the_fetch_stops_with_an_exception(site, period, monkeypatch):
+    source, serials = site
+    source.add("20", "A", "가 조례", "20261001")
+    source.add("40", "B", "나 조례", "20261010")
+    source.status.update({"20": 404, "40": 500})
+    with monkeypatch.context() as patch:
+        def full_disk(*args, **kwargs):
+            raise OSError("No space left on device")
+        patch.setattr(fetch_cache, "append_failure", full_disk)
+        with pytest.raises(OSError, match="No space"):
+            update.main()
+    assert held() == ["20"]
+    source.status.clear()
+    period("20261101~20261111")
+    update.main()
+    assert serials() == ["20"]
+
+
 def test_filtered_run_takes_only_its_own_held_revisions(site, hold, period, monkeypatch):
     source, serials = site
     source.add("20", "A", "가 조례", "20261001")
@@ -278,6 +396,7 @@ def test_filtered_run_takes_only_its_own_held_revisions(site, hold, period, monk
     monkeypatch.setattr(sys, "argv", argv + ["--type", "조례"])
     update.main()
     assert serials() == ["40", "20", "30"]
+    update.main()
     assert held() == ["20"]  # Only a full run removes the records.
 
 
@@ -356,6 +475,26 @@ def test_recovery_pass_decides_the_result_of_a_404(fetch, monkeypatch, second, m
         run("--history")
     assert cache.load_no_result_serials() == ({"20"} if second == ABSENT else set())
     assert (cache.get_detail("20", historical=True) is not None) == (second is None)
+
+
+def test_recovery_of_a_404_does_not_hide_an_error_of_the_current_list(fetch, monkeypatch):
+    source, run = fetch
+    source.add("20", "A", "가 조례", "20261010")
+    source.add("40", "B", "나 조례", "20261010")
+    cache.add_no_result_serial("40")
+    source.status.update({"20": 404, "40": 500})
+    request = api_client._request
+
+    def recover_the_first(url, params, **kwargs):
+        try:
+            return request(url, params, **kwargs)
+        finally:
+            if params["MST"] == "20":
+                source.status.pop("20", None)
+
+    monkeypatch.setattr(api_client, "_request", recover_the_first)
+    with pytest.raises(SystemExit, match="ordinance detail fetch failed: errors=1"):
+        run()
 
 
 def test_full_fetch_does_not_try_the_negative_cache_again(fetch):
