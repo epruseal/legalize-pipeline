@@ -352,6 +352,12 @@ A newer revision that explicitly returns no result remains in cached history and
 If all newer revisions return no result, the only listed revision stays selected, also when its detail says `N` (#48).
 If a newer detail is available but no detail is current, the update stops.
 If an omitted ID's serial is now assigned to a different ID, the selection records the reassignment only when the live status agrees with the selected revision for that new ID.
+The record is `live_detail_identity_reassigned` in `excluded`. It stays until the current list has the old ID again or the detail returns to the old ID.
+A later revision of the old ID that only its live detail shows as current also becomes current. The record then stays, but it does not have an effect on that revision.
+While the record stays, a revision of the old ID that is earlier than the moved revision does not become current, also when its live detail says `Y` (#239).
+The log names the earlier revision in each selection that finds it. A daily update publishes it in the history if its date window has it.
+An earlier revision that only a full fetch finds stays in the cache, as other past revisions outside the window do. A revision that is later than the moved one gets the usual checks.
+An earlier revision that was itself the current document of the old ID stays current.
 The older revision can stay current when the live details confirm that selection.
 An ambiguous result stops the update before replacing the snapshot.
 The pipeline records a corrected selection as `older_current_list_revision` in `conflicts`.

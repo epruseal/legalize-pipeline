@@ -66,18 +66,24 @@ def _require_published_details(cache, evidence) -> set[str]:
     return exempt
 
 
-def _confirm_leaving(repo: Path, rules: dict, serials: list[str], observed_on: str) -> tuple[list[str], set[str]]:
+def _confirm_leaving(repo: Path, selection: dict, serials: list[str]) -> tuple[list[str], set[str]]:
     """Confirm each rule that has a document, or gets one in this run, and that is not in the selection.
 
-    A repeal in force ends its rule (#181). Otherwise the live detail must show that the rule is not current.
+    A repeal in force ends its rule (#181). A revision before one that the source moved to another ID is not current (#239).
+    Otherwise the live detail must show that the rule is not current.
     Return the documents to remove before the import, and the confirmed rules.
     """
     from datetime import date
     from core.publication import publication_state, revision_evidence
     from . import cache
     from .import_admrules import _current_documents, _document_key, admrule_identity, is_repeal_revision, metadata_from_raw
-    from .snapshot import ending_repeal, repeal_details
+    from .snapshot import REASSIGNED, ending_repeal, repeal_details
 
+    rules = selection["rules"]
+    moved = {}
+    for entry in selection["excluded"]:
+        if entry["reason"] == REASSIGNED:
+            moved.setdefault(entry["id"], set()).add(entry["serial"])
     state = publication_state(repo)
     evidence = revision_evidence(state)
     documents, bodies, repeals = {}, {}, {}
@@ -90,7 +96,7 @@ def _confirm_leaving(repo: Path, rules: dict, serials: list[str], observed_on: s
         identity = admrule_identity(metadata) or metadata["행정규칙일련번호"]
         if identity not in rules:
             (repeals if is_repeal_revision(metadata) else bodies).setdefault(identity, []).append(metadata)
-    today = date.fromisoformat(observed_on)
+    today = date.fromisoformat(selection["observed_on"])
     removals, leaving = [], set()
     for identity, revisions in sorted(bodies.items()):
         newest = max(revisions, key=lambda fields: _document_key(fields)[1])
@@ -98,7 +104,14 @@ def _confirm_leaving(repo: Path, rules: dict, serials: list[str], observed_on: s
         last = ending_repeal(newest, repeal_details(state.repeals.get(identity, {})) + repeals.get(identity, []), date.max)
         ended = last is not None and ending_repeal(newest, _live_repeal(identity, last), today) is not None
         revision = revisions[0] if identity in documents else newest  # The document must not be current.
-        reason = "repeal in force" if ended else _not_current(identity, revision, rules)
+        if ended:
+            reason = "repeal in force"
+        elif identity not in documents and any(
+                _document_key(metadata_from_raw(cache.get_validated_detail(serial)))[1] > _document_key(revision)[1]
+                for serial in moved.get(identity, ())):
+            reason = "earlier than a revision that moved to another ID"
+        else:
+            reason = _not_current(identity, revision, rules, moved.get(identity, ()))
         logger.warning("Admrule %s/%s is not in the current tree: %s", identity, revision["행정규칙일련번호"], reason)
         leaving.add(identity)
         if identity in documents and not (ended and last in repeals.get(identity, [])):  # A new repeal deletes its document.
@@ -119,8 +132,11 @@ def _live_repeal(identity: str, fields: dict) -> list[dict]:
     return [metadata] if admrule_identity(metadata) == identity and is_repeal_revision(metadata) else []
 
 
-def _not_current(identity: str, fields: dict, rules: dict) -> str:
-    """Return the reason that the live detail gives, or stop the update."""
+def _not_current(identity: str, fields: dict, rules: dict, moved: Container[str] = ()) -> str:
+    """Return the reason that the live detail gives, or stop the update.
+
+    ``moved`` has the revisions whose move from ``identity`` an earlier selection confirmed.
+    """
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import admrule_identity, is_repeal_revision
     from .snapshot import _source_date
@@ -138,7 +154,8 @@ def _not_current(identity: str, fields: dict, rules: dict) -> str:
     if not is_repeal_revision(metadata):
         if live == identity and status == "N":
             return "non-current"
-        if live != identity and live in rules and status == ("Y" if rules[live] == serial else "N"):
+        if live != identity and (status == ("Y" if rules[live] == serial else "N") if live in rules
+                                 else status == "N" and serial in moved):
             return f"moved to ID {live}"
     raise Hold(f"current identity set differs: {identity}/{serial}", {identity, live}, {serial}, retry=False)
 
@@ -325,7 +342,7 @@ def _decide(run: source_run.SourceRun, repo: Path, serials: list[str], selection
     """Decide what the run changes for each rule, and return the attachment failures. A ``Hold`` names a rule without a decision."""
     run.find_reregistered(repo, [*serials, *selection["rules"].values()])
     check_publishable(repo, selection["rules"], serials, datetime.fromisoformat(selection["observed_on"]).date())
-    run.removals, run.leaving = _confirm_leaving(repo, selection["rules"], serials, selection["observed_on"])
+    run.removals, run.leaving = _confirm_leaving(repo, selection, serials)
     failures = None
     if attachment_preparation is not None:
         # A published past revision is not rendered again.
