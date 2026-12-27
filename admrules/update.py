@@ -78,10 +78,11 @@ def _confirm_leaving(repo: Path, selection: dict, serials: list[str]) -> tuple[l
     from . import cache
     from .import_admrules import _current_documents, _document_key, admrule_identity, is_repeal_revision, metadata_from_raw
     from .snapshot import REASSIGNED, ending_repeal, repeal_details
+    from .source_run import checked_metadata
 
     rules = selection["rules"]
     moved = {}
-    for entry in selection["excluded"]:
+    for entry in selection.get("excluded", []):
         if entry["reason"] == REASSIGNED:
             moved.setdefault(entry["id"], set()).add(entry["serial"])
     state = publication_state(repo)
@@ -109,6 +110,7 @@ def _confirm_leaving(repo: Path, selection: dict, serials: list[str]) -> tuple[l
         elif identity not in documents and any(
                 _document_key(metadata_from_raw(cache.get_validated_detail(serial)))[1] > _document_key(revision)[1]
                 for serial in moved.get(identity, ())):
+            checked_metadata(cache.get_validated_detail(revision["행정규칙일련번호"]))
             reason = "earlier than a revision that moved to another ID"
         else:
             reason = _not_current(identity, revision, rules, moved.get(identity, ()))

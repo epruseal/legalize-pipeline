@@ -1362,6 +1362,7 @@ def test_an_older_body_does_not_follow_a_published_repeal(tmp_path, monkeypatch,
 # The source moves the current revision "b" of rule A to rule C. The revision before it, "a", stays in rule A with the status Y.
 # Case: the revisions by day, then each run: its day, the published revisions, the documents, and whether it makes a commit.
 LEFT = rev(day=0, state="past", wrong="live")
+BACK = rev(day=1, state="past", wrong="live")
 AMENDED = {0: dict(a=rev(day=0)), 1: dict(a=LEFT, b=rev(day=1))}
 MOVE = AMENDED | {2: dict(a=LEFT, b=rev("C", day=1))}
 AMENDED_RUN, MOVE_RUNS = (1, "b", "b", True), [(1, "b", "b", True), (2, "", "b", True), (2, "", "b", False)]
@@ -1376,6 +1377,11 @@ MOVES = {
                   [*MOVE_RUNS, (3, "", "", True), (3, "", "", False), (4, "", "", False)]),
     "셋째 아이디": (MOVE | {3: dict(a=LEFT, b=rev("D", day=1))}, [*MOVE_RUNS, (3, "", "b", True), (3, "", "b", False), (4, "", "b", False)]),
     "돌아옴": (MOVE | {3: dict(a=LEFT, b=rev(day=1))}, [*MOVE_RUNS, (3, "", "b", True), (3, "", "b", False), (4, "", "b", False)]),
+    # The history list and the detail show "b" under the old ID again, but the current list does not.
+    "목록에 없이 돌아옴": (MOVE | {3: dict(a=LEFT, b=BACK)}, [*MOVE_RUNS, (3, "", "b", True), (3, "", "b", False), (4, "", "b", False)]),
+    "새 아이디의 개정 뒤 목록에 없이 돌아옴": (
+        MOVE | {3: dict(a=LEFT, b=rev("C", day=1, state="past"), c=rev("C", day=3)), 4: dict(a=LEFT, b=BACK, c=rev("C", day=3))},
+        [*MOVE_RUNS, (3, "c", "c", True), (4, "", "bc", True), (4, "", "bc", False), (5, "", "bc", False)]),
     "옛 아이디의 나중 판도 옮김": (
         MOVE | {3: dict(a=LEFT, b=rev("C", day=1), c=rev(day=3)), 4: dict(a=LEFT, b=rev("C", day=1), c=rev("D", day=3))},
         [*MOVE_RUNS, (3, "c", "bc", True), (3, "", "bc", False), (4, "", "bc", True), (4, "", "bc", False), (5, "", "bc", False)]),
@@ -1395,9 +1401,9 @@ MOVES = {
 }
 
 
-def full_fetch(world):
+def full_fetch(world, repo=True):
     """Write the selection of a full fetch. It has the complete history list."""
-    snapshot.write_current_snapshot(world.rows(), history_entries=world.rows("00000000~99999999"), repo=world.repo)
+    snapshot.write_current_snapshot(world.rows(), history_entries=world.rows("00000000~99999999"), repo=world.repo if repo else None)
 
 
 @pytest.mark.parametrize("fetched", [False, True], ids=["daily", "full-fetch"])
@@ -1420,7 +1426,10 @@ def test_a_revision_before_a_moved_one_does_not_become_current(tmp_path, monkeyp
         repeated = world.day in [day for day, *_ in results]
         results.append((world.day, published, documents, bool(log)))
         assert waiting == ""
-        if repeated and not snapshot.load_current_snapshot()["supplemental"]:
+        selection = snapshot.load_current_snapshot()
+        records = [(entry["id"], entry["serial"]) for entry in selection["excluded"]]
+        assert len(records) == len(set(records)) and not set(records) & selection["rules"].items()
+        if repeated and not selection["supplemental"]:
             assert (results, world.calls) == (runs[:len(results)], [])
     assert results == runs
 
@@ -1440,6 +1449,40 @@ def test_a_full_fetch_between_the_move_and_the_end_of_the_new_rule(tmp_path, mon
         *result, log = run_with_ledger(world)
         assert (world.day, *result, bool(log)) == (world.day, "", "", "", commit)
         assert record in snapshot.load_current_snapshot()["excluded"]
+
+
+@pytest.mark.parametrize("repo", [True, False], ids=["with-repo", "without-repo"])
+def test_a_document_before_a_moved_one_stays_current(tmp_path, monkeypatch, repo):
+    """Only full fetches saw the later revision under the old ID. The tree still has the earlier document (#239)."""
+    old = rev(day=-30, state="past", wrong="live")
+    plan = {0: dict(a=rev(day=-30)), 1: dict(a=old, b=rev(day=1)), 2: dict(a=old, b=rev("C", day=1))}
+    world = World(tmp_path, monkeypatch, {"규정": plan, "기준": {}})
+    world.publish_first_day()
+    world.run()
+    world.day, serial = 1, world.serials["규정", "b"]
+    cache.put_detail(serial, world.source(serial))
+    full_fetch(world, repo)
+    world.day = 2
+    full_fetch(world, repo)
+    assert [entry["serial"] for entry in snapshot.load_current_snapshot()["excluded"]] == [serial]
+    assert run_with_ledger(world)[:3] == ("b", "", "ab")
+    assert snapshot.load_current_snapshot()["excluded"] == []
+    for world.day in (2, 3):
+        assert run_with_ledger(world) == ("", "", "ab", "")
+
+
+@pytest.mark.parametrize("wrong", ["two", "status"])
+def test_an_unclear_detail_before_a_moved_revision_stops_the_update(tmp_path, monkeypatch, wrong):
+    """The record of the move must not publish a detail that no other step can use (#239)."""
+    plan, _ = MOVES["게시하지 않은 앞 판"]
+    world = World(tmp_path, monkeypatch, {"규정": plan | {3: plan[3] | dict(a=rev(day=0, state="past", wrong=wrong))}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1, 2):
+        world.run()
+    world.day, head = 3, git(world.repo, "rev-parse", "HEAD")
+    with pytest.raises(RebuildRequired, match="Invalid source detail"):
+        world.run()
+    assert git(world.repo, "rev-parse", "HEAD") == head
 
 
 def test_the_record_of_the_move_ends_with_a_new_revision_of_the_old_rule(tmp_path, monkeypatch):

@@ -40,7 +40,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     without a live detail and their issue dates. It returns the rows that the history list has.
     """
     from .api_client import NoResultError, get_admrule_detail
-    from .import_admrules import _current_documents, metadata_from_raw
+    from .import_admrules import _current_documents, _document_key, metadata_from_raw
     from .source_run import active, checked_metadata, read_detail, read_metadata
 
     observed_on = datetime.now(ZoneInfo("Asia/Seoul")).date()
@@ -190,16 +190,24 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         if (record["reason"] != REASSIGNED or identity in seen or run and identity in run.held_ids
                 or (detail := read_detail(serial)) is None):
             continue
-        newest = identity not in latest or version(detail.metadata) >= latest[identity][0]
-        if (live_identity := admrule_identity(detail.metadata)) != identity:
+        _, document = documents.get(identity, (None, None))
+        if document and _document_key(document)[1] < _document_key(detail.metadata)[1]:
+            # The tree never had the moved revision under the old ID. The usual checks decide about the earlier document.
+            remember_issue_date(document)
+            latest.setdefault(identity, (version(document), str(document["행정규칙일련번호"])))
+            continue
+        moved = version(detail.metadata)
+        key, candidate = latest.get(identity, (None, None))
+        if (live_identity := admrule_identity(detail.metadata)) == identity:  # The source moved it back.
+            if key is None or moved > key:
+                remember_issue_date(detail.metadata)
+                latest[identity] = (moved, serial)
+        elif candidate != serial:  # Else, the lists show it under the old ID again. Its live detail decides.
             excluded.append(record | {"live_id": live_identity})
-            if newest and identity in latest:
-                _, left = latest.pop(identity)
+            if key and key[1:] < moved[1:]:
+                del latest[identity]
                 logger.warning("Admrule %s/%s does not become current: the source moved the later revision %s to ID %s",
-                               identity, left, serial, live_identity)
-        elif newest:  # The source moved it back.
-            remember_issue_date(detail.metadata)
-            latest[identity] = (version(detail.metadata), serial)
+                               identity, candidate, serial, live_identity)
 
     # The current list can show an effective repeal together with the revision that it repeals.
     repeals = {}

@@ -173,6 +173,9 @@ upstream `9755036`(2026-07-05)부터 `b23bf6c`(2026-11-28) 전까지의 코드�
 - 두 번 모두 무결과이고, 발령일의 연혁 목록에도 없습니다.
 - 같은 ID이고 `현행여부`가 N입니다. 시행일이 오지 않은 제정도 여기에 해당합니다. 이력에는 게시하고 현행 트리에는 넣지 않습니다. 이미 게시한 폐지보다 이르면 이력에도 게시하지 않고 [복구 대기](#누락-이력-복구-대기)에 적습니다.
 - 다른 ID이고 그 ID가 현행으로 선택됐습니다. 그 ID의 선택판이 같은 일련번호이면 Y, 다른 판이면 N이어야 합니다.
+- 다른 ID이고 `현행여부`가 N이며, 이 판의 이동 기록(`live_detail_identity_reassigned`)이 있습니다. 새 ID가 현행 선택에 없어도 이동으로 봅니다(#239).
+
+현행 문서가 없고 새로 게시할 판이 이동 기록의 판보다 앞서면, `현행여부`가 Y여도 이력에만 게시하고 현행 트리에는 넣지 않습니다(#239).
 
 폐지 없이 현행 목록에서 사라진 규칙이 하루에 100개 이상이면 그 규칙의 상세를 요청하기 전에 `Too many administrative rules left the current list`로 중단합니다. 현행 문서가 있는 규칙을 셉니다. 현행 목록 한 쪽(100개)만 빠져도 걸리는 수입니다. 지난 성공 때 이미 확인한 부재는 세지 않습니다. 캐시 상세의 `현행여부`는 보지 않습니다. 목록에 폐지 행이 있으면 그 시행일을 캐시보다 먼저 씁니다. 정말로 많이 사라진 날이면 원천을 확인한 뒤 `snapshot.ABSENT_RULE_LIMIT`을 조정합니다.
 
@@ -353,6 +356,9 @@ If all newer revisions return no result, the only listed revision stays selected
 If a newer detail is available but no detail is current, the update stops.
 If an omitted ID's serial is now assigned to a different ID, the selection records the reassignment only when the live status agrees with the selected revision for that new ID.
 The record is `live_detail_identity_reassigned` in `excluded`. It stays until the current list has the old ID again or the detail returns to the old ID.
+If the history list shows the moved revision under the old ID again, its live detail decides.
+The record also ends if the tree has an earlier document of the old ID. In that case, the tree never had the moved revision under the old ID.
+If the cached detail of the revision already says `N` on the day of the move, the selection does not make this record.
 A later revision of the old ID that only its live detail shows as current also becomes current. The record then stays, but it does not have an effect on that revision.
 While the record stays, a revision of the old ID that is earlier than the moved revision does not become current, also when its live detail says `Y` (#239).
 The log names the earlier revision in each selection that finds it. A daily update publishes it in the history if its date window has it.
