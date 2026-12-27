@@ -41,7 +41,8 @@ The collector accepts a no-result response only if the message is one of the kno
 Two no-result responses never replace XML.
 If a list still has the revision, the collector waits 30 seconds, reads the lists again and requests that serial again.
 If the new lists do not have the serial, the daily update reads the history list of its issue date.
-It allows one more restart after 90 seconds for a different serial. The same serial without a result stops the collection.
+It allows one more restart after 90 seconds for a different serial. If the same serial again has no result, the daily update [holds the rule](#판단할-수-없는-규칙의-보류) of an unpublished revision (#272).
+In all other cases, the collection stops.
 Transport errors, malformed responses and unexpected serials do not confirm a missing detail.
 
 The collector requests a cached historical revision again if it has no publication. This includes future revisions marked `연혁`.
@@ -124,13 +125,9 @@ import는 게시판보다 과거인 후보를 복구 대기로 보존하고 최�
 4. 수집이 돌지 않을 때 원장을 백업한 뒤 `revisions`에서 그 키만 지웁니다. 다른 기록과 `schema`는 그대로 둡니다. `revisions`가 비면 대기가 없는 것입니다.
 5. 다음 정기 수집이 `recovery_pending` 없이 끝나는지 확인합니다.
 
-대기 중인 판도 미게시 판이므로 정기 수집이 상세를 다시 요청합니다. 목록에는 있는데 상세가 무결과이면 `Missing live details for ... listed revisions`로 전체를 중단하고, 그날은 다른 판도 커밋하지 않습니다. 원장의 기록을 지워도 풀리지 않습니다. 다음 가운데 하나가 되면 풀립니다.
+대기 중인 판도 미게시 판이므로 정기 수집이 상세를 다시 요청합니다. 목록에는 있는데 상세가 무결과이면 그 규칙을 [보류](#판단할-수-없는-규칙의-보류)합니다(#272). 원장의 기록은 그대로 둡니다. 같은 규칙의 새 판도 상세가 돌아올 때까지 기다립니다.
 
-- 상세가 다시 나옵니다.
-- 원천이 목록에서도 그 판을 거둡니다. 이때는 요청하지 않습니다. 기록은 남으므로 위의 순서로 끝냅니다.
-- 발령일이 조회 기간을 지나고, 현행 목록의 연혁 행에도 없습니다.
-
-이미 게시한 폐지의 상세가 `Invalid source detail`이면 대기 중인 판이 목록에 있는 동안 같은 방식으로 중단합니다. 원천을 확인하고 기다립니다.
+이미 게시한 폐지의 상세가 `Invalid source detail`이면 대기 중인 판이 목록에 있는 동안 정기 수집 전체를 중단합니다. 원천을 확인하고 기다립니다.
 
 import는 상세 XML을 한 건씩 읽고, 렌더한 본문은 대상 저장소 옆의 임시 디렉터리(`.admrule-import-*`)에 두며 메모리에는 정렬용 메타데이터만 남깁니다. candidate worktree(`.admrule-update-*`)도 `/tmp`가 아닌 데이터 저장소의 상위 디렉터리에 만듭니다. `/tmp`가 tmpfs인 머신에서 RAM을 쓰지 않기 위해서입니다. 두 임시 디렉터리는 실행이 끝나면 지웁니다. 전체 rebuild의 spool은 렌더한 본문 전체(수 GB)이므로 데이터 디스크에 그만큼 여유가 있어야 합니다. 비정상 종료 뒤에 남은 디렉터리는 지우고 `git -C <저장소> worktree prune`으로 candidate 등록을 정리합니다. 게시 근거(`core.publication`)는 프로세스에 한 벌만 둡니다. candidate는 같은 tip의 근거를 넘겨받습니다. tip이 바뀌어 근거를 다시 읽을 때는 낡은 사본을 먼저 버립니다. 근거는 이력 blob마다 식별 필드만 보관합니다.
 
@@ -228,22 +225,25 @@ compiler 빌드를 처음 인수하는 실행에서는 게시된 과거 판 전�
 | `... identity mismatch` | 목록이나 문서의 ID와 상세의 ID |
 | `Ambiguous current admrule identity`, `revision conflict` | 현행인 판이 하나가 아니거나, 목록의 판이 폐지임 |
 | `issue date changed`, `repeal differs from listing` | 목록과 상세의 날짜나 폐지 종류 |
+| `the listed revision ... has no live detail` | 목록에는 있는데 상세가 무결과인 미게시 판(#272) |
 
-표의 앞 네 줄은 바로 보류합니다. 뒤 세 줄은 원천이 바뀌는 중일 수 있으므로, 처음부터 한 번 다시 수집한 뒤에도 같을 때 보류합니다. 그 실행에서 이미 다시 수집했으면 바로 보류합니다. 게시하지 않은 판이 목록에서만 빠졌을 때(`no list has the unpublished revision`)는 보류를 이어 갑니다.
+표의 앞 네 줄은 바로 보류합니다. 나머지는 원천이 바뀌는 중일 수 있으므로, 처음부터 한 번 다시 수집한 뒤에도 같을 때 보류합니다. 그 실행에서 이미 다시 수집했으면 바로 보류합니다. 다만 상세가 무결과인 판은 두 번의 수집에서 모두 무결과일 때 보류합니다. 게시하지 않은 판이 목록에서만 빠졌을 때(`no list has the unpublished revision`)는 보류를 이어 갑니다.
 
 목록, 상세와 문서의 ID와 일련번호로 이어진 규칙은 묶음 하나로 함께 보류합니다. ID가 바뀐 규칙의 옛 ID와 새 ID가 그 예입니다. 묶음 안에서 이번에 받은 답은 모두 정상이어야 합니다. 미게시 판이 목록에서만 빠져 보류를 이어 갈 때는, 그사이 관계가 풀린 규칙도 그 판이 돌아올 때까지 함께 보류합니다. 판을 순서대로 빠짐없이 게시하려는 것입니다.
 
+상세가 무결과인 판의 보류는 상세가 돌아오거나 원천이 목록에서도 그 판을 거둘 때까지 이어지고, 그 규칙의 뒤 개정도 기다립니다. 조회 기간이 지나도 끝나지 않습니다. 어느 규칙의 판인지 상세로 확인할 수 없으므로, 그 실행의 목록이 한 번이라도 적은 규칙ID와 지난 보류에 함께 있던 규칙을 모두 묶어 둡니다. 오래 이어지면 원천에서 그 판을 확인합니다.
+
 다음 경우에는 보류하지 않고 전체를 중단합니다.
 
-- 요청 실패, 목록에는 있는데 무결과인 상세
+- 요청 실패. 이미 게시한 판이 목록에는 있는데 상세가 무결과임. 다시 수집한 뒤에도 상세가 무결과인 판이 10개를 넘음(`Missing live details`, #272).
 - 상세의 ID가 비었거나 둘 이상임. `현행여부`가 Y도 N도 아님. 게시하지 않은 판의 발령일이나 새 폐지의 시행일을 모름. 게시본에 있던 본문이 없어짐
 - 보류한 규칙의 지금 문서를 만들 상세가 캐시에 없음(`Cannot hold admrule`). 증분 게시 밖에서 상세를 바꿨거나(전체 수집, 부분 갱신, 직접 import), 그 문서의 첨부를 다시 수집했으면 이렇게 됩니다. 원천의 답이 맞거나 상세나 첨부를 되돌리면 풀립니다.
-- 보류한 규칙이 10개를 넘음(`Too many held administrative rules`). 함께 보류한 묶음은 하나로 셉니다. 원천을 확인한 뒤 `source_run.HELD_RULE_LIMIT`을 조정합니다.
+- 보류한 규칙이 10개를 넘음(`Too many held administrative rules`). 함께 보류한 묶음은 하나로 셉니다. 다만 상세가 무결과인 판이 든 묶음은 규칙ID마다 셉니다. 원천을 확인한 뒤 `source_run.HELD_RULE_LIMIT`을 조정합니다.
 - 게시 직전의 검사가 실패함(`The candidate breaks a hold`). 보류한 문서가 바뀌었거나, 보류한 규칙과 이어진 문서가 없어졌거나, 보류한 판이 이력에 들어갔거나, 지난번에 게시하지 않은 판의 기록이 사라졌다는 뜻입니다. 앞 단계의 판단과 따로 목록, 응답, 지난 스냅샷만으로 봅니다. 코드의 결함이므로 이슈로 남깁니다.
 
-보류한 규칙마다 `Hold admrule id=... serial=... (이름) since=... unpublished=...: 이유`를 로그에 남기고, 결과의 `held`에 수를 적고, 비영으로 종료합니다. `current_snapshot.json`의 `held`에는 ID, 문서의 일련번호, 게시하지 않은 일련번호와 발령일, 이유, 시작일을 적습니다. 보류가 풀려 이번 실행에서 게시할 판은 `released`에 한 번 적습니다. 게시 도중 강제 종료되어도 다음 실행이 `held`처럼 그 판을 다시 찾습니다. 브랜치를 옮긴 뒤 작업 트리 확인에서 실패했으면(`CheckoutIncomplete`) 새 기록을 되돌리지 않습니다. 보류를 정하게 한 응답은 `source-evidence/<실행 ID>/<일련번호>.held.xml`에 남깁니다. 이 폴더는 보류가 이어지는 동안 실행마다 하나씩 늘며 자동으로 지우지 않습니다.
+보류한 규칙마다 `Hold admrule id=... serial=... (이름) since=... unpublished=...: 이유`를 로그에 남기고, 결과의 `held`에 수를 적고, 비영으로 종료합니다. `current_snapshot.json`의 `held`에는 ID, 문서의 일련번호, 게시하지 않은 일련번호와 발령일, 이유, 시작일을 적습니다. 보류가 풀려 이번 실행에서 게시할 판은 `released`에 한 번 적습니다. 게시 도중 강제 종료되어도 다음 실행이 `held`처럼 그 판을 다시 찾습니다. 브랜치를 옮긴 뒤 작업 트리 확인에서 실패했으면(`CheckoutIncomplete`) 새 기록을 되돌리지 않습니다. 보류를 정하게 한 상세 응답이 있으면 `source-evidence/<실행 ID>/<일련번호>.held.xml`에 남깁니다. 이 폴더는 보류가 이어지는 동안 실행마다 하나씩 늘며 자동으로 지우지 않습니다.
 
-다음 실행은 처음부터 다시 판단하므로 원천의 답이 맞으면 저절로 풀리고, 밀린 판을 발령 순서대로 게시합니다. 이미 게시한 폐지나 현행 문서보다 이른 판은 [복구 대기](#누락-이력-복구-대기)에 적습니다. 게시하지 않은 판이 검색 기간을 벗어나면 `held`에 적은 발령일의 연혁 목록에서 찾습니다. 없으면 상세를 받아 지금의 발령일로 한 번 더 찾습니다. 상세가 무결과이면 연혁 목록 전체에서 찾습니다. 목록에도 없으면 원천이 거둔 것으로 보고, 목록에 있으면 중단합니다. 목록에만 없으면 찾을 때까지 보류를 이어 갑니다.
+다음 실행은 처음부터 다시 판단하므로 원천의 답이 맞으면 저절로 풀리고, 밀린 판을 발령 순서대로 게시합니다. 이미 게시한 폐지나 현행 문서보다 이른 판은 [복구 대기](#누락-이력-복구-대기)에 적습니다. 게시하지 않은 판이 검색 기간을 벗어나면 `held`에 적은 발령일의 연혁 목록에서 찾습니다. 없으면 상세를 받아 지금의 발령일로 한 번 더 찾습니다. 상세가 무결과이면 연혁 목록 전체에서 찾습니다. 목록에도 없으면 원천이 거둔 것으로 보고 `The source withdrew the held admrule revision`을 남긴 뒤 추적을 끝냅니다. 거둔 판이 나중에 조회 기간 밖의 연혁 행으로만 돌아오면 정기 수집이 찾지 못합니다. 목록에 있으면 보류를 이어 갑니다. 목록에만 없으면 찾을 때까지 보류를 이어 갑니다.
 
 ## 원천 응답과 요청 한도
 

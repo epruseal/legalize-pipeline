@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from core.atomic_io import atomic_write_text
 
 from . import cache
-from .api_client import Hold, SourceChanged
+from .api_client import Hold, NoResultError, SourceChanged
 from .config import CONTENT_SOURCES
 from .converter import admrule_identity, format_date, is_repeal_revision, reset_path_registry
 
@@ -420,7 +420,7 @@ def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], s
 def _refresh_changed_details(rules: dict, repo: Path, documents: dict[str, tuple[str, dict]], required: set[str],
                              workers: int, checked: Set[str], changed_metadata: Set[str]) -> int:
     from .api_client import get_admrule_detail
-    from .source_run import CurrentDocuments
+    from .source_run import CurrentDocuments, active
     from .validate import _frontmatter_and_body
 
     changed = []
@@ -446,6 +446,13 @@ def _refresh_changed_details(rules: dict, repo: Path, documents: dict[str, tuple
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(copy_context().run, refresh, item) for item in changed]
         errors = [error for future in futures if (error := future.exception())]
+    if active.get() is not None:
+        # A new collection of a daily update can cover a failed request, and must find each missing revision (#272).
+        failures = [error for error in errors if not isinstance(error, SourceChanged)]
+        missing = {serial: dates for error in errors if isinstance(error, NoResultError) for serial, dates in error.serials.items()}
+        if missing and not failures:
+            raise NoResultError(f"no admrule detail for ID={','.join(sorted(missing))}", missing)
+        errors = failures or errors
     # A hold can cover the rule of a failed request. The failure must still stop the update.
     for error in sorted(errors, key=lambda error: isinstance(error, Hold)):
         raise error
