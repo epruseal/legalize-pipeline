@@ -416,6 +416,7 @@ class SourceRun:
         Use only the list rows, the responses and the last snapshot, not the connections of restore_held(). Thus an
         error in the decisions cannot delete the document of a held rule, or lose a revision that is not published.
         ``deferred`` has the serials of the recovery ledger. The import writes a revision there if it comes too late.
+        History already has the issue of a reregistered revision (#271).
         """
         from core.publication import publication_state
         from .import_admrules import metadata_from_raw
@@ -443,7 +444,7 @@ class SourceRun:
             if serial in serials or ids & (named.get(serial, set()) | {identity for _, identity in evidence[serial]}):
                 wrong.append(f'published revision {serial}')
         kept = {serial for item in self.holds for serial in item['unpublished']}
-        wrong += [f'lost revision {serial}' for serial in waiting - evidence.keys() - kept - self.withdrawn - deferred]
+        wrong += [f'lost revision {serial}' for serial in waiting - evidence.keys() - kept - self.withdrawn - deferred - self.reregistered.keys()]
         if wrong:
             raise RebuildRequired(f'The candidate breaks a hold of administrative rules: {sorted(wrong)}')
 
@@ -491,6 +492,7 @@ class SourceRun:
             if not larger or (issue := edition(detail.render())) is None:
                 continue
             if same := frozenset(entry for entry in larger if edition(read_blob(repo, entry[1])) == issue):
+                checked_metadata(cache.get_validated_detail(serial))  # The run does not publish it, so no later step checks it.
                 self.reregistered[serial] = same
                 logging.getLogger(__name__).warning("Admrule %s/%s is a published issue with a smaller serial; the history stays",
                                                     identity, serial)

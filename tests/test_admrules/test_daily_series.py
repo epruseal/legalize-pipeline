@@ -838,6 +838,36 @@ def test_a_listed_revision_without_a_detail_is_not_withdrawn(tmp_path, monkeypat
     assert [serial for _, serial, _ in world.run()] == [world.serials["규정", "b"], world.serials["규정", "c"]]
 
 
+@pytest.mark.parametrize("state", ["past", "current"])
+def test_a_hold_ends_as_a_reregistered_issue(tmp_path, monkeypatch, state):
+    """The held revision is a published issue with a smaller serial. History has the issue, so the run loses nothing (#271)."""
+    first, both = dict(a=PAST, c=rev(day=0)), dict(a=PAST, b=rev(day=0), c=rev(day=0))
+    last = dict(a=PAST, b=rev(day=0, state=state), c=rev(day=0, state="past" if state == "current" else "current"))
+    world = World(tmp_path, monkeypatch, {"규정": {0: first, 1: both, 2: last}, "기준": {2: dict(a=PAST, b=rev(day=2))}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        assert world.run() == []
+    assert world.held()["규정"]["unpublished"].keys() == {world.serials["규정", "b"]}
+    world.day = 2
+    assert [serial for _, serial, _ in world.run() if serial] == [world.serials["기준", "b"]]
+    assert world.documents().keys() == {world.serials["규정", "b" if state == "current" else "c"], world.serials["기준", "b"]}
+    for world.day in (2, 3):
+        assert world.run() == [] and not world.held()
+
+
+def test_a_reregistered_issue_with_two_ids_stops_the_update(tmp_path, monkeypatch):
+    """Without this check, the run neither publishes the revision nor records it (#271)."""
+    first, both = dict(a=PAST, c=rev(day=0)), dict(a=PAST, b=rev(day=0), c=rev(day=0))
+    world = World(tmp_path, monkeypatch, {"규정": {0: first, 1: both, 2: dict(first, b=rev(day=0, state="past", wrong="id"))}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    world.day = 2
+    with pytest.raises(RebuildRequired, match="Invalid source detail"):
+        world.run()
+    assert world.held()["규정"]["unpublished"].keys() == {world.serials["규정", "b"]}
+
+
 def test_a_hold_does_not_hide_an_absent_rule_from_the_limit(tmp_path, monkeypatch):
     world = World(tmp_path, monkeypatch, {"하나": {1: dict(a=PAST, b=rev(day=1, wrong="detail:둘"))}, "둘": {1: dict(a=PAST)}, "기준": {}})
     world.publish_first_day()
