@@ -80,6 +80,7 @@ It deletes such a file from `HEAD` only with a revision of the same identity.
 It does not delete a newer revision, and it does not commit or restore other missing files.
 An import with `--limit` or a partial update does not publish a body or a repeal that is older than such a file.
 It also does not publish a body that is older than a published repeal. The revision waits for recovery, and the command fails.
+A full daily update does the same if the rule has no current document and the current selection does not have the revision (#239).
 If the repeal is not in the input, the import reads its date from the detail cache.
 Without a date in the detail, it uses the date of the commit. That date is not before 1970, so a body from before 1970 also waits.
 A repeal that had no source date has 2000-01-01 there.
@@ -110,6 +111,18 @@ A full rebuild with `--commit` cannot continue in that checkout. Start it again 
 import는 게시판보다 과거인 후보를 복구 대기로 보존하고 최신 후보를 계속 처리합니다. 원장은 최종 출력 저장소 옆의 `.{저장소명}.recovery-pending.json`에 있으며 임시 candidate worktree 경로를 사용하지 않습니다. 원장 쓰기 실패는 실행을 차단합니다. 대기는 import 오류나 처리 성공과 구분하며 대기가 남으면 update/import CLI는 비영 종료합니다. 다음 실행에 후보가 없어도 대기는 유지됩니다.
 
 증분 게시의 clean worktree, snapshot 일치, branch 불변 및 fast-forward 검증은 유지합니다. 복구 대기만으로 최신 후보의 fast-forward를 막지는 않지만 snapshot 불일치와 실제 import 오류는 계속 게시를 차단합니다. 실패한 게시 뒤에도 복구 원장은 남습니다. 원장은 성공 checkpoint가 아니며 자동 삭제하지 않습니다. 실제 이력 복구와 운영 전환은 별도 승인 대상입니다.
+
+전체 증분은 두 경우에 판을 복구 대기에 적습니다. 현행 문서보다 이른 판과, 현행 문서가 없는 규칙에서 이미 게시한 폐지보다 이른 본문입니다(#239). 비교는 발령일과 일련번호로 하고 시행일은 보지 않습니다. 현행으로 선택된 판은 폐지와 비교하지 않습니다. 대기 중인 판의 `행정규칙ID`를 원천이 바꾸면 처음 기록을 그대로 두고 `Keep the recovery record of admrule`을 로그에 남깁니다.
+
+기록이 하나라도 남아 있으면 정기 수집은 매일 비영 종료합니다. 다른 판은 그동안에도 게시합니다. 기록을 끝내는 명령은 없으므로 사람이 아래 순서로 끝냅니다.
+
+1. 원장의 `admrules:<일련번호>` 기록마다 원천의 지금 상세와 목록, 게시 이력에서 그 `행정규칙ID`와 `행정규칙일련번호`를 확인합니다.
+2. 이력에 없는 판이면 별도 저장소에서 발령일 순서로 넣어 다시 만들고 검증합니다. 운영 저장소는 승인을 받은 뒤 바꿉니다. 이미 게시한 발령을 다시 등록한 판처럼 이력에 넣지 않을 판이면 그 근거를 이슈에 남깁니다.
+3. 아래 가운데 하나를 확인한 기록만 지웁니다.
+   - 운영 저장소의 `HEAD` 이력에 그 일련번호와 규칙ID의 게시 커밋이 있습니다. 시행일에 현행으로 선택되어 이미 게시된 판도 여기에 듭니다.
+   - 이력에 넣지 않기로 정했고, 그 판의 발령일이 조회 기간(`--days`)을 지났습니다. 기간 안이면 다음 실행이 다시 적습니다.
+4. 수집이 돌지 않을 때 원장을 백업한 뒤 `revisions`에서 그 키만 지웁니다. 다른 기록과 `schema`는 그대로 둡니다. `revisions`가 비면 대기가 없는 것입니다.
+5. 다음 정기 수집이 `recovery_pending` 없이 끝나는지 확인합니다.
 
 import는 상세 XML을 한 건씩 읽고, 렌더한 본문은 대상 저장소 옆의 임시 디렉터리(`.admrule-import-*`)에 두며 메모리에는 정렬용 메타데이터만 남깁니다. candidate worktree(`.admrule-update-*`)도 `/tmp`가 아닌 데이터 저장소의 상위 디렉터리에 만듭니다. `/tmp`가 tmpfs인 머신에서 RAM을 쓰지 않기 위해서입니다. 두 임시 디렉터리는 실행이 끝나면 지웁니다. 전체 rebuild의 spool은 렌더한 본문 전체(수 GB)이므로 데이터 디스크에 그만큼 여유가 있어야 합니다. 비정상 종료 뒤에 남은 디렉터리는 지우고 `git -C <저장소> worktree prune`으로 candidate 등록을 정리합니다. 게시 근거(`core.publication`)는 프로세스에 한 벌만 둡니다. candidate는 같은 tip의 근거를 넘겨받습니다. tip이 바뀌어 근거를 다시 읽을 때는 낡은 사본을 먼저 버립니다. 근거는 이력 blob마다 식별 필드만 보관합니다.
 

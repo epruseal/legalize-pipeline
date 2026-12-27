@@ -118,6 +118,19 @@ def _newest_repeal(repeals: dict[str, str]) -> tuple:
     return max(versions)
 
 
+def _defer(repo: Path, serial: str, metadata: dict, *, daily: bool) -> None:
+    """Record a revision for recovery. A daily update keeps the earlier record if the source then changed the rule ID.
+
+    The ledger refuses another ID. That must not stop the publication of the other rules (#239).
+    """
+    record = pending(repo).get(f"admrules:{serial}") if daily else None
+    if record and record["metadata"].get("행정규칙ID") != metadata["행정규칙ID"]:
+        logger.warning("Keep the recovery record of admrule serial=%s: the source changed ID=%s to ID=%s",
+                       serial, record["metadata"].get("행정규칙ID"), metadata["행정규칙ID"])
+        return
+    defer_revision(repo, "admrules", serial, metadata)
+
+
 def _is_hidden(repo_dir: Path, state, path: str, shown: dict, identity: str, version: tuple) -> bool:
     """Tell whether HEAD has a newer document or another rule at ``path`` that the work tree does not show.
 
@@ -349,8 +362,6 @@ def import_from_cache(
                 counters["errors"] += 1
 
         entries = sorted(entries, key=_sort_key)
-        # The work tree does not show a published repeal. An import that changes the repository directly
-        # must not publish an older body after it (#161).
         direct = commit and original_publications is None
         from core.publication import publication_state, published
         for entry in entries:
@@ -381,13 +392,17 @@ def import_from_cache(
                     previous_path = None
                 if previous_path and version > _sort_key(entry)[:2]:
                     if not published(repo_dir, "admrules", entry["identity"], entry["serial"]):
-                        defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
+                        _defer(recovery_repo or repo_dir, entry["serial"], metadata, daily=original_publications is not None)
                     continue
-                if direct and _sort_key(entry)[:2] < max(
+                # The work tree does not show a published repeal. Do not publish an older body after it (#161, #239).
+                # A daily update can still publish the selected revision, and a revision of a rule that has a document,
+                # because that repeal is not in force yet.
+                ordered = direct or commit and not previous_path and entry["serial"] not in (selected_serials or ())
+                if ordered and _sort_key(entry)[:2] < max(
                         () if entry["repeal"] else _newest_repeal(repeals), guard.newest_lost(entry["identity"])):
                     logger.warning("Deferred admrule serial=%s: ID=%s has a newer repeal or document in HEAD",
                                    entry["serial"], entry["identity"])
-                    defer_revision(recovery_repo or repo_dir, "admrules", entry["serial"], metadata)
+                    _defer(recovery_repo or repo_dir, entry["serial"], metadata, daily=not direct)
                     continue
                 if hidden:
                     # A recovery record would stay after the correction of the work tree. An error does not.

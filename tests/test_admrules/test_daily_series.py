@@ -993,6 +993,86 @@ def test_a_released_revision_can_go_to_the_recovery_ledger(tmp_path, monkeypatch
     assert world.documents().keys() == {world.serials["기준", "a"]}
 
 
+EARLY, B = rev(day=-1, state="past"), rev(day=0, state="past")
+# Case: the revisions by day, then each run: its day, the published revisions, the revisions that wait, and the documents.
+# The current revision of day 0 is "a". "기준" gets a new revision in the first run of day 2.
+LATE = {
+    "같은 날 폐지": ({0: dict(a=rev(day=0)), 2: dict(a=B, b=EARLY, r=repealed(2))},
+                [(2, "r", "b", ""), (2, "", "b", ""), (3, "", "b", "")]),
+    "폐지 뒤의 날": ({0: dict(a=rev(day=0)), 1: dict(a=B, r=repealed(1)), 2: dict(a=B, b=EARLY, r=repealed(1))},
+                [(1, "r", "", ""), (2, "", "b", ""), (2, "", "b", ""), (3, "", "b", "")]),
+    "폐지가 목록에서 나감": ({0: dict(a=rev(day=0)), 1: dict(a=B, r=repealed(1)), 2: dict(b=EARLY)},
+                   [(1, "r", "", ""), (2, "", "b", "")]),
+    "발령일이 폐지와 같음": ({0: dict(a=rev(day=-1)), 1: dict(a=EARLY, c=repealed(1)),
+                      2: dict(a=EARLY, c=repealed(1), b=rev(day=1, state="past"), r=rev(day=1, state="past"))},
+                     [(1, "c", "", ""), (2, "r", "b", ""), (2, "", "b", "")]),
+    "문서 없이 함께 나옴": ({0: {}, 2: dict(b=EARLY, r=repealed(2))}, [(2, "br", "", ""), (2, "", "", "")]),
+    "폐지보다 나중 판": ({0: dict(a=rev(day=0)), 1: dict(a=B, r=repealed(1)), 2: dict(a=B, r=repealed(1), b=rev(day=2, state="past"))},
+                  [(1, "r", "", ""), (2, "b", "", ""), (2, "", "", "")]),
+    "시행 전 폐지와 문서": (
+        {0: dict(a=rev(day=0)), 1: dict(a=rev(day=0), r=repealed(1, effective=9)),
+         2: dict(a=rev(day=0), r=repealed(1, effective=9), b=rev(day=1, effective=8, state="past"))},
+        [(1, "r", "", "a"), (2, "b", "", "a"), (2, "", "", "a")]),
+    "시행 전 폐지보다 이른 현행 판": (
+        {0: {}, 1: dict(r=repealed(1, effective=9)), 2: dict(r=repealed(1, effective=9), b=rev(day=-1))},
+        [(1, "r", "", ""), (2, "b", "", "b"), (2, "", "", "b")]),
+    # The repeal came first. The new rule waits, and is published when it is current. The record stays.
+    "시행 전 폐지보다 이른 시행 전 제정": (
+        {0: {}, 1: dict(r=repealed(1, effective=9)), 2: dict(r=repealed(1, effective=9), b=rev(day=-1, effective=3, state="past")),
+         3: dict(r=repealed(1, effective=9), b=rev(day=-1, effective=3))},
+        [(1, "r", "", ""), (2, "", "b", ""), (3, "b", "b", "b"), (3, "", "b", "b")]),
+}
+
+
+def run_with_ledger(world, title="규정"):
+    """Run once. Return the published revisions, the waiting revisions and the documents of the rule, by key."""
+    publication._SESSION_RECORDS.clear()
+    head = git(world.repo, "rev-parse", "HEAD")
+    names = {serial: key for (name, key), serial in world.serials.items() if name == title}
+    waiting = lambda: "".join(sorted(names[key.partition(":")[2]] for key in pending(world.repo)))
+    stats = update.run(repo=world.repo, workers=1, commit=True)
+    assert stats.get("recovery_pending", 0) == len(waiting()) and "held" not in stats
+    log = git(world.repo, "log", "--format=%B", f"{head}..HEAD")
+    published = [names[serial] for serial in re.findall(r"(?m)^행정규칙일련번호: (.+)$", log) if serial in names]
+    assert len(published) == len(set(published))
+    return "".join(sorted(published)), waiting(), "".join(sorted(names[serial] for serial in world.documents() if serial in names)), log
+
+
+@pytest.mark.parametrize("title", LATE)
+def test_an_older_body_does_not_follow_a_published_repeal(tmp_path, monkeypatch, title):
+    """A repeal removes the document that the import compares with. The older body must then wait too (#239)."""
+    plan, runs = LATE[title]
+    world = World(tmp_path, monkeypatch, {"규정": plan, "기준": {2: dict(a=PAST, b=rev(day=2))}})
+    world.publish_first_day()
+    world.run()
+    results = []
+    for world.day, *_ in runs:
+        first = world.day not in [day for day, *_ in results]
+        *result, log = run_with_ledger(world)
+        results.append((world.day, *result))
+        other = world.day == 2 and first  # The other rule gets its new revision in the same run.
+        assert (world.day, world.serials["기준", "b"] in log, bool(log)) == (world.day, other, other or bool(result[0]))
+    assert results == runs
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["document", "repeal"])
+def test_a_waiting_revision_that_gets_another_id_does_not_stop_the_update(tmp_path, monkeypatch, caplog, ended):
+    """The ledger refuses the new ID. The other rule ID has a newer document, or a newer repeal (#239)."""
+    other = rev("C", day=0, name="{} 둘", state="past" if ended else "current")
+    later = dict(c=other, r=repealed(1), **(dict(a=repealed(1, "C")) if ended else {}))
+    plan = {0: dict(c=rev("C", day=0, name="{} 둘")), 1: later, 2: dict(later, b=EARLY), 3: dict(later, b=rev("C", day=-1, state="past"))}
+    world = World(tmp_path, monkeypatch, {"규정": plan, "기준": {3: dict(a=PAST, b=rev(day=3))}})
+    world.publish_first_day()
+    world.run()
+    current = "" if ended else "c"
+    for world.day, published in ((1, "ar" if ended else "r"), (2, ""), (3, ""), (3, "")):
+        *result, _ = run_with_ledger(world)
+        assert (world.day, *result) == (world.day, published, "b" if world.day > 1 else "", current)
+    record = pending(world.repo)["admrules:" + world.serials["규정", "b"]]
+    assert record["metadata"]["행정규칙ID"] == world.identity("규정", A)
+    assert "the source changed ID" in caplog.text and world.serials["기준", "b"] in world.documents()
+
+
 def test_the_same_disagreement_again_stops_the_update(tmp_path, monkeypatch):
     """A hold must change the next decision. If it does not, the update must not repeat it."""
     world = World(tmp_path, monkeypatch, {"규정": {}, "기준": {}})
