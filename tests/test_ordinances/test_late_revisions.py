@@ -51,6 +51,23 @@ def late(site, period, caplog, capsys):  # noqa: F811
     return source, serials, warnings
 
 
+def repeal(source, serial):
+    """Return the detail of the revision as a repeal."""
+    text, count = re.subn(r"<제개정정보>[^<]*", "<제개정정보>폐지", source.request("", {"MST": serial}).content.decode())
+    assert count == 1
+    return text
+
+
+def remove_date_line(commit_day):
+    """Make the last commit an old one: no date line, and a commit date that differs from the document."""
+    git = ["git", "-C", str(repository())]
+    message = subprocess.run([*git, "log", "-1", "--format=%B"], check=True, capture_output=True, text=True).stdout
+    message = "\n".join(line for line in message.splitlines() if not line.startswith("공포일자:"))
+    subprocess.run([*git, "commit", "--amend", "--date", f"{commit_day}T12:00:00+09:00", "-m", message], check=True,
+                   capture_output=True, env={**os.environ, "GIT_COMMITTER_DATE": f"{commit_day}T12:00:00+09:00"})
+    assert update._committed_metadata(repository())[1]["A"] == (commit_day, 10)
+
+
 def test_passed_revisions_give_one_warning(late):
     source, serials, warnings = late
     source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "5", "공포일자": "20200101"})  # The baseline omits it.
@@ -161,13 +178,41 @@ def test_absence_record_with_a_cached_detail_gives_a_warning(late):
 def test_old_commit_without_a_date_line(late, commit_day, issued, expected):
     source, _, warnings = late
     source.rows[1]["공포일자"] = issued
-    git = ["git", "-C", str(repository())]
-    message = subprocess.run([*git, "log", "-1", "--format=%B"], check=True, capture_output=True, text=True).stdout
-    message = "\n".join(line for line in message.splitlines() if not line.startswith("공포일자:"))
-    subprocess.run([*git, "commit", "--amend", "--date", f"{commit_day}T12:00:00+09:00", "-m", message], check=True,
-                   capture_output=True, env={**os.environ, "GIT_COMMITTER_DATE": f"{commit_day}T12:00:00+09:00"})
-    assert update._committed_metadata(repository())[1]["A"] == (commit_day, 10)
+    remove_date_line(commit_day)
     assert warnings() == expected
+
+
+def test_publication_after_a_repeal_starts_at_the_repeal(late):
+    """The repeal removes the document, and the old commit has an earlier date. Revision 5 is older than revision 10."""
+    source, serials, warnings = late
+    source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "5", "공포일자": "20260815"})
+    source.status["30"] = repeal(source, "30")
+    source.add("40", "A", "가 조례", "20261011")
+    remove_date_line("2026-08-01")
+    assert warnings() == [("20", PASSED)]
+    assert len(list(repository().rglob("본문.md"))) == 1
+    assert serials() == ["10", "30", "40"]
+
+
+def test_failure_of_the_check_does_not_change_the_run(late, caplog):
+    source, serials, warnings = late
+    source.rows.insert(0, {**source.rows[0], "자치법규일련번호": "5", "공포일자": "20200101"})
+    cache.add_no_result_serial("5")
+    cache.detail_path("5", historical=True).mkdir(parents=True)
+    assert warnings() == []
+    assert serials() == ["10", "30"]
+    record = next(record for record in caplog.records if "Could not check for late ordinance revisions" in record.message)
+    assert record.levelname == "ERROR" and record.exc_info[0] is IsADirectoryError
+    assert "ordinance update done" in caplog.text
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])
+def test_check_does_not_hide_a_stop(late, monkeypatch, stop):
+    def check(*args):
+        raise stop
+    monkeypatch.setattr(update, "_unselected_before_range", check)
+    with pytest.raises(stop):
+        update.main()
 
 
 def test_list_without_the_newest_publication_gives_no_second_warning(late):
@@ -204,9 +249,7 @@ def test_each_revision_gives_one_warning_when_one_run_publishes_two(late):
 
 def test_repeal_passes_a_revision(late):
     source, serials, warnings = late
-    text = source.request("", {"MST": "30"}).content.decode()
-    source.status["30"] = re.sub(r"(<제개정구분명>|<제개정정보>)[^<]*", r"\1폐지", text)
-    assert source.status["30"] != text
+    source.status["30"] = repeal(source, "30")
     assert warnings() == [("20", PASSED)]
     assert serials() == ["10", "30"]
     assert not list(repository().rglob("본문.md"))

@@ -232,6 +232,16 @@ def _publish(
 ) -> None:
     index = SerialIndex() if commit and not skip_dedup else None
     committed_serials, published_versions = committed_metadata(repo_dir, index=index) if commit else (set(), {})
+    committed_versions: dict[str, tuple] = {}
+
+    def count_commit(entry: dict, published: tuple) -> None:
+        counters["committed"] += 1
+        if steps is not None:
+            identity, version = entry["identity"], _sort_key(entry)[:2]
+            # After a repeal in this run, ``published`` is again the version from before the run.
+            steps.append((identity, committed_versions.get(identity, published), version))
+            committed_versions[identity] = version
+
     for entry in sorted(entries, key=_sort_key):
         if not skip_dedup and entry["serial"] in committed_serials:
             counters["skipped"] += 1
@@ -271,9 +281,7 @@ def _publish(
                             index=index,
                             preserve_message=bool(source),
                         ):
-                            counters["committed"] += 1
-                            if steps is not None:
-                                steps.append((entry["identity"], published, _sort_key(entry)[:2]))
+                            count_commit(entry, published)
                     continue
 
                 target = repo_dir / rel_path
@@ -293,9 +301,7 @@ def _publish(
                         index=index,
                         stale_paths=stale_paths,
                     ):
-                        counters["committed"] += 1
-                        if steps is not None:
-                            steps.append((entry["identity"], published, _sort_key(entry)[:2]))
+                        count_commit(entry, published)
         except Exception:
             logger.exception("Failed importing ordinance ID=%s", entry["ordinance_id"])
             counters["errors"] += 1

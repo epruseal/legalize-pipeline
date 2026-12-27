@@ -389,10 +389,15 @@ def run(
         stats["missing"] = len(missing)
         if missing:
             logger.error("Selected ordinance revisions are missing from HEAD: %s", ", ".join(sorted(missing)))
-        omitted = _unselected_before_range(entries, committed_serials | import_serial_set, date_range)
         held_identities = {entry["자치법규ID"] for entry in fetch_entries if entry.get("자치법규일련번호") in holds}
-        if count := _report_late_revisions(omitted, steps, held_identities, repo):
-            stats["late"] = count
+        try:
+            omitted = _unselected_before_range(entries, committed_serials | import_serial_set, date_range)
+            if count := _report_late_revisions(omitted, steps, held_identities, repo):
+                stats["late"] = count
+        except Exception:
+            # The publication is complete. A warning must not change the result of the run.
+            logger.exception("Could not check for late ordinance revisions. This run gives no warning about them. "
+                             "The publication and the exit code do not change.")
     logger.info("ordinance update done: %s", stats)
     if attachment_preparation is not None:
         log_attachment_failures(ATTACHMENT_CORPUS, attachment_failures)
