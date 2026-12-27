@@ -119,9 +119,13 @@ def import_from_cache(
     serials: list[str] | None = None,
     skip_dedup: bool = False,
     documents: dict[str, list[str]] | None = None,
+    uncommitted: dict[str, tuple | None] | None = None,
     check_rendered: Callable[[list[dict]], list[dict]] | None = None,
 ) -> dict[str, int]:
-    """Import the cached revisions. ``documents`` is the result of ``_current_paths_by_identity``, if the caller has it."""
+    """Import the cached revisions. ``documents`` is the result of ``_current_paths_by_identity``, if the caller has it.
+
+    ``uncommitted`` has the paths of the documents that a killed import left without a commit, and their versions in HEAD.
+    """
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     if commit:
         require_own_repository(repo_dir)
@@ -143,7 +147,8 @@ def import_from_cache(
         if check_rendered is not None:
             entries = check_rendered(entries)
         if entries:
-            _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup)
+            _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup,
+                     uncommitted=uncommitted or {})
     return counters
 
 
@@ -231,7 +236,7 @@ def _render_candidates(candidates: dict[str, dict], counters: dict[str, int]) ->
 
 def _publish(
     repo_dir: Path, entries: list[dict], latest_paths: dict[str, str], counters: dict[str, int], guard: RevisionGuard,
-    *, commit: bool, skip_dedup: bool,
+    *, commit: bool, skip_dedup: bool, uncommitted: dict[str, tuple | None],
 ) -> None:
     index = SerialIndex() if commit and not skip_dedup else None
     committed_serials, published_versions = committed_metadata(repo_dir, index=index) if commit else (set(), {})
@@ -248,7 +253,9 @@ def _publish(
             rel_path = entry["rel_path"]
             previous_path = latest_paths.get(entry["identity"])
             published = published_versions.get(entry["identity"])
-            if commit and previous_path:
+            if previous_path in uncommitted:
+                published = uncommitted[previous_path] or published
+            elif commit and previous_path:
                 current = _frontmatter_from_markdown(repo_dir / previous_path)
                 published = _document_key(current)[1]
             published = max(published or (), guard.newest_lost(entry["identity"]))

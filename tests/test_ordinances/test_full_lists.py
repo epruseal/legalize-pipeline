@@ -1,13 +1,16 @@
 """Publish the late revisions and the repeals of the full source lists (#268, #269, #270). The source is fake."""
 
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 
 import pytest
 import requests
 
+from core.publication import read_head_documents
 from ordinances import cache, detail_failure_allowlist, fetch_cache, full_lists, update
 from tests.test_ordinances.test_incomplete_lists import world  # noqa: F401
 from tests.test_ordinances.test_not_found import ABSENT, held, period, repository, site  # noqa: F401
@@ -755,3 +758,113 @@ def test_review_deferred_detail_still_stops_publication(late, monkeypatch, statu
     monkeypatch.setattr(update.deferred_revisions, "load_entries", lambda: {"20": source.rows[-1]})
     source.status["20"] = status
     assert run(code=1, missing=1) == [] and not held()
+
+
+# A killed import
+
+
+def git(*args):
+    return subprocess.run(["git", "-c", "core.quotePath=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                          cwd=repository(), check=True, capture_output=True, text=True).stdout
+
+
+def kill_update(number, command):
+    """Run an update in a child process, and kill it before its first Git command of this name. README.md has a change."""
+    (repository() / "README.md").write_text("first\n", encoding="utf-8")
+    git("add", "README.md")
+    git("commit", "-qm", "readme")
+    (repository() / "README.md").write_text("changed by a person\n", encoding="utf-8")
+    child = os.fork()
+    if not child:
+        try:
+            real = subprocess.run
+
+            def kill(args, *rest, **kwargs):
+                if args[:2] == ["git", command]:
+                    os.kill(os.getpid(), number)
+                return real(args, *rest, **kwargs)
+            subprocess.run = kill
+            update.main()
+        finally:
+            os._exit(0)
+    status = os.waitpid(child, 0)[1]
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == number
+    assert "본문.md" in git("status", "--porcelain", "--untracked-files=all")
+
+
+def only_readme_changed():
+    return git("status", "--porcelain", "--untracked-files=all").split("\n") == [" M README.md", ""]
+
+
+@pytest.mark.parametrize("number", [signal.SIGKILL, signal.SIGTERM])
+@pytest.mark.parametrize("command", ["add", "commit"])
+@pytest.mark.parametrize(("identity", "name", "kind"), [
+    ("A", "가 조례", "일부개정"), ("A", "새 조례", "일부개정"), ("B", "나 조례", "제정"), ("A", "가 조례", "폐지"),
+], ids=["changed", "renamed", "new", "repealed"])
+def test_revision_of_a_killed_import_is_published(late, identity, name, kind, command, number):
+    """The document is in the work tree, but no commit has it. The next run did not select a late one."""
+    source, run = late
+    source.add("20", identity, name, "20260920", kind)
+    source.add("30", "C", "다 조례", "20261010")
+    kill_update(number, command)
+    assert run() == ["20", "30"]
+    expected = {"A": [name], "B": ["가 조례", name]}[identity] if kind != "폐지" else []
+    assert documents() == sorted([*expected, "다 조례"])
+    assert only_readme_changed()
+    assert run() == []
+
+
+@pytest.mark.parametrize("name", ["가 조례", "새 조례"])
+def test_revision_before_that_of_a_killed_import_comes_first(late, name):
+    """The source lists revision 20 after the kill. The document of revision 30 does not make it an old one."""
+    source, run = late
+    source.add("30", "A", name, "20260925")
+    kill_update(signal.SIGKILL, "commit")
+    older_row(source, 0, "20", "20260920")
+    assert run() == ["20", "30"]
+    assert documents() == [name] and only_readme_changed()
+
+
+def test_repeal_deletes_the_document_of_a_killed_import(late):
+    """The source does not list revision 20 again."""
+    source, run = late
+    source.add("20", "A", "가 조례", "20260920")
+    kill_update(signal.SIGKILL, "commit")
+    source.rows.pop()
+    source.add("30", "A", "가 조례", "20260925", "폐지")
+    assert run() == ["30"]
+    assert documents() == [] and only_readme_changed()
+
+
+def baseline():
+    """Replace the history with one commit that has no fields."""
+    git("reset", "-q", "--soft", git("commit-tree", "HEAD^{tree}", "-m", "baseline").strip())
+
+
+def test_killed_import_keeps_the_version_of_a_document_whose_commit_has_no_fields(late, period):  # noqa: F811
+    """Revision 5 is in the search period, so the run reports it. Revision 4 is not a candidate."""
+    source, run = late
+    baseline()
+    source.add("20", "A", "가 조례", "20260920")
+    kill_update(signal.SIGKILL, "commit")
+    older_row(source, 0, "5", "20260815")
+    older_row(source, 0, "4", "20200101")
+    period("20260810~20261011")
+    # No commit has the serials 1 and 10 of the baseline documents, so the run also reports them in this period.
+    assert run(code=1, dropped=1, missing=2) == ["20"]
+    assert documents() == ["가 조례"] and only_readme_changed()
+
+
+def test_read_head_documents_reads_more_than_one_batch(late):
+    path = next(repository().rglob("본문.md"))
+    name = path.relative_to(repository()).as_posix()
+    result = list(read_head_documents(repository(), [name, f"{name} 없음"] * 300))
+    assert result == [(name, path.read_bytes()), (f"{name} 없음", None)] * 300
+
+
+def test_document_whose_commit_has_no_serial_is_published(late, caplog):
+    source, run = late
+    baseline()
+    assert run() == [] and "have no commit" not in caplog.text
+    source.add("20", "A", "가 조례", "20260920")
+    assert run() == ["20"]

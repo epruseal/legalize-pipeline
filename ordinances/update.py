@@ -12,6 +12,7 @@ from core.attachments import PreparationOptions, add_preparation_arguments, appl
 from .attachments import CORPUS as ATTACHMENT_CORPUS
 from core.git_engine import require_own_repository
 from core.github_actions import report_partial_fetch
+from core.publication import document_fields, read_head_documents
 
 from . import cache, deferred_revisions, detail_failure_allowlist, full_lists
 from .config import CONCURRENT_WORKERS, ORDINANCE_REPO
@@ -144,15 +145,46 @@ class _Publication:
         return _current_paths_by_identity(self._repo)
 
     @cached_property
+    def _work_tree_versions(self) -> tuple[dict[str, tuple], dict[str, tuple | None]]:
+        """Return the version of each document, and the documents that HEAD does not have, with the version in HEAD.
+
+        A killed import can leave a new document without a commit. That revision is not published (#269). Only a document
+        whose serial is in no commit can be such a document, so read only those from HEAD. ``git status`` is slow.
+        """
+        versions, unknown = {}, {}
+        for identity, paths in self.documents.items():
+            fields = _frontmatter_from_markdown(self._repo / paths[0])
+            versions[identity] = _document_key(fields)[1]
+            if str(fields.get("자치법규일련번호", "")) not in self.serials:
+                unknown[paths[0]] = identity
+        uncommitted = {}
+        for path, raw in read_head_documents(self._repo, list(unknown)):
+            try:
+                owner, version = _document_key(document_fields(raw or b"", cached=False))
+            except ValueError:  # A date that does not exist, without quotes. No collector writes such a document.
+                owner, version = "", None
+            identity = unknown[path]
+            if (owner, version) != (identity, versions[identity]):
+                uncommitted[path] = version if owner == identity else None
+                del versions[identity]
+                if uncommitted[path]:
+                    versions[identity] = uncommitted[path]
+        if uncommitted:
+            logger.warning("%s ordinance documents have no commit, because an earlier import stopped. They are not published: %s",
+                           len(uncommitted), _first(uncommitted))
+        return versions, uncommitted
+
+    @property
+    def uncommitted(self) -> dict[str, tuple | None]:
+        return self._work_tree_versions[1]
+
+    @cached_property
     def versions(self) -> dict[str, tuple]:
         """Return the newest published version of each ordinance.
 
         Many old commits have no date line, so the date of the document decides, as in the publication.
         """
-        versions = dict(self.newest_commits)
-        for identity, paths in self.documents.items():
-            versions[identity] = _document_key(_frontmatter_from_markdown(self._repo / paths[0]))[1]
-        return versions
+        return self.newest_commits | self._work_tree_versions[0]
 
 
 def _older_than_publication(rows: list[dict], published: _Publication) -> set[str]:
@@ -534,7 +566,8 @@ def run(
         commit=commit,
         serials=selected_serials,
         skip_dedup=False,
-        **({"documents": published.documents, "check_rendered": check_rendered} if commit and selected_serials else {}),
+        **({"documents": published.documents, "uncommitted": published.uncommitted, "check_rendered": check_rendered}
+           if commit and selected_serials else {}),
     )
     refused = set(import_stats.pop("older", ()))
     import_stats["errors"] -= len(refused)

@@ -102,6 +102,20 @@ python -m ordinances.update --repo <저장소> --commit --max-repeals <로그의
 python -m ordinances.update --repo <저장소> --commit
 ```
 
+**도중에 멈추고 이어서 넣기:** 판을 공포일 순서로 하나씩 커밋하므로, 같은 명령을 다시 실행하면 남은 판만 넣습니다. 멈출 때는 `SIGINT`를 보냅니다(`timeout --signal=INT <초> python -m ...`). 쓰던 문서를 되돌리고 끝납니다.
+
+강제로 끝나면(`SIGTERM`, `SIGKILL`, 정전) 커밋되지 않은 `본문.md`가 남을 수 있습니다. 다음 실행은 그 문서를 게시된 판으로 보지 않고 그 판을 다시 골라 넣으며, `have no commit` 경고를 남깁니다. 손으로 되돌리지 않아도 되고, 다른 파일의 수정은 그대로 둡니다. 다음 둘은 사람이 확인합니다.
+
+- `.git/index.lock`이 남으면 커밋이 모두 실패하고 1로 끝납니다. 실행 중인 Git이 없음을 확인하고 지웁니다.
+- 저장소의 상위 폴더에 남은 `.ordinance-import-*` 폴더와 문서 폴더의 `*.tmp` 파일은 지웁니다.
+
+남은 `본문.md`를 꼭 되돌려야 하면 그 경로만 되돌립니다. 저장소 전체에 `git reset --hard`를 쓰지 않습니다.
+
+```bash
+git -C <저장소> restore --source=HEAD --staged --worktree -- <본문.md 경로>   # HEAD에 있는 문서
+git -C <저장소> rm -f --cached --ignore-unmatch -- <본문.md 경로>            # HEAD에 없는 문서. 그 뒤에 파일을 지운다.
+```
+
 ### 모자란 목록
 
 목록 응답에 `totalCnt`가 없으면 오류로 봅니다. 받은 행이 가장 큰 `totalCnt`보다 적거나 일련번호가 없는 행이 있으면 모자란 목록입니다. 전체 목록은 쪽마다 총계, 쪽 번호와 행 수도 맞아야 합니다.
