@@ -3,7 +3,7 @@
 import argparse
 import datetime
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -118,11 +118,13 @@ def import_from_cache(
     commit: bool = False,
     serials: list[str] | None = None,
     skip_dedup: bool = False,
-    steps: list[tuple[str, tuple, tuple]] | None = None,
+    documents: dict[str, list[str]] | None = None,
+    uncommitted: dict[str, tuple | None] | None = None,
+    check_rendered: Callable[[list[dict]], list[dict]] | None = None,
 ) -> dict[str, int]:
-    """Import the cached revisions. Add each committed revision to ``steps``.
+    """Import the cached revisions. ``documents`` is the result of ``_current_paths_by_identity``, if the caller has it.
 
-    A step is the identity, the version that was published before, and the committed version.
+    ``uncommitted`` has the paths of the documents that a killed import left without a commit, and their versions in HEAD.
     """
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     if commit:
@@ -132,15 +134,21 @@ def import_from_cache(
     with TemporaryDirectory(prefix=".ordinance-import-", dir=repo_dir.parent) as directory:
         details = iter_cached_entries(limit, serials)
         candidates = _select_candidates(Path(directory), details, serials is not None, counters)
-        documents = _current_paths_by_identity(repo_dir) if candidates else {}
+        if not candidates:
+            documents = {}
+        elif documents is None:
+            documents = _current_paths_by_identity(repo_dir)
         # An import without a commit only reserves the paths. It can render revisions that are older than the documents.
         latest_paths = {identity: paths[0] for identity, paths in documents.items()} if commit else {}
         older = {identity: paths[1:] for identity, paths in documents.items() if paths[1:]} if commit else {}
         guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit and bool(candidates), older=older)
         reset_path_registry(guard.lost_owners() | {path: identity for identity, paths in documents.items() for path in paths})
         entries = _render_candidates(candidates, counters)
+        if check_rendered is not None:
+            entries = check_rendered(entries)
         if entries:
-            _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup, steps=steps)
+            _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup,
+                     uncommitted=uncommitted or {})
     return counters
 
 
@@ -228,20 +236,10 @@ def _render_candidates(candidates: dict[str, dict], counters: dict[str, int]) ->
 
 def _publish(
     repo_dir: Path, entries: list[dict], latest_paths: dict[str, str], counters: dict[str, int], guard: RevisionGuard,
-    *, commit: bool, skip_dedup: bool, steps: list[tuple[str, tuple, tuple]] | None = None,
+    *, commit: bool, skip_dedup: bool, uncommitted: dict[str, tuple | None],
 ) -> None:
     index = SerialIndex() if commit and not skip_dedup else None
     committed_serials, published_versions = committed_metadata(repo_dir, index=index) if commit else (set(), {})
-    committed_versions: dict[str, tuple] = {}
-
-    def count_commit(entry: dict, published: tuple) -> None:
-        counters["committed"] += 1
-        if steps is not None:
-            identity, version = entry["identity"], _sort_key(entry)[:2]
-            # After a repeal in this run, ``published`` is again the version from before the run.
-            steps.append((identity, committed_versions.get(identity, published), version))
-            committed_versions[identity] = version
-
     for entry in sorted(entries, key=_sort_key):
         if not skip_dedup and entry["serial"] in committed_serials:
             counters["skipped"] += 1
@@ -255,7 +253,9 @@ def _publish(
             rel_path = entry["rel_path"]
             previous_path = latest_paths.get(entry["identity"])
             published = published_versions.get(entry["identity"])
-            if commit and previous_path:
+            if previous_path in uncommitted:
+                published = uncommitted[previous_path] or published
+            elif commit and previous_path:
                 current = _frontmatter_from_markdown(repo_dir / previous_path)
                 published = _document_key(current)[1]
             published = max(published or (), guard.newest_lost(entry["identity"]))
@@ -281,7 +281,7 @@ def _publish(
                             index=index,
                             preserve_message=bool(source),
                         ):
-                            count_commit(entry, published)
+                            counters["committed"] += 1
                     continue
 
                 target = repo_dir / rel_path
@@ -301,7 +301,7 @@ def _publish(
                         index=index,
                         stale_paths=stale_paths,
                     ):
-                        count_commit(entry, published)
+                        counters["committed"] += 1
         except Exception:
             logger.exception("Failed importing ordinance ID=%s", entry["ordinance_id"])
             counters["errors"] += 1

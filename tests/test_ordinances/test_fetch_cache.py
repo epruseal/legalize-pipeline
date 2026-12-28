@@ -17,7 +17,7 @@ def rows(count, start=1):
 def test_fetch_all_current_pages_until_total(monkeypatch):
     calls = []
 
-    def fake_search_ordinances(page, display, org, sborg, date_range, nw):
+    def fake_search_ordinances(page, display, org, sborg, date_range, nw, **kwargs):
         calls.append((page, display, org, sborg, date_range, nw))
         return {"totalCnt": 101, "ordinances": rows(100) if page == 1 else rows(1, 101)}
 
@@ -31,7 +31,7 @@ def test_fetch_all_current_pages_until_total(monkeypatch):
 def test_fetch_all_current_can_request_history(monkeypatch):
     calls = []
 
-    def fake_search_ordinances(page, display, org, sborg, date_range, nw):
+    def fake_search_ordinances(page, display, org, sborg, date_range, nw, **kwargs):
         calls.append(nw)
         return {"totalCnt": 1, "ordinances": rows(1)}
 
@@ -45,7 +45,7 @@ def test_fetch_all_current_can_request_history(monkeypatch):
 def test_fetch_all_current_can_parallelize_full_history_pages(monkeypatch):
     calls = []
 
-    def fake_search_ordinances(page, display, org, sborg, date_range, nw):
+    def fake_search_ordinances(page, display, org, sborg, date_range, nw, **kwargs):
         calls.append(page)
         return {"totalCnt": 1001, "ordinances": rows(1 if page == 3 else 500, page * 500 - 499)}
 
@@ -59,7 +59,7 @@ def test_fetch_all_current_can_parallelize_full_history_pages(monkeypatch):
 def test_fetch_all_current_ignores_stale_page_checkpoint(monkeypatch):
     calls = []
 
-    def fake_search_ordinances(page, display, org, sborg, date_range, nw):
+    def fake_search_ordinances(page, display, org, sborg, date_range, nw, **kwargs):
         calls.append(page)
         return {"totalCnt": 1, "ordinances": rows(1, 7)}
 
@@ -72,7 +72,7 @@ def test_fetch_all_current_ignores_stale_page_checkpoint(monkeypatch):
 
 
 def test_fetch_all_current_filters_date_range(monkeypatch):
-    def fake_search_ordinances(page, display, org, sborg, date_range, nw):
+    def fake_search_ordinances(page, display, org, sborg, date_range, nw, **kwargs):
         return {
             "totalCnt": 2,
             "ordinances": [
@@ -92,7 +92,7 @@ def test_fetch_all_current_filters_date_range(monkeypatch):
 def test_fetch_history_for_entries_filters_same_identity(monkeypatch):
     calls = []
 
-    def fake_search_ordinances(query, page, display, nw):
+    def fake_search_ordinances(query, page, display, nw, **kwargs):
         calls.append((query, page, nw))
         return {
             "totalCnt": 2,
@@ -127,7 +127,7 @@ def test_fetch_history_for_entries_filters_same_identity(monkeypatch):
 def test_fetch_history_for_entries_removes_smart_quotes_from_search_query(monkeypatch):
     calls = []
 
-    def fake_search_ordinances(query, page, display, nw):
+    def fake_search_ordinances(query, page, display, nw, **kwargs):
         calls.append(query)
         return {
             "totalCnt": 1,

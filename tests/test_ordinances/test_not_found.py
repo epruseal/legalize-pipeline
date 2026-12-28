@@ -228,7 +228,7 @@ def test_404_of_a_revision_with_an_original_holds_only_that_ordinance(site, hold
     assert serials() == ["40", "20"]
 
 
-def test_held_revision_stays_when_another_failure_stops_the_publication(site, period):
+def test_held_revision_stays_when_another_failure_stops_the_publication(site, period, caplog):
     source, serials = site
     source.add("20", "A", "가 조례", "20261001")
     source.add("30", "A", "가 조례", "20261011")
@@ -239,8 +239,10 @@ def test_held_revision_stays_when_another_failure_stops_the_publication(site, pe
     assert serials() == [] and held() == ["20", "30"]
     source.status.clear()
     source.lost.add("20")  # The history list is incomplete, so #212 holds the ordinance.
-    with pytest.raises(SystemExit, match="list_errors=1, held=0"):
+    with pytest.raises(SystemExit) as stop:
         update.main()
+    assert stop.value.code == 3
+    assert "list_errors=2, held=0" in caplog.text
     assert serials() == ["40"] and held() == ["20", "30"]
     source.lost.clear()
     period("20261101~20261111")
@@ -619,7 +621,7 @@ def test_held_revision_stays_when_the_fetch_stops_with_an_exception(site, period
     source.status.clear()
     period("20261101~20261111")
     update.main()
-    assert serials() == ["20"]
+    assert serials() == ["20", "40"] and held() == ["20"]
 
 
 def test_filtered_run_takes_only_its_own_held_revisions(site, hold, period, monkeypatch):

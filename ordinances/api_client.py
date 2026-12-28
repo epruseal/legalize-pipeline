@@ -143,6 +143,7 @@ def search_ordinances(
     ordinance_type: str = "",
     date_range: str = "",
     nw: str = "1",
+    on_request_attempt: Callable[[], None] | None = None,
 ) -> dict:
     """Search ordinance metadata via lawSearch.do target=ordin."""
     params = {
@@ -164,7 +165,8 @@ def search_ordinances(
         params["ancYd"] = date_range
 
     for attempt in range(MAX_RETRIES + 1):
-        resp = _request(f"{LAW_API_BASE}/lawSearch.do", params)
+        options = {"on_attempt": on_request_attempt} if on_request_attempt else {}
+        resp = _request(f"{LAW_API_BASE}/lawSearch.do", params, **options)
         try:
             root, raw_xml = parse_xml(resp.content, context=f"ordin search page {page}")
             break

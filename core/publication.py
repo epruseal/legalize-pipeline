@@ -1,5 +1,6 @@
 """Read document publications and repeal evidence from the current ancestry."""
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 import os
@@ -169,6 +170,27 @@ def read_blob(repo: Path, oid: bytes) -> bytes:
                                        stderr=subprocess.PIPE, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
     except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError) as exc:
         raise PublicationReadError("Cannot read original publication blob") from exc
+
+
+def read_head_documents(repo: Path, paths: list[str]) -> Iterator[tuple[str, bytes | None]]:
+    """Give each path with its content in HEAD, or with None if HEAD does not have it."""
+    for start in range(0, len(paths), 500):  # The output of one process stays in memory.
+        batch = paths[start:start + 500]
+        try:
+            result = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"], capture_output=True, check=True,
+                                    input=b"".join(b"HEAD:%b\n" % os.fsencode(path) for path in batch))
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise PublicationReadError("Cannot read the documents of HEAD") from exc
+        output, position = result.stdout, 0
+        for path in batch:
+            end = output.index(b"\n", position)
+            header, position = output[position:end], end + 1
+            if header == b"HEAD:%b missing" % os.fsencode(path):
+                yield path, None
+                continue
+            size = int(header.rsplit(b" ", 1)[1])
+            yield path, output[position:position + size]
+            position += size + 1
 
 
 def _read_fields(repo: str, commits: dict, fields: dict) -> None:

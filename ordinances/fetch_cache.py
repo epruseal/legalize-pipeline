@@ -4,7 +4,7 @@ import argparse
 import logging
 import math
 import threading
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 class _QuotaBatch:
-    """Persist actual detail request attempts in bounded, interruption-safe batches."""
+    """Persist actual request attempts in bounded, interruption-safe batches."""
 
     def __init__(self, flush_every: int = 100):
         self._flush_every = flush_every
@@ -87,8 +87,11 @@ def fetch_all_current(
     list_workers: int = 1,
     check_quota: bool = False,
     require_complete: bool = False,
+    keep: Callable[[dict], bool] | None = None,
 ) -> tuple[list[dict], bool]:
     """Fetch ordinance list pages and filter selected types client-side. Tell if the list is complete.
+
+    ``keep`` selects the rows to return. The full history does not fit in the memory of the server.
 
     The law.go.kr ordinance ``knd`` parameter has shown inconsistent behavior
     during probes. Fetching unfiltered pages once and classifying by
@@ -99,6 +102,8 @@ def fetch_all_current(
     count = ListCount("자치법규일련번호")
     wanted = set(ordinance_types or API_TYPES)
 
+    quota = _QuotaBatch()
+
     def fetch_page(page: int) -> dict:
         return search_ordinances(
             page=page,
@@ -107,6 +112,7 @@ def fetch_all_current(
             sborg=sborg,
             date_range=date_range,
             nw="2" if history else "1",
+            on_request_attempt=quota.record_attempt,
         )
 
     def append_page(result: dict, page: int) -> None:
@@ -120,6 +126,7 @@ def fetch_all_current(
             entry
             for entry in result["ordinances"]
             if entry.get("자치법규종류", "") in wanted and _within_date_range(entry, "공포일자", date_range)
+            and (keep is None or keep(entry))
         )
         logger.info(
             "ordin types=%s org=%s sborg=%s page=%s: %s/%s",
@@ -139,35 +146,38 @@ def fetch_all_current(
                 raise RuntimeError(f"Incomplete ordinance inventory: {count}")
         return entries, complete
 
-    first = fetch_page(1)
-    record_requests(1, corpus="ordinances")
-    total = first["totalCnt"]
-    append_page(first, 1)
-    if max_entries is not None and len(entries) >= max_entries:
-        return entries[:max_entries], True
-
-    total_pages = math.ceil(total / display)
-    if total_pages <= 1:
-        return finish()
-
-    if check_quota:
-        ensure_headroom(expected_requests=total_pages - 1, corpus="ordinances")
-
-    if list_workers > 1 and max_entries is None:
-        pages = range(2, total_pages + 1)
-        with ThreadPoolExecutor(max_workers=list_workers) as pool:
-            for page, result in zip(pages, pool.map(fetch_page, pages), strict=True):
-                append_page(result, page)
-        record_requests(total_pages - 1, corpus="ordinances")
-        return finish()
-
-    for page in range(2, total_pages + 1):
-        result = fetch_page(page)
-        record_requests(1, corpus="ordinances")
-        append_page(result, page)
+    try:
+        first = fetch_page(1)
+        total = first["totalCnt"]
+        append_page(first, 1)
         if max_entries is not None and len(entries) >= max_entries:
             return entries[:max_entries], True
-    return finish()
+
+        total_pages = math.ceil(total / display)
+        if total_pages <= 1:
+            return finish()
+
+        if check_quota:
+            ensure_headroom(expected_requests=total_pages - 1, corpus="ordinances")
+
+        if list_workers > 1 and max_entries is None:
+            pages = range(2, total_pages + 1)
+            with ThreadPoolExecutor(max_workers=list_workers) as pool:
+                # Request a few pages at a time, so the received pages do not fill the memory behind a slow one.
+                for first_page in range(0, len(pages), 4 * list_workers):
+                    batch = pages[first_page:first_page + 4 * list_workers]
+                    for page, result in zip(batch, pool.map(fetch_page, batch), strict=True):
+                        append_page(result, page)
+            return finish()
+
+        for page in range(2, total_pages + 1):
+            result = fetch_page(page)
+            append_page(result, page)
+            if max_entries is not None and len(entries) >= max_entries:
+                return entries[:max_entries], True
+        return finish()
+    finally:
+        quota.flush()
 
 
 def fetch_history_for_entries(
@@ -203,8 +213,12 @@ def fetch_history_for_entries(
         page = 1
         count = ListCount("자치법규일련번호")
         while True:
-            result = search_ordinances(query=search_query, page=page, display=display, nw="2")
-            record_requests(1, corpus="ordinances")
+            quota = _QuotaBatch()
+            try:
+                result = search_ordinances(query=search_query, page=page, display=display, nw="2",
+                                           on_request_attempt=quota.record_attempt)
+            finally:
+                quota.flush()
             for candidate in result["ordinances"]:
                 serial = str(candidate.get("자치법규일련번호", ""))
                 if (
