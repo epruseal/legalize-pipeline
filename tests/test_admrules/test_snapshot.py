@@ -466,6 +466,34 @@ def test_missing_id_is_excluded_only_when_live_detail_has_a_supported_reassignme
     assert cache.get_detail("2") == live
 
 
+@pytest.mark.parametrize("returned", [False, True])
+def test_the_record_of_a_move_ends_when_the_detail_returns_to_the_old_id(tmp_path, monkeypatch, returned):
+    from types import SimpleNamespace
+
+    from admrules import api_client
+
+    def under_456(serial, **kwargs):
+        return detail(serial, **kwargs).replace(b">123<", b">456<")
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    old, listed = source_row("3", 행정규칙ID="456", 발령일자="20200101", 현행연혁구분="연혁"), [source_row("1")]
+    live = {"2": detail("2", status="N"), "3": under_456("3", issue="20200101")}
+    cache.put_detail("1", detail("1"))
+    cache.put_detail("2", under_456("2"))
+    cache.put_detail("3", live["3"])
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=live[params["ID"]]))
+    snapshot.write_current_snapshot([*listed, source_row("2", 행정규칙ID="456")], history_entries=[old])
+    record = {"id": "456", "serial": "2", "reason": "live_detail_identity_reassigned", "live_id": "123"}
+    for _ in range(2):
+        selection = snapshot.write_current_snapshot(listed, history_entries=[old])
+        assert (selection["rules"], selection["excluded"]) == ({"123": "1"}, [record])
+    if returned:
+        live["2"] = under_456("2")
+        cache.put_detail("2", live["2"])
+        selection = snapshot.write_current_snapshot(listed, history_entries=[old])
+        assert (selection["rules"], selection["excluded"]) == ({"123": "1", "456": "2"}, [])
+
+
 @pytest.mark.parametrize("entrypoint", ["update", "import"])
 def test_archive_only_revision_does_not_skip_main_import(tmp_path, monkeypatch, entrypoint):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
