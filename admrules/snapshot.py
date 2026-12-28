@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from core.atomic_io import atomic_write_text
 
 from . import cache
-from .api_client import Hold, SourceChanged
+from .api_client import Hold, NoResultError, SourceChanged
 from .config import CONTENT_SOURCES
 from .converter import admrule_identity, format_date, is_repeal_revision, reset_path_registry
 
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 SNAPSHOT_NAME = "current_snapshot.json"
 # One page of the current list has 100 rows. The loss of one page must stop a daily update.
 ABSENT_RULE_LIMIT = 100
+REASSIGNED = "live_detail_identity_reassigned"  # The source moved the current revision of a rule to another ID.
 logger = logging.getLogger(__name__)
 
 
@@ -39,7 +40,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     without a live detail and their issue dates. It returns the rows that the history list has.
     """
     from .api_client import NoResultError, get_admrule_detail
-    from .import_admrules import _current_documents, metadata_from_raw
+    from .import_admrules import _current_documents, _document_key, metadata_from_raw
     from .source_run import active, checked_metadata, read_detail, read_metadata
 
     observed_on = datetime.now(ZoneInfo("Asia/Seoul")).date()
@@ -146,6 +147,13 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
 
     # A missing search row is not proof of repeal. Recheck candidate details.
     latest = {}
+
+    def version(entry: dict) -> tuple:
+        # An amendment that is not in force yet cannot end the revision before it.
+        effective = _source_date(entry, "시행일자")
+        in_force = _listed_repeal(entry) or effective is None or effective <= observed_on
+        return in_force, str(entry.get("발령일자", "")).replace("-", "").replace(".", ""), int(entry["행정규칙일련번호"])
+
     if history_entries is None:
         candidates = (read_metadata(serial) for serial in cache.list_cached_serials())
     else:
@@ -172,12 +180,34 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             consider_later(identity, entry)
             continue
         remember_issue_date(entry)
-        # An amendment that is not in force yet cannot end the revision before it.
-        effective = _source_date(entry, "시행일자")
-        in_force = _listed_repeal(entry) or effective is None or effective <= observed_on
-        key = (in_force, str(entry.get("발령일자", "")).replace("-", "").replace(".", ""), int(serial))
+        key = version(entry)
         if identity not in latest or key > latest[identity][0]:
             latest[identity] = (key, serial)
+    # Keep the record of a moved revision until its old ID is current again. An earlier revision under the old ID can
+    # still have the status Y, but it did not become current again (#239).
+    for record in (previous or {}).get("excluded", []):
+        identity, serial = record["id"], record["serial"]
+        if (record["reason"] != REASSIGNED or identity in seen or run and identity in run.held_ids
+                or (detail := read_detail(serial)) is None):
+            continue
+        _, document = documents.get(identity, (None, None))
+        if document and _document_key(document)[1] < _document_key(detail.metadata)[1]:
+            # The tree never had the moved revision under the old ID. The usual checks decide about the earlier document.
+            remember_issue_date(document)
+            latest.setdefault(identity, (version(document), str(document["행정규칙일련번호"])))
+            continue
+        moved = version(detail.metadata)
+        key, candidate = latest.get(identity, (None, None))
+        if (live_identity := admrule_identity(detail.metadata)) == identity:  # The source moved it back.
+            if key is None or moved > key:
+                remember_issue_date(detail.metadata)
+                latest[identity] = (moved, serial)
+        elif candidate != serial:  # Else, the lists show it under the old ID again. Its live detail decides.
+            excluded.append(record | {"live_id": live_identity})
+            if key and key[1:] < moved[1:]:
+                del latest[identity]
+                logger.warning("Admrule %s/%s does not become current: the source moved the later revision %s to ID %s",
+                               identity, candidate, serial, live_identity)
 
     # The current list can show an effective repeal together with the revision that it repeals.
     repeals = {}
@@ -255,7 +285,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             selected = rules.get(live_identity)
             status = metadata.get("현행여부")
             if selected and (status == "Y" and selected == serial or status == "N" and selected != serial):
-                excluded.append({"id": identity, "serial": serial, "reason": "live_detail_identity_reassigned",
+                excluded.append({"id": identity, "serial": serial, "reason": REASSIGNED,
                                  "live_id": live_identity})
                 continue
         if live_identity != identity or metadata["행정규칙일련번호"] != serial:
@@ -420,7 +450,7 @@ def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], s
 def _refresh_changed_details(rules: dict, repo: Path, documents: dict[str, tuple[str, dict]], required: set[str],
                              workers: int, checked: Set[str], changed_metadata: Set[str]) -> int:
     from .api_client import get_admrule_detail
-    from .source_run import CurrentDocuments
+    from .source_run import CurrentDocuments, active
     from .validate import _frontmatter_and_body
 
     changed = []
@@ -446,6 +476,13 @@ def _refresh_changed_details(rules: dict, repo: Path, documents: dict[str, tuple
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(copy_context().run, refresh, item) for item in changed]
         errors = [error for future in futures if (error := future.exception())]
+    if active.get() is not None:
+        # A new collection of a daily update can cover a failed request, and must find each missing revision (#272).
+        failures = [error for error in errors if not isinstance(error, SourceChanged)]
+        missing = {serial: dates for error in errors if isinstance(error, NoResultError) for serial, dates in error.serials.items()}
+        if missing and not failures:
+            raise NoResultError(f"no admrule detail for ID={','.join(sorted(missing))}", missing)
+        errors = failures or errors
     # A hold can cover the rule of a failed request. The failure must still stop the update.
     for error in sorted(errors, key=lambda error: isinstance(error, Hold)):
         raise error
