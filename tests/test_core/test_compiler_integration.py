@@ -43,7 +43,7 @@ def rule_xml(serial='123', date='20240504', body='제1조 목적'):
             f'<발령번호>제1호</발령번호><발령일자>{date}</발령일자><시행일자>20240505</시행일자>'
             f'<제개정구분명>제정</제개정구분명><현행연혁구분>현행</현행연혁구분><조문내용>{body}</조문내용>'
             '<별표><별표단위><별표번호>0001</별표번호><별표구분>별표</별표구분><별표제목>시험표</별표제목>'
-            '<별표서식파일링크>https://www.law.go.kr/LSW/flDownload.do?flSeq=1001</별표서식파일링크></별표단위></별표></AdmRulService>').encode()
+            '<별표서식파일링크>https://www.law.go.kr/LSW/flDownload.do?flSeq=1001</별표서식파일링크></별표단위></별표><부칙><부칙공포일자>20240504</부칙공포일자><부칙공포번호>1</부칙공포번호><부칙내용><![CDATA[부칙 <제1호>\n이 지침은 발령한 날부터 시행한다.]]></부칙내용></부칙></AdmRulService>').encode()
 
 
 @pytest.fixture
@@ -181,6 +181,7 @@ def test_real_admin_current_selection_transition(environment, monkeypatch, mode,
     with context:
         path = '행정안전부/_본부/고시/시험 지침/본문.md'
         assert git(repo, 'show', 'HEAD:' + path) == xml_to_markdown(rule_xml()).encode()
+        assert '\n\n## 부칙\n\n부칙 <제1호>\n이 지침은 발령한 날부터 시행한다.\n'.encode() in git(repo, 'show', 'HEAD:' + path)
         before = int(git(repo, 'rev-list', '--count', 'HEAD'))
         filter_head = git(repo, 'rev-parse', 'HEAD')
         filter_body = git(repo, 'show', 'HEAD:' + path)
