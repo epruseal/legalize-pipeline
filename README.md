@@ -213,7 +213,7 @@ python -m laws.import_laws --from-cache --attachments
 
 - ID는 각 코퍼스의 캐시 키를 그대로 씁니다. 법령은 `detail/{MST}.xml`의 MST, 행정규칙은 `admrule/`과 `admrule/retired/`의 일련번호, 자치법규는 `123`과 `history/456` 형식입니다. `--limit N`은 문자열 정렬 순서로 앞 N개를 고릅니다.
 - 순서는 `fetch`, `convert`, 빌드입니다. 빌드는 그 시점의 캐시 상태로 판을 렌더링합니다.
-- `--attachments`는 `laws.import_laws`, `laws.rebuild`, `laws.update`, `admrules.import_admrules`(`admrules.rebuild`), `admrules.update`, `admrules.fetch_cache`(`--published-repo` 비교), `ordinances.import_ordinances`(`ordinances.rebuild`), `ordinances.update`에 있습니다.
+- `--attachments`는 `laws.import_laws`, `laws.rebuild`, `laws.update`, `admrules.import_admrules`(`admrules.rebuild`), `admrules.update`, `admrules.fetch_cache`(`--published-repo` 비교), `ordinances.import_ordinances`(`ordinances.rebuild`), `ordinances.update`, `ordinances.restore`에 있습니다.
 - 옵션을 켜면 첨부파일 항목마다 `원문키`, `원문상태`(`링크오류`, `미수집`, `수집실패`, `수집됨`), `원문sha256`, `원문크기`, `원문형식`, `원문실패사유`, `변환상태`(`미변환`, `변환실패`, `변환됨`), `변환실패사유` 가운데 해당하는 키가 붙습니다. 변환됨 항목이 있으면 본문 끝에 `## 첨부` 절과 항목별 `### {제목}` 절을 덧붙입니다.
 - 첨부 캐시 기록이 손상됐거나 `converted.md`가 `convert.json`과 다르면 빌드는 `AttachmentCacheError`로 멈추고 0이 아닌 종료 코드로 끝납니다. 그 판은 실패 원장(`.failed_msts.json` 등)에 기록하거나 격리하지 않습니다.
   - 행정규칙과 자치법규는 모든 판을 렌더링한 뒤에 커밋하므로 아무것도 커밋하지 않고 멈춥니다.
