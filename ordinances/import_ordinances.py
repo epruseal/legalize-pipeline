@@ -20,6 +20,7 @@ from .converter import UnsupportedOrdinanceType, format_date, parse_ordinance_xm
 from .git_engine import SerialIndex, commit_ordinance, commit_ordinance_deletion, committed_metadata
 
 logger = logging.getLogger(__name__)
+REPEAL_AND_ENACT = "폐지제정"
 
 
 def build_commit_msg(metadata: dict) -> str:
@@ -79,6 +80,17 @@ def _document_key(fields: dict) -> tuple[str, tuple]:
 
 def _is_repeal_revision(metadata: dict) -> bool:
     return "폐지" in str(metadata.get("제개정구분", ""))
+
+
+def _is_repeal_detail(detail: dict) -> bool:
+    """A repeal-and-enact revision is a repeal only if one repeal sentence is its whole text (#275).
+
+    The compiler has the same rule (``repeal_sentence_only``). Change them together.
+    """
+    if detail["metadata"]["제개정구분"] != REPEAL_AND_ENACT:
+        return _is_repeal_revision(detail["metadata"])
+    text = "\n".join(article["조문내용"] for article in detail["articles"]).strip()
+    return "\n" not in text and "".join(text.split()).rstrip(".").endswith("폐지한다")
 
 
 def _frontmatter_from_markdown(path: Path) -> dict:
@@ -174,7 +186,7 @@ def _select_candidates(
                     )
             serial = str(detail["metadata"].get("자치법규일련번호") or cache_key)
             ordinance_id = str(detail["metadata"].get("자치법규ID") or cache_key)
-            repeal = _is_repeal_revision(detail["metadata"])
+            repeal = _is_repeal_detail(detail)
             source = source_fields_to_markdown(detail) if repeal and detail["source_errors"] else ""
             candidate = {
                 "cache_key": cache_key,

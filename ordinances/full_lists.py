@@ -70,16 +70,18 @@ def absent_ids(fetch: Callable, identities: Collection[str]) -> set[str] | None:
     return None if current is None else set(identities) - {entry["자치법규ID"] for entry in current}
 
 
-def ending_repeals(rows: list[dict], versions: dict[str, tuple]) -> dict[str, set[str]]:
+def ending_repeals(rows: list[dict], versions: dict[str, tuple], enactments: Collection[str]) -> dict[str, set[str]]:
     """Return the serials of the repeals that no other revision follows, for each ordinance. They remove its document.
 
     The rows are list rows or the metadata of details. Ignore an ordinance that has a newer publication.
+    ``enactments`` has the serials of the repeal-and-enact revisions with a new text. They are not repeals (#275).
     """
     groups: dict[str, list[tuple]] = {}
     for row in rows:
         identity, version = _document_key(row)
         kind = {"제개정구분": row.get("제개정구분명") or row.get("제개정구분", "")}
-        groups.setdefault(identity, []).append((version, _is_repeal_revision(kind), row.get("자치법규일련번호", "")))
+        serial = row.get("자치법규일련번호", "")
+        groups.setdefault(identity, []).append((version, _is_repeal_revision(kind) and serial not in enactments, serial))
     found = {}
     for identity, group in groups.items():
         group.sort()
