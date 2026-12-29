@@ -20,7 +20,7 @@ from .config import CONCURRENT_WORKERS, ORDINANCE_REPO
 from .converter import UnsupportedOrdinanceType, parse_ordinance_xml, require_storage_type
 from .fetch_cache import fetch_all_current, fetch_details, fetch_history_for_entries
 from .import_ordinances import (
-    REPEAL_AND_ENACT, _current_paths_by_identity, _document_key, _frontmatter_from_markdown, _is_repeal_detail, import_from_cache,
+    NO_DATE, REPEAL_AND_ENACT, _current_paths_by_identity, _document_key, _frontmatter_from_markdown, _is_repeal_detail, import_from_cache,
 )
 from .git_engine import committed_metadata as _committed_metadata
 
@@ -372,9 +372,16 @@ def _changed_repeals(rendered: list[dict], published: _Publication, allowed: dic
     return changed
 
 
-def _recheck_missing_repeals(rows: list[dict], workers: int) -> tuple[set[str], int, int, int]:
-    """Release only a held repeal with an explicit absence response. A detail contradicts the missing list row."""
+def _recheck_missing_repeals(
+    rows: list[dict], workers: int, published: _Publication,
+) -> tuple[set[str], set[str], int, int, int]:
+    """Get the details of the held repeals that are not in the history. Return the serials that still wait.
+
+    An explicit absence response releases a repeal. A detail contradicts the missing list row, so the repeal waits.
+    Also return the serials that are too old. They cannot be published, so nothing waits for them (#292).
+    """
     serials = set(_current_serials(rows))
+    versions = published.versions  # An error in a document must stop the run before the first request.
     failures = {}
     counter = fetch_details(rows, workers=workers, refresh_cached=True, holds=failures, held=serials)
     cached, fetched, errors = counter.snapshot()
@@ -382,10 +389,34 @@ def _recheck_missing_repeals(rows: list[dict], workers: int) -> tuple[set[str], 
               if serial not in failures and cache.get_detail(serial, historical=True) is None}
     if absent:
         cache.save_held_revisions([row for row in cache.load_held_revisions() if row["자치법규일련번호"] not in absent])
-    waiting = serials - absent
+    # An error is a failure of a reviewed revision. The cache can then have an old detail.
+    older = set() if errors else {row["자치법규일련번호"] for row in rows if row["자치법규일련번호"] not in absent
+                                  and _is_before_publication(row, failures.get(row["자치법규일련번호"]), versions)}
+    waiting = serials - absent - older
     if waiting:
         logger.error("Hold ordinances with unconfirmed historical repeals: MST=%s", _first(sorted(waiting)))
-    return waiting, cached, fetched, errors
+    return waiting, older, cached, fetched, errors
+
+
+def _is_before_publication(row: dict, failure: str | None, versions: dict[str, tuple]) -> bool:
+    """Tell whether the publication has a later date than a held revision after a new request for its detail.
+
+    The new detail decides. The recorded row decides only after a 404 without a detail in the cache, as in ``run``.
+    A date that is equal, missing or not valid is not proof.
+    """
+    raw = cache.get_detail(row["자치법규일련번호"], historical=True)
+    if raw is None and failure == "HTTP 404":
+        fields = row
+    elif raw is not None and failure is None:
+        try:
+            fields = parse_ordinance_xml(raw)["metadata"]
+        except (ElementTree.ParseError, ValueError):
+            return False
+    else:
+        return False
+    identity, (date, _) = _document_key(fields)
+    newest = versions.get(identity, (NO_DATE,))[0]
+    return identity == row["자치법규ID"] and NO_DATE not in (date, newest) and date < newest
 
 
 def _late_and_older(rows: list[dict], published: _Publication) -> set[str]:
@@ -509,13 +540,14 @@ def run(
                    if serial not in published.serials and entry["자치법규ID"] not in held]
         entries = entries + [entry for entry in pending if entry["자치법규일련번호"] not in selected]
     check_cached = check_fetched = check_errors = 0
-    waiting = set()
+    waiting, too_old = set(), set()
+    missing_repeals: list[dict] = []
     if commit:
         unlisted = held_before - in_history
         missing_repeals = [row for row in entries if row.get("자치법규일련번호") in unlisted
                            and "폐지" in (row.get("제개정구분명") or "폐지")]  # A row without the kind can be a repeal.
         if missing_repeals:
-            waiting, check_cached, check_fetched, check_errors = _recheck_missing_repeals(missing_repeals, workers)
+            waiting, too_old, check_cached, check_fetched, check_errors = _recheck_missing_repeals(missing_repeals, workers, published)
             blocked = {row["자치법규ID"] for row in missing_repeals if row["자치법규일련번호"] in waiting}
             checked = set(_current_serials(missing_repeals))
             entries = [row for row in entries if row.get("자치법규일련번호") not in checked and row["자치법규ID"] not in blocked]
@@ -631,7 +663,8 @@ def run(
     older |= refused
     behind = set(import_stats.pop("waiting", ()))  # They are newer than a failed revision (#262).
     withheld |= behind
-    for entry in fetch_entries:
+    older |= too_old
+    for entry in fetch_entries + [row for row in missing_repeals if row["자치법규일련번호"] in too_old]:
         if entry.get("자치법규일련번호") in older:
             logger.warning("Drop ordinance ID=%s MST=%s: a newer revision is published. Only a rebuild can add this revision.",
                            entry["자치법규ID"], entry["자치법규일련번호"])

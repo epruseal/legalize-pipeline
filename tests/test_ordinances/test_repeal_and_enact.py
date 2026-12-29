@@ -440,3 +440,116 @@ def test_held_repeal_without_a_kind_in_the_current_list_is_checked(no_history, k
         patch.setattr(fetch_cache, "search_ordinances", without_kind)
         assert again(held=1) == [] and documents() == ["가 조례"]
         assert source.requests == ["20"]
+
+
+# A held repeal that is older than the publication (#292)
+
+
+@pytest.fixture
+def published(late, way):  # noqa: F811
+    """Publish revision 30 of A, and hold the older revision 20. The publication refuses it, so revision 40 must not wait."""
+    source, run = late
+    start, options, stats = way
+    source.add("30", "A", "가 조례", "20261005")
+    assert run() == ["30"]
+
+    def hold(day="20261002", kind="폐지", text_day=None, listed=False):
+        older_row(source, 0, "20", day, 제개정구분명=kind)
+        cache.save_held_revisions([dict(source.rows[0])])
+        if not listed:
+            source.unlisted.add("20")
+        source.status["20"] = detail("20", "가 조례", text_day or day, kind, one(ARTICLE))
+        source.add("40", "A", "가 조례", "20261010")
+        start()
+
+    def again(*serials, **expected):
+        code = 3 if expected or stats else 0
+        assert run(*options, code=code, **expected, **stats) == list(serials)
+        return source.requests.count("20")
+    return source, hold, again, not options
+
+
+@pytest.mark.parametrize("fault", [None, 404])
+@pytest.mark.parametrize("day", ["20260820", "20261002"])
+@pytest.mark.parametrize("kind", [KIND, "폐지"])
+def test_older_held_repeal_does_not_hold_the_ordinance(published, caplog, kind, day, fault):
+    source, hold, again, full = published
+    hold(day, kind)
+    source.status["20"] = fault or source.status["20"]
+    assert again("40", dropped=1) == 1
+    assert "Drop ordinance ID=A MST=20: a newer revision is published" in caplog.text
+    assert held() == ([] if full else ["20"])  # A filtered run keeps the record.
+    assert again(**({} if full else {"dropped": 1})) == (0 if full else 1)
+    assert documents() == ["가 조례"]
+
+
+def test_older_held_repeal_that_is_in_the_full_list_does_not_hold_the_ordinance(published, request):
+    """The comparison omits the row, because it is older than the publication and is from before the search period."""
+    source, hold, again, _ = published
+    hold("20260820", listed=True)
+    if request.node.callspec.params["way"] == "no-full-list":
+        again(late_limited=1)  # The fallback holds each ordinance with an early revision.
+    else:
+        again("40", dropped=1)
+
+
+@pytest.mark.parametrize("day, text_day, fault", [
+    ("20261002", "20261006", None),  # The source corrected the date. The revision is now newer than the publication.
+    ("20261002", "20261005", None), ("20261002", "20260230", None), ("20261002", "", None),
+    ("20261005", None, 404), ("20261006", None, 404), ("20260230", None, 404), ("", None, 404),
+    ("20261002", None, 500),
+], ids=["newer", "same-day", "invalid", "none", "same-day-404", "newer-404", "invalid-404", "none-404", "500"])
+def test_held_repeal_that_can_be_newer_still_waits(published, day, text_day, fault):
+    source, hold, again, _ = published
+    hold(day)
+    if text_day is not None:
+        source.status["20"] = detail("20", "가 조례", text_day, "폐지", one(ARTICLE))
+    source.status["20"] = fault or source.status["20"]
+    for _ in range(2):
+        again(held=1)
+        assert held() == ["20"]
+
+
+@pytest.mark.parametrize("fault", [404, 500, ABSENT])
+def test_old_detail_in_the_cache_does_not_drop_a_held_repeal(published, fault):
+    """The new request failed, so nothing shows the present date."""
+    source, hold, again, _ = published
+    hold()
+    cache.put_detail("20", source.status["20"].encode(), historical=True)
+    source.status["20"] = fault
+    again(held=1)
+    assert held() == ["20"]
+
+
+@pytest.mark.parametrize("change", [("<자치법규ID>A<", "<자치법규ID>C<"), ("<공포번호>", "<공포번호")], ids=["other-ordinance", "damaged"])
+def test_unusable_detail_does_not_drop_a_held_repeal(published, change):
+    source, hold, again, _ = published
+    hold()
+    text = source.status["20"].replace(*change)
+    assert text != source.status["20"]
+    source.status["20"] = text
+    again(held=1)
+    assert held() == ["20"]
+
+
+def test_other_held_repeal_still_holds_the_ordinance(published):
+    source, hold, again, full = published
+    hold()
+    older_row(source, 1, "35", "20261006", 제개정구분명="폐지")
+    source.unlisted.add("35")
+    source.status["35"] = detail("35", "가 조례", "20261006", "폐지", one(ARTICLE))
+    cache.save_held_revisions([*cache.load_held_revisions(), dict(source.rows[1])])
+    again(held=1, dropped=1)
+    assert held() == (["35"] if full else ["20", "35"])
+
+
+def test_failure_of_a_reviewed_revision_drops_nothing(published, monkeypatch):
+    """The failure stops the publication, and the detail in the cache is old."""
+    source, hold, _, _ = published
+    hold()
+    cache.put_detail("20", source.status["20"].encode(), historical=True)
+    source.status["20"] = 500
+    monkeypatch.setattr(update.deferred_revisions, "load_entries", lambda: {"20": dict(source.rows[0])})
+    with pytest.raises(SystemExit):
+        update.main()
+    assert held() == ["20"]
