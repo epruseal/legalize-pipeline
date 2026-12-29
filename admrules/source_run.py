@@ -16,7 +16,7 @@ import yaml
 
 from core import attachments as files
 from core import quota_budget as budget
-from core.atomic_io import atomic_write_bytes
+from core.atomic_io import atomic_write_bytes, atomic_write_text
 from core.attachments import effective_rendering
 from core.publication import document_fields, revision_evidence
 
@@ -26,7 +26,7 @@ from .config import CONTENT_SOURCES, VALID_ADMRULE_TYPES
 from .converter import admrule_identity, get_admrule_path, has_current_content, is_repeal_revision, xml_to_markdown
 from .detail_xml import parse_detail
 from .publication import CheckoutIncomplete, identity as branch_identity
-from .snapshot import RebuildRequired, _repeal_facts
+from .snapshot import SNAPSHOT_NAME, RebuildRequired, _repeal_facts
 
 active: ContextVar['SourceRun | None'] = ContextVar('admrule_update', default=None)
 # False only while a full fetch skips the daily limit at the request of the caller.
@@ -408,6 +408,30 @@ class SourceRun:
             serial: issued for serial, issued in old['unpublished'].items() if serial not in self.held_serials | self.withdrawn})]
         return held, released
 
+    def keep_released(self, selection: dict, published, candidate: Path, deferred: set[str]) -> None:
+        """Keep the last records of the released revisions that this run publishes for the first time (#278).
+
+        The last update can have stopped before its commits, and this one can stop there too. The other revisions need
+        no record. HEAD, the recovery ledger or a new hold has them, history has their issue, or the source withdrew
+        them. Use this after verify_candidate(), which has the same arguments and finds a lost revision.
+        """
+        from core.publication import publication_state
+
+        if not (last := self._last_snapshot().get('released')):
+            return
+        new = revision_evidence(publication_state(candidate)).keys() - published - deferred - self.reregistered.keys()
+        kept = [old | {'unpublished': rest} for old in last if (rest := {
+            serial: issued for serial, issued in old['unpublished'].items() if serial in new})]
+        if kept:
+            selection['released'] = kept + selection.get('released', [])
+            atomic_write_text(self.snapshot, json.dumps(selection, ensure_ascii=False, indent=2) + '\n')
+
+    @staticmethod
+    def _last_snapshot() -> dict:
+        """Return the snapshot of the last update. load_current_snapshot() gives the snapshot of this run."""
+        path = cache.CACHE_DIR / SNAPSHOT_NAME  # The publication replaces it.
+        return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+
     def published_documents(self, repo: Path) -> dict[str, tuple[str, bytes, str]]:
         """Return the path, the blob ID and the serial of each document, by rule ID."""
         from core.publication import publication_state
@@ -428,8 +452,7 @@ class SourceRun:
         from core.publication import publication_state
         from .import_admrules import metadata_from_raw
 
-        record = cache.CACHE_DIR / 'current_snapshot.json'  # Until the publication, this is the last one.
-        last = json.loads(record.read_text(encoding='utf-8')) if record.exists() else {}
+        last = self._last_snapshot()
         waiting = {serial for item in [*last.get('held', []), *last.get('released', [])] for serial in item['unpublished']}
         if not self.holds and not waiting:
             return
@@ -624,7 +647,6 @@ class SourceRun:
                 backups[target] = backup
                 cache.put_detail(serial, self.read(serial))
             if self.snapshot is not None:
-                from .snapshot import SNAPSHOT_NAME
                 target = cache.CACHE_DIR / SNAPSHOT_NAME
                 backup = self.directory / 'snapshot.previous'
                 if target.exists():
