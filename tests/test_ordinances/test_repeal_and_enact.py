@@ -1,0 +1,278 @@
+"""Publish a repeal-and-enact revision (폐지제정) with a new text as an enactment (#275). The source is fake."""
+
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+from ordinances import cache, fetch_cache, full_lists, import_ordinances, update
+from ordinances.converter import SOURCE_WARNING, parse_ordinance_xml
+from tests.test_ordinances.test_full_lists import documents, late, older_row  # noqa: F401
+from tests.test_ordinances.test_incomplete_lists import world  # noqa: F401
+from tests.test_ordinances.test_not_found import ABSENT, held, period, repository, site  # noqa: F401
+
+KIND = "폐지제정"
+ARTICLE = "제1조(목적) 새 조례다."
+SENTENCE = "시험 조례를 폐지한다."
+
+
+def one(text):
+    return f"<조><조내용>{text}</조내용></조>"
+
+
+def detail(serial, name, day, kind, articles, identity="A"):
+    return (
+        f"<LawService><자치법규기본정보><자치법규ID>{identity}</자치법규ID><자치법규일련번호>{serial}</자치법규일련번호>"
+        f"<자치법규명>{name}</자치법규명><자치법규종류>C0001</자치법규종류><지자체기관명>서울특별시</지자체기관명>"
+        f"<공포일자>{day}</공포일자><공포번호>{serial}</공포번호><제개정정보>{kind}</제개정정보></자치법규기본정보>"
+        f"<조문>{articles}</조문><부칙><부칙내용>이 조례는 공포한 날부터 시행한다.</부칙내용></부칙></LawService>"
+    )
+
+
+# The compiler has the same cases (a_repeal_and_enact_revision_is_a_repeal_only_with_one_repeal_sentence).
+REPEAL_CASES = [
+    (KIND, one(SENTENCE), True),
+    (KIND, one("<![CDATA[\n시험 조례는 폐지한다\n]]>"), True),
+    (KIND, one("시험 조례를 폐지 한다 ."), True),
+    (KIND, one("시험 조례를 <![CDATA[폐지한다.]]>"), True),
+    (KIND, one("가&amp;나 조례를 폐지한다."), True),
+    (KIND, one("") + one(SENTENCE), True),
+    (KIND, one(ARTICLE), False),
+    (KIND, one(ARTICLE) + one(SENTENCE), False),
+    (KIND, one(SENTENCE) * 2, False),
+    (KIND, one(f"{ARTICLE}\n{SENTENCE}"), False),
+    (KIND, one("시험 조례를 폐지한다. 새 조례를 둔다."), False),
+    (KIND, one("새 조례를 둔다. 시험 조례를 폐지한다."), True),  # The rule reads only the end of the line.
+    (KIND, "", False),
+    ("폐지", one(ARTICLE), True),
+    ("타법폐지", one(ARTICLE), True),
+    ("제정", one(SENTENCE), False),
+]
+
+
+@pytest.mark.parametrize("kind, articles, repeal", REPEAL_CASES)
+def test_only_one_repeal_sentence_is_a_repeal(kind, articles, repeal):
+    parsed = parse_ordinance_xml(detail("2", "시험 조례", "20240201", kind, articles))
+    assert import_ordinances._is_repeal_detail(parsed) is repeal
+
+
+def numbered(text):
+    return f"<조><조문번호>000100</조문번호><조문여부>Y</조문여부><조내용>{text}</조내용></조>"
+
+
+@pytest.mark.parametrize("articles, enacted, error", [
+    (numbered(ARTICLE), True, False), (numbered(ARTICLE) * 2, True, True),
+    (numbered(SENTENCE), False, False), (numbered("제1조제1조 시험 조례를 폐지한다."), False, True),
+])
+def test_import_replaces_the_text_or_removes_it(tmp_path, monkeypatch, articles, enacted, error):
+    """A source error stays in the document of an enactment, and in the commit of a repeal."""
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(cache, "HISTORY_DIR", tmp_path / "cache/history")
+    cache.put_detail("1", detail("1", "옛 조례", "20240101", "제정", one("제1조(목적) 옛 조례다.")).encode(), historical=True)
+    cache.put_detail("2", detail("2", "새 조례", "20240201", KIND, articles).encode(), historical=True)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    for key, value in [("user.name", "Test"), ("user.email", "test@example.invalid")]:
+        subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+    stats = import_ordinances.import_from_cache(repo, commit=True)
+    assert stats["errors"] == 0 and stats["committed"] == 2
+    texts = {path.parent.name: path.read_text() for path in repo.rglob("본문.md")}
+    assert list(texts) == (["새 조례"] if enacted else [])
+    message = subprocess.check_output(["git", "-C", str(repo), "log", "-1", "--format=%B"], text=True)
+    assert (SOURCE_WARNING in message) is (error and not enacted)
+    if enacted:
+        assert "새 조례다." in texts["새 조례"] and (SOURCE_WARNING in texts["새 조례"]) is error
+
+
+# The update
+
+
+def add(source, serial, day, articles=one(ARTICLE), name="가 조례", identity="A"):
+    source.add(serial, identity, name, day, KIND)
+    source.status[serial] = detail(serial, name, day, KIND, articles, identity)
+
+
+@pytest.mark.parametrize("day", ["20260920", "20261010"])
+@pytest.mark.parametrize("limit", ["0", "300"])
+def test_new_text_is_published_and_is_not_a_repeal_for_the_limit(late, day, limit):  # noqa: F811
+    source, run = late
+    source.remaining.add("A")
+    add(source, "20", day, name="새 조례")
+    assert run("--max-repeals", limit) == ["20"]
+    assert documents() == ["새 조례"] and source.requests == ["20"]  # Only one request for the detail.
+    assert run() == [] and source.requests == []
+
+
+def test_repeal_sentence_waits_and_then_removes_the_document(late, caplog):  # noqa: F811
+    source, run = late
+    source.remaining.add("A")
+    add(source, "20", "20260920", one(SENTENCE))
+    assert run() == [] and "1 repealed ordinances wait" in caplog.text
+    source.remaining.clear()
+    assert run("--max-repeals", "0", code=3, repeals_limited=1) == [] and documents() == ["가 조례"]
+    assert run() == ["20"] and documents() == []
+
+
+@pytest.mark.parametrize("articles, before", [(one(ARTICLE), ["20"]), (one(SENTENCE), [])])
+def test_repeal_after_a_repeal_and_enact_revision(late, articles, before):  # noqa: F811
+    source, run = late
+    source.remaining.add("A")
+    add(source, "20", "20260920", articles)
+    source.add("30", "A", "가 조례", "20260921", "폐지")
+    assert run() == before and documents() == ["가 조례"]
+    source.remaining.clear()
+    assert run() == [serial for serial in ["20", "30"] if serial not in before] and documents() == []
+
+
+def test_enactment_after_a_repeal_sentence_keeps_the_document(late):  # noqa: F811
+    source, run = late
+    add(source, "20", "20260920", one(SENTENCE))
+    source.add("30", "A", "가 조례", "20260921", "제정")
+    assert run("--max-repeals", "0") == ["20", "30"] and documents() == ["가 조례"]
+
+
+@pytest.mark.parametrize("articles, left", [(one(ARTICLE), ["가 조례", "나 조례"]), (one(SENTENCE), ["나 조례"])])
+def test_404_holds_the_ordinance_until_the_detail_comes(late, articles, left):  # noqa: F811
+    source, run = late
+    add(source, "20", "20261010", articles)
+    text = source.status["20"]
+    source.status["20"] = 404
+    source.add("30", "B", "나 조례", "20261010")
+    assert run(code=3, held=1) == ["30"] and held() == ["20"]
+    assert documents() == ["가 조례", "나 조례"] and source.requests.count("20") == 1
+    source.status["20"] = text
+    assert run() == ["20"] and documents() == left
+
+
+def test_error_of_a_late_detail_holds_only_its_ordinance(late):  # noqa: F811
+    source, run = late
+    add(source, "20", "20260920", one(SENTENCE))
+    source.status["20"] = 500
+    source.add("30", "B", "나 조례", "20261010")
+    assert run(code=3, held=1) == ["30"] and documents() == ["가 조례", "나 조례"]
+
+
+def test_error_of_a_detail_of_the_search_period_stops_the_run(late):  # noqa: F811
+    source, run = late
+    add(source, "20", "20261010", one(SENTENCE))
+    source.status["20"] = 500
+    source.add("30", "B", "나 조례", "20261010")
+    assert run(code=1, missing=2) == [] and documents() == ["가 조례"]
+
+
+@pytest.mark.parametrize("fault, record", [(404, ["20"]), (500, ["20"])])
+def test_failure_of_an_early_detail_stays_in_the_record_with_a_limit(late, fault, record):  # noqa: F811
+    source, run = late
+    add(source, "20", "20260920")
+    source.status["20"] = fault
+    source.add("30", "A", "가 조례", "20261010")
+    source.add("40", "B", "나 조례", "20261010")
+    assert run("--max-late", "0", code=3, held=1, late_limited=1) == ["40"] and held() == record
+    source.unlisted.add("20")
+    assert run(code=3, held=1) == []  # The newer revision waits for it.
+
+
+def test_limit_still_holds_a_good_early_detail_after_a_failure(late):  # noqa: F811
+    source, run = late
+    add(source, "20", "20260920")
+    add(source, "30", "20261010")
+    text, source.status["30"] = source.status["30"], 404
+    assert run("--max-late", "0", code=3, held=1, late_limited=1) == [] and held() == ["30"]
+    source.status["30"] = text
+    assert run("--max-late", "0", code=3, late_limited=1) == []
+    assert run() == ["20", "30"]
+
+
+def test_error_of_the_repository_comes_before_the_first_request(late, monkeypatch):  # noqa: F811
+    """The error must not lose a 404, because the next run can have no row for that revision."""
+    source, _ = late
+    source.remaining.add("A")
+    add(source, "20", "20261010")
+    source.status["20"] = 404
+    next(repository().rglob("본문.md")).write_text("---\n자치법규ID: [\n---\n")
+    source.requests.clear()
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--type", "조례"])
+    with pytest.raises(yaml.YAMLError):
+        update.main()
+    assert source.requests == []
+
+
+def test_many_failures_of_early_details_stop_the_run_with_a_limit(late):  # noqa: F811
+    source, run = late
+    for serial in range(100, 111):
+        add(source, str(serial), "20260920")
+        source.status[str(serial)] = 500
+    source.add("200", "B", "나 조례", "20261010")
+    assert run("--max-late", "0", code=1, late_limited=1, missing=1) == [] and held() == []
+
+
+def test_hold_stays_when_the_early_fetch_stops_with_an_exception(late, monkeypatch):  # noqa: F811
+    source, _ = late
+    add(source, "15", "20260920")  # It is late and has no failure, so the record must not exempt it from the limit.
+    add(source, "20", "20261001")
+    add(source, "40", "20261010", name="나 조례", identity="B")
+    source.remaining.update("AB")
+    source.status.update({"20": 404, "40": 500})
+
+    def full_disk(*args, **kwargs):
+        raise OSError("No space left on device")
+    monkeypatch.setattr(fetch_cache, "append_failure", full_disk)
+    with pytest.raises(OSError, match="No space"):
+        update.main()
+    assert held() == ["20"]
+
+
+def test_detail_that_cannot_be_read_removes_no_document(late, caplog):  # noqa: F811
+    source, run = late
+    add(source, "20", "20260920", numbered(SENTENCE).replace("000100", "²"))
+    source.add("30", "B", "나 조례", "20261010")
+    assert run(code=1, missing=1) == ["30"] and documents() == ["가 조례", "나 조례"]
+    assert "Cannot read the text of ordinance MST=20" in caplog.text
+
+
+def test_old_detail_does_not_replace_a_failed_one(late):  # noqa: F811
+    """The cache has a repeal sentence, but the source does not give the detail now. It is a hold, not a limited repeal."""
+    source, run = late
+    add(source, "20", "20260920", one(SENTENCE))
+    cache.put_detail("20", source.status["20"].encode(), historical=True)
+    source.status["20"] = 404
+    assert run("--max-repeals", "0", code=3, held=1) == [] and documents() == ["가 조례"]
+
+
+def test_absent_detail_removes_no_document(late):  # noqa: F811
+    source, run = late
+    add(source, "20", "20260920", one(SENTENCE))
+    source.status["20"] = ABSENT
+    assert run() == [] and documents() == ["가 조례"] and source.requests == ["20"]
+    assert run() == [] and source.requests == []  # The record keeps the absence.
+
+
+def test_fallback_requests_no_detail_of_an_ordinance_that_waits(late, monkeypatch):  # noqa: F811
+    source, run = late
+    older_row(source, 0, "20", "20260920", 제개정구분명=KIND)
+    source.add("30", "A", "가 조례", "20261010")
+    add(source, "40", "20261010", name="나 조례", identity="B")
+    source.remaining.update("AB")
+    monkeypatch.setattr(full_lists, "compare", lambda *args: None)
+    run(code=3, list_errors=1, late_limited=1)
+    assert source.requests == ["40"] and "나 조례" in documents()
+
+
+@pytest.mark.parametrize("articles, serials", [(one(ARTICLE), ["20"]), (one(SENTENCE), [])])
+def test_filtered_run_publishes_the_new_text_but_no_final_repeal(late, articles, serials):  # noqa: F811
+    source, run = late
+    source.remaining.add("A")
+    add(source, "20", "20261010", articles)
+    assert run("--type", "조례") == serials and documents() == ["가 조례"]
+
+
+def test_other_kinds_get_no_early_detail(late, monkeypatch):  # noqa: F811
+    source, run = late
+    calls = []
+    fetch = fetch_cache.fetch_details
+    monkeypatch.setattr("ordinances.update.fetch_details",
+                        lambda rows, **kwargs: calls.append([row["자치법규일련번호"] for row in rows]) or fetch(rows, **kwargs))
+    source.add("20", "A", "가 조례", "20260920", "폐지")
+    source.add("30", "B", "나 조례", "20261010")
+    assert run() == ["20", "30"] and calls == [["20", "30"]]
