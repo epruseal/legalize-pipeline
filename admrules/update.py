@@ -288,7 +288,9 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict, *, exp
                     from core.compiler_handoff import require_repeal_sources
                     require_repeal_sources(candidate)
                 if run:
-                    run.verify_candidate(documents, evidence.keys(), candidate, {key.partition(":")[2] for key in pending(repo)})
+                    deferred = {key.partition(":")[2] for key in pending(repo)}
+                    run.verify_candidate(documents, evidence.keys(), candidate, deferred)
+                    run.keep_released(selection, evidence.keys(), candidate, deferred)
                     run.finalize()
                     with run.staged_details(repo):
                         publish(repo, expected, head)
