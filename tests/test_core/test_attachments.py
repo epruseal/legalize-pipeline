@@ -1864,7 +1864,7 @@ def test_cli_convert(attachment_store, kordoc, monkeypatch, capsys):
 @pytest.mark.parametrize("module", [
     "laws.import_laws", "laws.rebuild", "laws.update",
     "admrules.import_admrules", "admrules.rebuild", "admrules.update",
-    "ordinances.import_ordinances", "ordinances.rebuild", "ordinances.update",
+    "ordinances.import_ordinances", "ordinances.rebuild", "ordinances.update", "ordinances.restore",
 ])
 def test_build_entry_points_accept_attachments_flag(module):
     import subprocess

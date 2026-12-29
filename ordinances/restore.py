@@ -6,7 +6,6 @@ The daily update does not select a revision that is already in the history. This
 import argparse
 import logging
 import subprocess
-from collections.abc import Collection
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -24,16 +23,17 @@ from .fetch_cache import _QuotaBatch, fetch_all_current
 from .full_lists import full_list
 from .git_engine import committed_metadata
 from .import_ordinances import (
-    _current_paths_by_identity, _document_key, _is_repeal_revision, import_from_cache,
+    _document_key, _frontmatter_from_markdown, _is_repeal_revision, import_from_cache,
 )
 
 logger = logging.getLogger(__name__)
+DOCUMENTS = ":(glob)**/본문.md"
 NOTE = "복구: 다른 자치법규의 커밋이 없앤 현행 문서를 다시 게시합니다(legalize-pipeline #277)."
 
 
-def _git(repo: Path, *args: str, codes: Collection[int] = (0,)) -> str:
+def _git(repo: Path, *args: str) -> str:
     result = subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(repo), *args], capture_output=True, text=True)
-    if result.returncode not in codes:
+    if result.returncode:
         raise SystemExit(f"git {args[0]} failed{exit_status(result.returncode)}")
     return result.stdout
 
@@ -52,26 +52,38 @@ def _current_rows(identities: list[str]) -> list[dict]:
     return rows
 
 
+def _published_documents(repo: Path) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """Return the paths of the documents by ordinance, and the path by revision. This reads all documents only once."""
+    identities: dict[str, list[str]] = {}
+    serials: dict[str, str] = {}
+    for document in repo.rglob("본문.md"):
+        path = document.relative_to(repo).as_posix()
+        fields = _frontmatter_from_markdown(document)
+        if identity := str(fields.get("자치법규ID") or ""):
+            identities.setdefault(identity, []).append(path)
+        if serial := str(fields.get("자치법규일련번호") or ""):
+            serials[serial] = path
+    return identities, serials
+
+
 def _check_repository(repo: Path, rows: list[dict]) -> dict[str, list[str]]:
     """Return the documents. Stop if a revision is not in the history, or if it or its ordinance has a document."""
-    if _git(repo, "status", "--porcelain", "--", ":(glob)**/본문.md"):
+    # Other changed files can stay. The commits have only the paths of the restored documents.
+    if _git(repo, "status", "--porcelain", "--", DOCUMENTS):
         raise SystemExit("The work tree has documents that differ from HEAD. Nothing is changed.")
     serials, newest = committed_metadata(repo)
-    # The front matter of all documents takes many minutes to read, so look for the serials first.
-    lines = [argument for row in rows for argument in ("-e", f"^자치법규일련번호: '\\?{row['자치법규일련번호']}'\\?$")]
-    for path in _git(repo, "grep", "-l", "-z", *lines, "HEAD", "--", ":(glob)**/본문.md", codes=(0, 1)).split("\0"):
-        if path:
-            raise SystemExit(f"A document has a revision to restore: {path.removeprefix('HEAD:')}. Nothing is changed.")
-    documents = _current_paths_by_identity(repo)
     for row in rows:
         identity, version = _document_key(row)
         serial = row["자치법규일련번호"]
         if serial not in serials:
-            raise SystemExit(f"The history does not have MST={serial}. The daily update publishes it. Nothing is changed.")
-        if identity in documents:
-            raise SystemExit(f"Ordinance ID={identity} has a document: {documents[identity][0]}. Nothing is changed.")
+            raise SystemExit(f"No commit names MST={serial} of ordinance ID={identity}, so this is not a lost document. Nothing is changed.")
         if newest.get(identity, version) > version:
             raise SystemExit(f"The history has a newer revision of ordinance ID={identity}. Nothing is changed.")
+    documents, revisions = _published_documents(repo)
+    for row in rows:
+        identity, serial = row["자치법규ID"], row["자치법규일련번호"]
+        if path := next(iter(documents.get(identity, [])), None) or revisions.get(serial):
+            raise SystemExit(f"Ordinance ID={identity} MST={serial} has a document: {path}. Nothing is changed.")
     return documents
 
 
@@ -88,7 +100,8 @@ def _new_details(rows: list[dict]) -> dict[str, bytes]:
             except (requests.RequestException, ElementTree.ParseError, LookupError, RuntimeError, ValueError) as error:
                 # The text of a request error can have the API key.
                 raise SystemExit(f"Cannot use the detail of MST={serial}: {type(error).__name__}. Nothing is changed.") from None
-            if _is_repeal_revision(parse_ordinance_xml(raw)["metadata"]):
+            if any(_is_repeal_revision(fields) for fields in
+                   ({"제개정구분": row.get("제개정구분명", "")}, parse_ordinance_xml(raw)["metadata"])):
                 raise SystemExit(f"MST={serial} is a repeal. Nothing is changed.")
             details[serial] = raw
     finally:
@@ -106,6 +119,10 @@ def restore(repo: Path, identities: list[str], *, commit: bool = False) -> list[
     # Render in the order of the import, so that the paths are the same.
     reset_path_registry({path: identity for identity, paths in documents.items() for path in paths})
     paths = {serial: xml_to_markdown(details[serial], use_registry=True)[0] for serial in sorted(details)}
+    for path in paths.values():
+        # A document without an ID does not reserve its path.
+        if (repo / path).exists():
+            raise SystemExit(f"The path of a document to restore is in use: {path}. Nothing is changed.")
     for row in rows:
         serial = row["자치법규일련번호"]
         logger.info("%s ordinance ID=%s MST=%s: %s", "Restore" if commit else "Would restore", row["자치법규ID"], serial, paths[serial])
@@ -114,13 +131,19 @@ def restore(repo: Path, identities: list[str], *, commit: bool = False) -> list[
     before = _git(repo, "rev-parse", "HEAD").strip()
     for serial, raw in details.items():
         cache.put_detail(serial, raw, historical=True)
-    stats = import_from_cache(repo, commit=True, serials=list(details), skip_dedup=True, documents=documents, note=NOTE)
-    changes = set(_git(repo, "diff", "--name-status", "--no-renames", before, "HEAD").splitlines())
-    done = {serial for serial, path in paths.items() if f"A\t{path}" in changes}
-    left = [row["자치법규ID"] for row in rows if row["자치법규일련번호"] not in done]
-    if left or stats["errors"] or len(changes) != len(done):
-        raise SystemExit(f"The restoration is not complete. Look at the commits after {before}. "
-                         f"Run again only with these ordinances: {', '.join(left) or 'none'}")
+    errors = 1
+    try:
+        errors = import_from_cache(repo, commit=True, serials=list(details), skip_dedup=True, documents=documents, note=NOTE)["errors"]
+    finally:  # An exception must also show what is left.
+        changes = set(_git(repo, "diff", "--name-status", "--no-renames", before, "HEAD").splitlines())
+        done = {serial for serial, path in paths.items() if f"A\t{path}" in changes}
+        left = [row["자치법규ID"] for row in rows if row["자치법규일련번호"] not in done]
+        failed = bool(left or errors or len(changes) != len(done))
+        if failed:
+            logger.error("The restoration is not complete. Look at the commits after %s. Run again only with these ordinances: %s",
+                         before, ", ".join(left) or "none")
+    if failed:
+        raise SystemExit(1)
     logger.info("Restored %s ordinance documents after %s", len(done), before)
     return list(paths.values())
 

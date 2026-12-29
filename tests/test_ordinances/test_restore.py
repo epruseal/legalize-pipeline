@@ -154,13 +154,14 @@ def test_more_than_one_ordinance_and_a_second_run(overwritten, monkeypatch):
     assert owners() == {"가 조례": ("B", "20"), "가 조례_7825": ("A", "10"), "다 조례": ("C", "40"), "라 조례": ("D", "50")}
     assert len(git("log", "--format=%h", f"{before}..HEAD").split()) == 2
     after = git("rev-parse", "HEAD")
-    with pytest.raises(SystemExit, match="A document has a revision to restore"):
+    with pytest.raises(SystemExit, match="has a document"):
         restore.main()
     assert git("rev-parse", "HEAD") == after
 
 
 def test_check_changes_nothing(overwritten, caplog):
-    old = cache.get_detail("10", historical=True)
+    old = b"<old/>"
+    cache.put_detail("10", old, historical=True)
     before = git("rev-parse", "HEAD")
     source, _ = overwritten
     assert [path.split("/")[-2] for path in restore.restore(repository(), ["A"])] == ["가 조례_7825"]
@@ -213,6 +214,31 @@ def repeal_and_enact(source):
     return ["A"]
 
 
+def repeal_only_in_the_list(source):
+    repeal_and_enact(source)
+    source.status["10"] = source.request("", {"MST": "10"}).content.decode().replace("폐지제정", "일부개정")
+    return ["A"]
+
+
+def quoted_revision_of_another_document(source):
+    """The same as the case before, but with other quotes."""
+    path = next(path for path in repository().rglob("본문.md") if "가 조례" in str(path))
+    path.write_text(path.read_text().replace("'20'", '"20"'))
+    git("commit", "-qam", "나 조례")
+    return revision_of_another_document(source)
+
+
+def used_path(source):
+    """The document at the path has no ID, so it does not reserve the path."""
+    path = next(path for path in repository().rglob("본문.md") if "가 조례" in str(path))
+    other = path.parent.with_name("가 조례_7825") / path.name
+    other.parent.mkdir()
+    other.write_text("---\n자치법규일련번호: 1\n자치법규ID: ''\n---\n")
+    git("add", "-A")
+    git("commit", "-qm", "나 조례")
+    return ["A"]
+
+
 def changed_document(source):
     next(repository().rglob("본문.md")).write_text("---\n자치법규ID: Y\n자치법규일련번호: 1\n---\n")
     return ["A"]
@@ -240,11 +266,13 @@ def newer_revision_in_the_history(source):
 
 
 @pytest.mark.parametrize("fault, reason", [
-    (wrong_id, "has 0 rows of ordinance ID=X"), (has_a_document, "revision to restore: .*가 조례/본문.md"),
-    (not_in_the_history, "does not have MST=60"), (incomplete_list, "Cannot get the full current list"),
+    (wrong_id, "has 0 rows of ordinance ID=X"), (has_a_document, "ID=B MST=20 has a document"),
+    (not_in_the_history, "No commit names MST=60"), (incomplete_list, "Cannot get the full current list"),
     (failed_detail, "MST=10: HTTPError"), (absent_detail, "MST=10: NoResultError"), (other_day, "MST=10: RuntimeError"),
-    (other_id, "MST=10: RuntimeError"), (repeal_and_enact, "MST=10 is a repeal"), (changed_document, "differ from HEAD"),
-    (revision_of_another_document, "revision to restore: .*가 조례/본문.md"), (has_an_older_document, "ID=A has a document"), (newer_revision_in_the_history, "newer revision of ordinance ID=A"),
+    (other_id, "MST=10: RuntimeError"), (repeal_and_enact, "MST=10 is a repeal"), (repeal_only_in_the_list, "MST=10 is a repeal"), (used_path, "path of a document to restore is in use"), (changed_document, "differ from HEAD"),
+    (revision_of_another_document, "ID=A MST=20 has a document"),
+    (quoted_revision_of_another_document, "ID=A MST=20 has a document"), (has_an_older_document, "ID=A MST=10 has a document"),
+    (newer_revision_in_the_history, "newer revision of ordinance ID=A"),
 ])
 def test_doubt_changes_nothing(overwritten, fault, reason):
     source, _ = overwritten
@@ -255,7 +283,29 @@ def test_doubt_changes_nothing(overwritten, fault, reason):
     assert (git("rev-parse", "HEAD"), git("status", "--porcelain"), owners()) == before
 
 
-def test_failed_commit_names_the_ordinances_that_are_left(overwritten, monkeypatch):
+def test_two_rows_of_an_ordinance_change_nothing(overwritten, monkeypatch):
+    full_list = restore.full_list
+    monkeypatch.setattr(restore, "full_list", lambda fetch: full_list(fetch) * 2)
+    before = git("rev-parse", "HEAD")
+    with pytest.raises(SystemExit, match="has 2 rows of ordinance ID=A"):
+        restore.restore(repository(), ["A"], commit=True)
+    assert git("rev-parse", "HEAD") == before
+
+
+def test_other_changed_files_stay(overwritten):
+    (repository() / "README.md").write_text("old\n")
+    git("add", "README.md")
+    git("commit", "-qm", "README")
+    (repository() / "README.md").write_text("new\n")
+    before = git("rev-parse", "HEAD").strip()
+    restore.restore(repository(), ["A"], commit=True)
+    assert git("diff", "--name-only", before, "HEAD").splitlines() == [f"{path.parent.relative_to(repository())}/본문.md"
+                                                                     for path in repository().rglob("가 조례_7825/본문.md")]
+    assert git("status", "--porcelain") == " M README.md\n" and (repository() / "README.md").read_text() == "new\n"
+
+
+@pytest.mark.parametrize("error, stop", [(OSError, SystemExit), (KeyboardInterrupt, KeyboardInterrupt)])
+def test_failed_commit_names_the_ordinances_that_are_left(overwritten, monkeypatch, caplog, error, stop):
     source, run = overwritten
     source.add("40", "C", "다 조례", "20260921")
     assert run() == ["40"]
@@ -265,12 +315,13 @@ def test_failed_commit_names_the_ordinances_that_are_left(overwritten, monkeypat
 
     def fail_for_c(repo, path, message, date, identity, serial, **kwargs):
         if identity == "C":
-            raise OSError("No space left on device")
+            raise error("No space left on device")
         return commit(repo, path, message, date, identity, serial, **kwargs)
     with monkeypatch.context() as patch:
         patch.setattr(import_ordinances, "commit_ordinance", fail_for_c)
-        with pytest.raises(SystemExit, match="only with these ordinances: C"):
+        with pytest.raises(stop):
             restore.restore(repository(), ["A", "C"], commit=True)
+    assert "only with these ordinances: C" in caplog.text
     assert owners() == {"가 조례": ("B", "20"), "가 조례_7825": ("A", "10")} and git("status", "--porcelain") == ""
     restore.restore(repository(), ["C"], commit=True)
     assert owners()["다 조례"] == ("C", "40")
