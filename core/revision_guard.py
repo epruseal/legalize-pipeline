@@ -67,6 +67,7 @@ class RevisionGuard:
         self.current = current
         self._older = older or {}
         self.commit = commit
+        self.committed = False  # True after a revision that failed after its commit. The caller clears it.
         self.tip = source_tip(self.repo_dir) if commit else ""
         self._lost: dict[str, dict[str, tuple]] = {}
         self._staged: dict[str, bytes] = {}
@@ -116,7 +117,8 @@ class RevisionGuard:
             yield committed
         except BaseException:
             try:
-                if source_tip(self.repo_dir) == tip:
+                self.committed = source_tip(self.repo_dir) != tip
+                if not self.committed:
                     self._set_current(identity, previous_path)
                     self._restore(tip, files)
             except Exception:

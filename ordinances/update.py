@@ -584,8 +584,8 @@ def run(
         withheld |= late_older
         selected_serials = [serial for serial in selected_serials if serial not in withheld]
 
-    def check_rendered(rendered: list[dict]) -> list[dict]:
-        blocked = {row["자치법규ID"] for row in fetch_entries if row.get("자치법규일련번호") in holds}
+    def check_rendered(rendered: list[dict], failed: set[str]) -> list[dict]:
+        blocked = failed | {row["자치법규ID"] for row in fetch_entries if row.get("자치법규일련번호") in holds}
         expected = {identity: group for identity, group in allowed.items() if identity not in blocked}
         changed = _changed_repeals(rendered, published, expected)
         if changed:
@@ -610,12 +610,16 @@ def run(
         commit=commit,
         serials=selected_serials,
         skip_dedup=False,
-        **({"documents": published.documents, "uncommitted": published.uncommitted, "check_rendered": check_rendered}
+        **({"documents": published.documents, "uncommitted": published.uncommitted, "check_rendered": check_rendered,
+            "listed": {row["자치법규일련번호"]: _document_key(row) for row in fetch_entries
+                       if row.get("자치법규일련번호") and row.get("공포일자")}}
            if commit and selected_serials else {}),
     )
     refused = set(import_stats.pop("older", ()))
     import_stats["errors"] -= len(refused)
     older |= refused
+    behind = set(import_stats.pop("waiting", ()))  # They are newer than a failed revision (#262).
+    withheld |= behind
     for entry in fetch_entries:
         if entry.get("자치법규일련번호") in older:
             logger.warning("Drop ordinance ID=%s MST=%s: a newer revision is published. Only a rebuild can add this revision.",
@@ -635,6 +639,7 @@ def run(
         **({"dropped": len(dropped)} if dropped else {}),
         **limited,
         **({"late_older": len(late_older)} if late_older else {}),  # This does not fail the run.
+        **({"waiting": len(behind)} if behind else {}),
         **import_stats,
     }
     if commit:
@@ -685,7 +690,7 @@ def main() -> None:
     report_partial_fetch("Ordinances", stats)
     failed = stats["errors"] or stats["fetch_errors"] or stats.get("missing", 0)
     names = ("list_errors", "held", "dropped")
-    limited = {name: stats[name] for name in ("late_limited", "repeals_limited", "repeals_changed") if name in stats}
+    limited = {name: stats[name] for name in ("late_limited", "repeals_limited", "repeals_changed", "waiting") if name in stats}
     if failed or limited or any(stats.get(name, 0) for name in names):
         counts = {name: stats.get(name, 0) for name in ("errors", "missing", "fetch_errors", *names)} | limited
         message = "Ordinance update failed: " + ", ".join(f"{name}={count}" for name, count in counts.items())

@@ -196,13 +196,24 @@ def test_next_run_gives_the_documents_of_a_run_without_a_failure(tmp_path, monke
 
 
 @pytest.mark.parametrize("first", [[FIRST, OTHER], [OTHER]], ids=["published-identity", "new-identity"])
-def test_later_revisions_continue_after_a_failed_revision(tmp_path, monkeypatch, collector, first):
-    """With a new identity, the failed revision leaves no document that the next revision can replace."""
+def test_later_revisions_after_a_failed_revision(tmp_path, monkeypatch, collector, first):
+    """The ordinances wait for the failed revision (#262), and the administrative rules continue.
+
+    With a new identity, the failed revision leaves no document that the next revision can replace.
+    """
     repo = seeded(collector, tmp_path / "repo", *first)
     with monkeypatch.context() as patch:
         stopped = stop_once(patch, "commit", kill=False)
-        counters = collector.run(repo, *first, RENAME, ("1", "107", "셋째", "20200801", "일부개정"), AGAIN)
+        revisions = [*first, RENAME, ("1", "107", "셋째", "20200801", "일부개정"), AGAIN]
+        counters = collector.run(repo, *revisions)
     assert stopped
+    if collector.corpus == "ordinances":
+        assert (counters["errors"], counters["committed"], counters["waiting"]) == (1, 0, ["107", "140"])
+        assert sorted(collector.documents(repo).values()) == sorted((identity, serial) for identity, serial, *_ in first)
+        assert git(repo, "status", "--porcelain") == ""
+        assert collector.run(repo, *revisions)["committed"] == 3
+        assert sorted(collector.documents(repo).values()) == [("1", "140"), ("2", "102")]
+        return
     assert (counters["errors"], counters["committed"]) == (1, 2)
     assert sorted(collector.documents(repo).values()) == [("1", "140"), ("2", "102")]
     assert names(repo) == ["다른문서", "새이름"]
