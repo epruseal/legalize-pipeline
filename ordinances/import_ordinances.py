@@ -121,10 +121,12 @@ def import_from_cache(
     documents: dict[str, list[str]] | None = None,
     uncommitted: dict[str, tuple | None] | None = None,
     check_rendered: Callable[[list[dict]], list[dict]] | None = None,
+    note: str = "",
 ) -> dict[str, int]:
     """Import the cached revisions. ``documents`` is the result of ``_current_paths_by_identity``, if the caller has it.
 
     ``uncommitted`` has the paths of the documents that a killed import left without a commit, and their versions in HEAD.
+    ``note`` is the last paragraph of each commit message.
     """
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     if commit:
@@ -148,7 +150,7 @@ def import_from_cache(
             entries = check_rendered(entries)
         if entries:
             _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup,
-                     uncommitted=uncommitted or {})
+                     uncommitted=uncommitted or {}, note=note)
     return counters
 
 
@@ -236,7 +238,7 @@ def _render_candidates(candidates: dict[str, dict], counters: dict[str, int]) ->
 
 def _publish(
     repo_dir: Path, entries: list[dict], latest_paths: dict[str, str], counters: dict[str, int], guard: RevisionGuard,
-    *, commit: bool, skip_dedup: bool, uncommitted: dict[str, tuple | None],
+    *, commit: bool, skip_dedup: bool, uncommitted: dict[str, tuple | None], note: str,
 ) -> None:
     index = SerialIndex() if commit and not skip_dedup else None
     committed_serials, published_versions = committed_metadata(repo_dir, index=index) if commit else (set(), {})
@@ -293,7 +295,7 @@ def _publish(
                     if commit_ordinance(
                         repo_dir,
                         rel_path,
-                        build_commit_msg(meta),
+                        build_commit_msg(meta) + (f"\n\n{note}" if note else ""),
                         date,
                         entry["ordinance_id"],
                         entry["serial"],

@@ -14,7 +14,7 @@ PAGE_ROWS = 500  # The API guide says 100, but the source gives 500. A smaller p
 LIST_WORKERS = 5
 
 
-def _full_list(fetch: Callable, **options) -> list[dict] | None:
+def full_list(fetch: Callable, **options) -> list[dict] | None:
     """Return the exact list, or None after two tries. A try stops at the first page that does not agree with the total."""
     for attempt in (1, 2):
         try:
@@ -38,7 +38,7 @@ def compare(
     Consider a revision that is newer than the publication, or that is in the search period. An ordinance without a
     publication must be in the current list. The baseline omits the ordinances that were repealed before it.
     """
-    current = _full_list(fetch)
+    current = full_list(fetch)
     if current is None:
         return None
     start, _, end = date_range.partition("~")
@@ -54,7 +54,7 @@ def compare(
         return day <= end and (day >= start or _document_key(entry)[1] > versions[identity])
 
     # The full history has about 900,000 rows, so keep only the necessary ones.
-    rows = _full_list(fetch, history=True, keep=keep)
+    rows = full_list(fetch, history=True, keep=keep)
     if rows is None:
         return None
     listed = {entry["자치법규일련번호"] for entry in rows}
@@ -66,7 +66,7 @@ def compare(
 
 def absent_ids(fetch: Callable, identities: Collection[str]) -> set[str] | None:
     """Return the ordinances that a second current list also omits. A row that moves between pages can hide one."""
-    current = _full_list(fetch)
+    current = full_list(fetch)
     return None if current is None else set(identities) - {entry["자치법규ID"] for entry in current}
 
 
