@@ -1184,22 +1184,15 @@ def test_the_only_other_rule_ends_on_the_day_of_a_hold(tmp_path, monkeypatch):
     assert set(world.held()) == {"하나"} and world.documents().keys() == {world.serials["하나", "a"]}
 
 
-@pytest.mark.parametrize("killed", [False, True])
-def test_a_stopped_publication_loses_no_unpublished_revision(tmp_path, monkeypatch, killed):
-    """A killed process leaves the new snapshot in the cache, but no commit. The repeal already left the window."""
+def stop_publication(world, tmp_path, monkeypatch, killed):
+    """Stop one run between the write of the snapshot and the commits. A killed process does not restore the cache."""
     import shutil
     from admrules import publication as branch
 
-    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=A, r=repealed(1)), 20: dict(a=PAST, r=repealed(1))},
-                                         "보류": {1: dict(a=A, b=rev(day=1))}, "기준": {}})
-    world.publish_first_day()
-    for world.day in (0, 1):
-        world.run()
-    world.day, before = 20, contents(cache.CACHE_DIR)
-    folders = set((cache.CACHE_DIR / "source-evidence").iterdir())
+    before, folder = contents(cache.CACHE_DIR), tmp_path / f"killed-{killed}"
 
     def stop(*args):
-        shutil.copytree(cache.CACHE_DIR, tmp_path / "killed")
+        shutil.copytree(cache.CACHE_DIR, folder)
         raise RuntimeError("stopped")
 
     with monkeypatch.context() as patch:
@@ -1207,11 +1200,84 @@ def test_a_stopped_publication_loses_no_unpublished_revision(tmp_path, monkeypat
         with pytest.raises(RuntimeError, match="stopped"):
             world.run()
     assert contents(cache.CACHE_DIR) == before
-    assert {path for path in (cache.CACHE_DIR / "source-evidence").iterdir() if path.name != "unpublished"} == folders
     if killed:
-        monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "killed")
-    assert [serial for _, serial, _ in world.run()] == [world.serials["규정", "r"]]
-    assert set(world.held()) == {"보류"} and world.run() == []
+        monkeypatch.setattr(cache, "CACHE_DIR", folder)
+
+
+def released():
+    return {serial for item in snapshot.load_current_snapshot().get("released", []) for serial in item["unpublished"]}
+
+
+@pytest.mark.parametrize("kills", [0, 1, 2, 3])
+def test_a_stopped_publication_loses_no_unpublished_revision(tmp_path, monkeypatch, kills):
+    """A killed process leaves the new snapshot in the cache, but no commit. The repeal already left the window (#278)."""
+    world = World(tmp_path, monkeypatch, {"규정": {1: dict(a=A, r=repealed(1)), 20: dict(a=PAST, r=repealed(1))},
+                                         "보류": {1: dict(a=A, b=rev(day=1))}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    world.day, repeal = 20, world.serials["규정", "r"]
+    folders = set((cache.CACHE_DIR / "source-evidence").iterdir())
+    stop_publication(world, tmp_path, monkeypatch, 0)
+    assert {path for path in (cache.CACHE_DIR / "source-evidence").iterdir() if path.name != "unpublished"} == folders
+    for kill in range(1, kills + 1):
+        stop_publication(world, tmp_path, monkeypatch, kill)
+        assert (kill, released()) == (kill, {repeal})
+    assert [serial for _, serial, _ in world.run()] == [repeal]
+    assert set(world.held()) == {"보류"}
+    assert world.run() == [] and not released()
+
+
+def test_a_kept_record_loses_a_waiting_revision_and_joins_a_new_release(tmp_path, monkeypatch):
+    """One hold has a late revision and a repeal. The hold of the other rule ends one day later (#278)."""
+    held = dict(a=rev(day=0), b=rev(day=-1), r=repealed(1))
+    world = World(tmp_path, monkeypatch, {
+        "규정": {0: dict(a=rev(day=0)), 1: held, 20: dict(a=B, b=EARLY, r=repealed(1))},
+        "세칙": {1: dict(a=A, r=repealed(1)), 21: dict(a=PAST, r=repealed(1))}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    late, one, two = world.serials["규정", "b"], world.serials["규정", "r"], world.serials["세칙", "r"]
+    for number, (world.day, record) in enumerate([(20, {late, one}), (21, {one, two}), (22, {one, two})], 1):
+        stop_publication(world, tmp_path, monkeypatch, number)
+        assert (number, released()) == (number, record)
+    published, waiting, _, log = run_with_ledger(world)
+    assert (published, waiting) == ("r", "b") and log.count(f"행정규칙일련번호: {two}\n") == 1
+    assert run_with_ledger(world)[:2] == ("", "b") and not released()
+
+
+BEFORE, AGAIN = dict(a=PAST, r=repealed(0, effective=9)), dict(a=PAST, c=rev(day=0))
+# Case: the revisions by day, and then the published and the waiting revisions from the release on day 2.
+ENDS = {
+    "복구 대기": ({1: dict(a=A, b=rev(day=1)), 2: dict(a=PAST, b=rev(day=1, state="past", wrong="date"), r=repealed(2))}, "r", "b"),
+    "복구 대기 뒤 현행": ({0: BEFORE, 1: dict(BEFORE, b=rev(day=-1, effective=3, wrong="owner")),
+                   2: dict(BEFORE, b=rev(day=-1, effective=3, state="past")), 3: dict(BEFORE, b=rev(day=-1, effective=3))}, "b", "b"),
+    "다시 등록": ({0: AGAIN, 1: dict(AGAIN, b=rev(day=0)), 2: dict(a=PAST, b=rev(day=0), c=rev(day=0, state="past"))}, "", ""),
+    "다시 등록한 뒤 현행": ({0: AGAIN, 1: dict(AGAIN, b=rev(day=0)), 2: dict(AGAIN, b=rev(day=0, state="past")),
+                    3: dict(a=PAST, b=rev(day=0), c=rev(day=0, state="past"))}, "", ""),
+    "철회": ({1: dict(a=A, b=rev(day=1)), 2: dict(a=PAST, b=rev(day=1)), 3: dict(a=A)}, "", ""),
+}
+
+
+@pytest.mark.parametrize("end, killed", [(end, killed) for end in ENDS for killed in (False, True) if killed or end != "철회"])
+def test_a_released_revision_with_another_end_leaves_the_record(tmp_path, monkeypatch, end, killed):
+    """Only the run that releases the revision records it, also if the publications stop (#278)."""
+    plan, published, waiting = ENDS[end]
+    world = World(tmp_path, monkeypatch, {"규정": plan, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    revision, found = world.serials["규정", "b"], ""
+    assert world.held()["규정"]["unpublished"].keys() == {revision}
+    for number, (world.day, record) in enumerate([(2, {revision}), (3, set()), (3, set())], 1):
+        if killed:
+            stop_publication(world, tmp_path, monkeypatch, number)
+        else:
+            found += run_with_ledger(world)[0]
+        assert (number, released()) == (number, record)
+    found += run_with_ledger(world)[0]
+    assert (found, {key.partition(":")[2] for key in pending(world.repo)}) == (published, {revision} if waiting else set())
+    assert not released() and not world.held()
 
 
 @pytest.mark.parametrize("broken, reason", [
