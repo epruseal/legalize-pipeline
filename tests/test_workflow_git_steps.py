@@ -14,7 +14,8 @@ import pytest
 import yaml
 
 from precedents.git_engine import commit_precedent
-from tests.git_fault import FAILURES, damage_head_ref, git, new_repo, wrap_git
+from tests.git_fault import (FAILURES, assert_maintenance_ended, damage_head_ref, git, make_maintenance_due, new_repo,
+                             wrap_git)
 from tests.test_python_version import minimum_versions, self_hosted_workflows
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -164,6 +165,14 @@ def test_stale_step_removes_tracked_files(tmp_path, identity):
     assert git(repo, "rev-parse", "HEAD^") == before
     assert tracked(repo) == {".gitignore"}
     assert (repo / ".gitignore").read_text().splitlines() == ["metadata.json", "stats.json"]
+
+
+def test_stale_step_ends_after_the_maintenance(tmp_path, identity):
+    repo = precedent_repo(tmp_path, tracked=True, ignored=False)
+    make_maintenance_due(repo)
+    result = run_stale_step(repo)
+    assert result.returncode == 0, result.stderr
+    assert_maintenance_ended(repo)
 
 
 def test_stale_step_keeps_an_untracked_and_ignored_repository(tmp_path, identity):

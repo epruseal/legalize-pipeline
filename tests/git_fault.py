@@ -42,3 +42,26 @@ def new_repo(path: Path, *, commit: str | None = None) -> Path:
 def damage_head_ref(repo: Path) -> None:
     """Write bytes that are not an object name into the reference that HEAD names."""
     (repo / ".git" / "refs" / "heads" / "main").write_text("garbage\n")
+
+
+def make_maintenance_due(repo: Path) -> None:
+    """Make the next commit start the automatic maintenance, which is slow and runs in the background."""
+    for name in ("maintenance.autoDetach", "gc.autoDetach"):
+        git(repo, "config", name, "true")
+    git(repo, "config", "gc.autoPackLimit", "1")
+    for name in ("first", "second"):
+        git(repo, "-c", "gc.auto=0", "commit", "-q", "--allow-empty", "-m", name)
+        git(repo, "repack", "-q", "-d")
+    hook = repo / ".git" / "hooks" / "pre-auto-gc"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text('#!/bin/sh\nfor name in maintenance.autoDetach gc.autoDetach test.inherited; do\n'
+                    'git config --default unset "$name"\ndone > .git/maintenance-values\nsleep 1\n')
+    hook.chmod(0o755)
+    assert "packs: 2" in git(repo, "count-objects", "-v").splitlines()
+
+
+def assert_maintenance_ended(repo: Path, *, inherited: str = "unset") -> None:
+    """Check that the maintenance packed the repository before the commit returned."""
+    counts = git(repo, "count-objects", "-v").splitlines()
+    assert "packs: 1" in counts and "count: 0" in counts, counts
+    assert (repo / ".git" / "maintenance-values").read_text().split() == ["false", "false", inherited]
