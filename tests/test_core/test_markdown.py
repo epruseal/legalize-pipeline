@@ -53,9 +53,11 @@ def test_escape_accidental_markdown_links_preserves_already_escaped_text():
         ("[가 [나](다)", "\\[가 [나](다)"),
         ("[가\n[나](다)", "[가\n\\[나](다)"),
         ("[가](\x1c#b)", "\\[가](\x1c#b)"),
+        ("[가](HTTP://x)", "\\[가](HTTP://x)"),
+        ("[가](http:x)", "\\[가](http:x)"),
     ],
 )
-def test_escape_accidental_markdown_links_escapes_every_rendered_link_form(source, expected):
+def test_escape_accidental_markdown_links_escapes_the_same_forms_as_the_compiler(source, expected):
     assert escape_accidental_markdown_links(source) == expected
 
 
@@ -75,12 +77,28 @@ def test_escape_accidental_markdown_links_escapes_every_rendered_link_form(sourc
         "\\[]()",
     ],
 )
-def test_escape_accidental_markdown_links_keeps_other_forms(source):
+def test_escape_accidental_markdown_links_keeps_the_same_forms_as_the_compiler(source):
     assert escape_accidental_markdown_links(source) == source
 
 
-@pytest.mark.parametrize("space", [" ", "\n", " \n", "가 "])
-def test_escape_accidental_markdown_links_finishes_on_long_unclosed_target(space):
-    # A pattern that backtracks through the spaces does not finish at this size.
-    source = "[가](" + space * 100_000 + "나"
+@pytest.mark.parametrize(
+    "source",
+    [
+        "[가](" + " " * 100_000 + "나",
+        "[가](" + "\n" * 100_000 + "나",
+        "[가](가" + " " * 100_000 + "\n나",
+        "[" * 100_000,
+        "[" * 100_000 + "\n](가)",
+        "[가](" * 100_000,
+        "[가](#" * 100_000,
+        "[](" * 100_000 + "가\n나)",
+        "[가](#" + "[" * 100_000 + "]x)",
+    ],
+    ids=[
+        "spaces", "line breaks", "spaces after text", "openings", "openings before a line break",
+        "unclosed links", "unclosed kept links", "empty labels before a line break", "openings in a kept link",
+    ],
+)
+def test_escape_accidental_markdown_links_finishes_on_long_input(source):
+    # A scan that reads the remaining text again for each candidate takes minutes at this size.
     assert escape_accidental_markdown_links(source) == source
