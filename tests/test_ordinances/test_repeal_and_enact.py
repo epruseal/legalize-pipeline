@@ -1,8 +1,10 @@
 """Publish a repeal-and-enact revision (폐지제정) with a new text as an enactment (#275). The source is fake."""
 
 import subprocess
+import sys
 
 import pytest
+import yaml
 
 from ordinances import cache, fetch_cache, full_lists, import_ordinances, update
 from ordinances.converter import SOURCE_WARNING, parse_ordinance_xml
@@ -171,6 +173,31 @@ def test_failure_of_an_early_detail_stays_in_the_record_with_a_limit(late, fault
     assert run(code=3, held=1) == []  # The newer revision waits for it.
 
 
+def test_limit_still_holds_a_good_early_detail_after_a_failure(late):  # noqa: F811
+    source, run = late
+    add(source, "20", "20260920")
+    add(source, "30", "20261010")
+    text, source.status["30"] = source.status["30"], 404
+    assert run("--max-late", "0", code=3, held=1, late_limited=1) == [] and held() == ["30"]
+    source.status["30"] = text
+    assert run("--max-late", "0", code=3, late_limited=1) == []
+    assert run() == ["20", "30"]
+
+
+def test_error_of_the_repository_comes_before_the_first_request(late, monkeypatch):  # noqa: F811
+    """The error must not lose a 404, because the next run can have no row for that revision."""
+    source, _ = late
+    source.remaining.add("A")
+    add(source, "20", "20261010")
+    source.status["20"] = 404
+    next(repository().rglob("본문.md")).write_text("---\n자치법규ID: [\n---\n")
+    source.requests.clear()
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--type", "조례"])
+    with pytest.raises(yaml.YAMLError):
+        update.main()
+    assert source.requests == []
+
+
 def test_many_failures_of_early_details_stop_the_run_with_a_limit(late):  # noqa: F811
     source, run = late
     for serial in range(100, 111):
@@ -182,6 +209,7 @@ def test_many_failures_of_early_details_stop_the_run_with_a_limit(late):  # noqa
 
 def test_hold_stays_when_the_early_fetch_stops_with_an_exception(late, monkeypatch):  # noqa: F811
     source, _ = late
+    add(source, "15", "20260920")  # It is late and has no failure, so the record must not exempt it from the limit.
     add(source, "20", "20261001")
     add(source, "40", "20261010", name="나 조례", identity="B")
     source.remaining.update("AB")
