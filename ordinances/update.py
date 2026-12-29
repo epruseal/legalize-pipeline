@@ -105,6 +105,9 @@ def _add_held_rows(entries: list[dict], committed: Collection[str], *, every: bo
     rows = cache.load_held_revisions()
     if not rows:
         return entries, set()
+    # A row without a serial uses its ID as the key. Do not let that key publish a held revision.
+    recorded = {row["자치법규일련번호"] for row in rows}
+    entries = [entry for entry in entries if entry.get("자치법규일련번호") or entry.get("자치법규ID") not in recorded]
     absent = cache.load_no_result_serials()
     listed = {str(entry.get("자치법규일련번호", "")): entry for entry in entries}
     records, waiting = [], []
@@ -510,14 +513,12 @@ def run(
     if commit:
         unlisted = held_before - in_history
         missing_repeals = [row for row in entries if row.get("자치법규일련번호") in unlisted
-                           and "폐지" in row.get("제개정구분명", "")]
+                           and "폐지" in (row.get("제개정구분명") or "폐지")]  # A row without the kind can be a repeal.
         if missing_repeals:
             waiting, check_cached, check_fetched, check_errors = _recheck_missing_repeals(missing_repeals, workers)
             blocked = {row["자치법규ID"] for row in missing_repeals if row["자치법규일련번호"] in waiting}
             checked = set(_current_serials(missing_repeals))
-            # The ID of a row without a serial can be the serial of a checked revision.
-            entries = [row for row in entries if (row.get("자치법규일련번호") or row["자치법규ID"]) not in checked
-                       and row["자치법규ID"] not in blocked]
+            entries = [row for row in entries if row.get("자치법규일련번호") not in checked and row["자치법규ID"] not in blocked]
             pending = [row for row in pending if row["자치법규일련번호"] not in checked and row["자치법규ID"] not in blocked]
     import_serials = _import_serials(entries, published, date_range, held=held_before)
     import_serials.extend(serial for serial in _current_serials(pending) if serial not in import_serials)

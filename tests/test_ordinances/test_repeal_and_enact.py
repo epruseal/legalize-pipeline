@@ -380,16 +380,63 @@ def test_early_held_repeal_without_the_full_lists(late, monkeypatch, fault, publ
     assert source.requests == ([] if fault == "listed" else ["20", *published])
 
 
-@pytest.mark.parametrize("other", [False, True], ids=["alone", "with-a-row-without-a-serial"])
-def test_current_list_does_not_replace_the_history_of_a_held_revision(late, monkeypatch, other):  # noqa: F811
-    """The history of each name is empty. The ID of the other ordinance is the serial of the held revision."""
+without_full_lists = pytest.mark.parametrize("way", ["type", "limit", "no-full-list"], indirect=True)
+
+
+@pytest.fixture
+def no_history(late, way):  # noqa: F811
+    """Hold revisions 20 and 30 of A. Then the history of each name is empty, and the detail of 20 comes."""
     source, run = late
+    start, options, stats = way
     add(source, "20", "20261010")
     text, source.status["20"] = source.status["20"], 404
-    assert run(code=3, held=1) == []
+    source.add("30", "A", "가 조례", "20261011", "제정")
+    assert run(code=3, held=1) == [] and held() == ["20", "30"]
     source.status["20"] = text
-    if other:
-        source.add("", "20", "나 조례", "20261011")
-    source.unlisted.update(row["자치법규일련번호"] for row in source.rows)
-    monkeypatch.setattr(full_lists, "compare", lambda *args: None)
-    assert run(code=3, list_errors=1, held=1) == [] and documents() == ["가 조례"]
+
+    def again(**expected):
+        source.unlisted.update(row["자치법규일련번호"] for row in source.rows)
+        start()
+        return run(*options, code=3, **{**expected, **stats})
+    return source, again, stats
+
+
+@without_full_lists
+@pytest.mark.parametrize("identity", ["", "20", "30"])
+def test_current_list_does_not_replace_the_history_of_a_held_revision(no_history, identity):
+    """The ID of a row without a serial can be the serial of a held revision."""
+    source, again, _ = no_history
+    if identity:
+        source.add("", identity, "나 조례", "20261011")
+    assert again(held=1, **({"list_errors": 1} if identity else {})) == [] and documents() == ["가 조례"]
+
+
+@without_full_lists
+def test_row_without_a_serial_does_not_publish_a_held_revision_of_another_ordinance(no_history):
+    """The run does not select A, but the cache has the detail of its revision 20."""
+    source, again, stats = no_history
+    cache.put_detail("20", source.status["20"].encode(), historical=True)
+    source.rows = [row for row in source.rows if row["자치법규ID"] != "A"]
+    source.add("", "20", "나 조례", "20261011")
+    # Without the full lists, a run without a filter takes each held revision.
+    assert again(list_errors=1, **({"held": 1} if stats else {})) == [] and held() == ["20", "30"]
+
+
+@without_full_lists
+@pytest.mark.parametrize("kind", ["", None])
+def test_held_repeal_without_a_kind_in_the_current_list_is_checked(no_history, kind):
+    source, again, _ = no_history
+    source.rows.append(source.rows.pop(-2))  # The current list has revision 20.
+    assert source.rows[-1]["자치법규일련번호"] == "20"
+    search = fetch_cache.search_ordinances
+
+    def without_kind(**kwargs):
+        result = search(**kwargs)
+        rows = [{key: value for key, value in {**row, "제개정구분명": kind}.items() if value is not None}
+                for row in result["ordinances"]]
+        return {**result, "ordinances": rows}
+    source.remaining.add("A")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fetch_cache, "search_ordinances", without_kind)
+        assert again(held=1) == [] and documents() == ["가 조례"]
+        assert source.requests == ["20"]
