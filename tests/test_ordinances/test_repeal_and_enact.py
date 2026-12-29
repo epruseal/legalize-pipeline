@@ -184,6 +184,7 @@ def test_hold_stays_when_the_early_fetch_stops_with_an_exception(late, monkeypat
     source, _ = late
     add(source, "20", "20261001")
     add(source, "40", "20261010", name="나 조례", identity="B")
+    source.remaining.update("AB")
     source.status.update({"20": 404, "40": 500})
 
     def full_disk(*args, **kwargs):
