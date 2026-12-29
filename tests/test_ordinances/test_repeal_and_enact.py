@@ -276,3 +276,120 @@ def test_other_kinds_get_no_early_detail(late, monkeypatch):  # noqa: F811
     source.add("20", "A", "가 조례", "20260920", "폐지")
     source.add("30", "B", "나 조례", "20261010")
     assert run() == ["20", "30"] and calls == [["20", "30"]]
+
+
+# A held revision that left the history (#286)
+
+
+@pytest.fixture(params=["full", "type", "limit", "no-full-list"])
+def way(request, monkeypatch):
+    """Give the options of a run, and the statistics that this way of the run adds."""
+    if request.param == "no-full-list":
+        return lambda: monkeypatch.setattr(full_lists, "compare", lambda *args: None), [], {"list_errors": 1}
+    return lambda: None, {"full": [], "type": ["--type", "조례"], "limit": ["--limit", "9"]}[request.param], {}
+
+
+@pytest.mark.parametrize("kind", [KIND, "폐지"])
+def test_held_repeal_that_left_the_history_is_not_published(late, way, kind):  # noqa: F811
+    source, run = late
+    start, options, stats = way
+    add(source, "20", "20261010")
+    source.rows[-1]["제개정구분명"] = kind
+    text = source.status["20"].replace(KIND, kind)
+    source.status["20"] = 404
+    source.add("30", "A", "가 조례", "20261011", "제정")
+    source.add("40", "B", "나 조례", "20261011")
+    assert run(code=3, held=1) == ["40"] and held() == ["20", "30"]
+    source.unlisted.add("20")
+    source.status["20"] = text  # The detail contradicts the list.
+    start()
+    assert run(*options, code=3, held=1, **stats) == [] and source.requests.count("20") == 1
+    assert "20" in held()
+    cache.detail_path("20", historical=True).unlink()
+    for number, fault in enumerate([404, 500]):  # Only the ordinance waits when the new request fails.
+        source.status["20"] = fault
+        source.add(str(50 + number), "B", "나 조례", "20261011")
+        assert run(*options, code=3, held=1, **stats) == [str(50 + number)] and "20" in held()
+    source.status["20"] = ABSENT
+    assert run(*options, code=3 if stats else 0, **stats) == ["30"] and "20" not in held()
+
+
+@pytest.mark.parametrize("kind", [KIND, "폐지"])
+def test_held_repeal_that_is_in_the_history_is_published_in_order(late, way, kind):  # noqa: F811
+    source, run = late
+    start, options, stats = way
+    add(source, "20", "20261010")
+    source.rows[-1]["제개정구분명"] = kind
+    text = source.status["20"].replace(KIND, kind)
+    source.status["20"] = 404
+    source.add("30", "A", "가 조례", "20261011", "제정")
+    assert run(code=3, held=1) == []
+    source.status["20"] = text
+    start()
+    assert run(*options, code=3 if stats else 0, **stats) == ["20", "30"]
+    assert source.requests.count("20") == 1
+
+
+def test_run_without_a_held_revision_makes_no_more_requests(late, way):  # noqa: F811
+    source, run = late
+    start, options, stats = way
+    add(source, "20", "20261010")
+    add(source, "21", "20261010", name="나 조례", identity="B")
+    source.unlisted.add("21")
+    source.add("30", "A", "가 조례", "20261011", "제정")
+    source.add("31", "B", "나 조례", "20261011", "제정")
+    start()
+    assert run(*options, code=3 if stats else 0, **stats) == ["20", "30", "31"]
+    assert sorted(source.requests) == ["20", "30", "31"]
+
+
+def test_held_repeal_with_an_old_name_waits_for_the_full_lists(late, way):  # noqa: F811
+    """The search for each name does not find the revision, but the full history list does."""
+    source, run = late
+    start, options, stats = way
+    add(source, "20", "20261010")
+    text, source.status["20"] = source.status["20"], 404
+    source.add("30", "A", "가 조례 (새 이름)", "20261011", "제정")
+    assert run(code=3, held=1) == []
+    source.status["20"] = text
+    start()
+    if options or stats:
+        assert run(*options, code=3, held=1, **stats) == [] and held() == ["20", "30"]
+    else:
+        assert run() == ["20", "30"]
+
+
+@pytest.mark.parametrize("fault, published, stats", [
+    ("listed", [], {"late_limited": 1}), (None, [], {"held": 1}), (404, [], {"held": 1}), (500, [], {"held": 1}),
+    (ABSENT, ["30"], {}),
+], ids=["listed", "detail", "404", "500", "absent"])
+def test_early_held_repeal_without_the_full_lists(late, monkeypatch, fault, published, stats):  # noqa: F811
+    """The run requests the detail only when the history does not have the revision."""
+    source, run = late
+    add(source, "20", "20260920")
+    text, source.status["20"] = source.status["20"], 404
+    source.add("30", "A", "가 조례", "20261011", "제정")
+    assert run(code=3, held=1) == []
+    if fault == "listed":
+        source.status["20"] = text
+    else:
+        source.unlisted.add("20")
+        source.status["20"] = fault or text
+    monkeypatch.setattr(full_lists, "compare", lambda *args: None)
+    assert run(code=3, list_errors=1, **stats) == published
+    assert source.requests == ([] if fault == "listed" else ["20", *published])
+
+
+@pytest.mark.parametrize("other", [False, True], ids=["alone", "with-a-row-without-a-serial"])
+def test_current_list_does_not_replace_the_history_of_a_held_revision(late, monkeypatch, other):  # noqa: F811
+    """The history of each name is empty. The ID of the other ordinance is the serial of the held revision."""
+    source, run = late
+    add(source, "20", "20261010")
+    text, source.status["20"] = source.status["20"], 404
+    assert run(code=3, held=1) == []
+    source.status["20"] = text
+    if other:
+        source.add("", "20", "나 조례", "20261011")
+    source.unlisted.update(row["자치법규일련번호"] for row in source.rows)
+    monkeypatch.setattr(full_lists, "compare", lambda *args: None)
+    assert run(code=3, list_errors=1, held=1) == [] and documents() == ["가 조례"]

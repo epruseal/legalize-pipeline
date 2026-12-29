@@ -461,12 +461,13 @@ def run(
     if compared:
         entries, current_entries, held = compared
         complete = True
-        listed = {entry["자치법규일련번호"] for entry in entries}
+        listed = in_history = {entry["자치법규일련번호"] for entry in entries}
     else:
         if complete_run:
             logger.error("The full lists are not available. This run uses the search period. It holds late ordinances and final repeals.")
         current_entries, complete = fetch_all_current(types, org=org, sborg=sborg, max_entries=limit, date_range=date_range)
         entries, held = fetch_history_for_entries(current_entries, types) if current_entries else ([], set())
+        in_history = set(_current_serials(entries))
         if not entries:
             entries = current_entries
         complete = complete and not complete_run
@@ -506,15 +507,17 @@ def run(
         entries = entries + [entry for entry in pending if entry["자치법규일련번호"] not in selected]
     check_cached = check_fetched = check_errors = 0
     waiting = set()
-    if compared:
-        unlisted = held_before - listed
+    if commit:
+        unlisted = held_before - in_history
         missing_repeals = [row for row in entries if row.get("자치법규일련번호") in unlisted
                            and "폐지" in row.get("제개정구분명", "")]
         if missing_repeals:
             waiting, check_cached, check_fetched, check_errors = _recheck_missing_repeals(missing_repeals, workers)
             blocked = {row["자치법규ID"] for row in missing_repeals if row["자치법규일련번호"] in waiting}
             checked = set(_current_serials(missing_repeals))
-            entries = [row for row in entries if row.get("자치법규일련번호") not in checked and row["자치법규ID"] not in blocked]
+            # The ID of a row without a serial can be the serial of a checked revision.
+            entries = [row for row in entries if (row.get("자치법규일련번호") or row["자치법규ID"]) not in checked
+                       and row["자치법규ID"] not in blocked]
             pending = [row for row in pending if row["자치법규일련번호"] not in checked and row["자치법규ID"] not in blocked]
     import_serials = _import_serials(entries, published, date_range, held=held_before)
     import_serials.extend(serial for serial in _current_serials(pending) if serial not in import_serials)
