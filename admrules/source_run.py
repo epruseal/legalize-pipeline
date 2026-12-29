@@ -413,7 +413,7 @@ class SourceRun:
 
         The last update can have stopped before its commits, and this one can stop there too. The other revisions need
         no record. HEAD, the recovery ledger or a new hold has them, history has their issue, or the source withdrew
-        them. Use this after verify_candidate(), which has the same arguments and finds a lost revision.
+        them. Use this after verify_candidate(), which finds a lost revision.
         """
         from core.publication import publication_state
 

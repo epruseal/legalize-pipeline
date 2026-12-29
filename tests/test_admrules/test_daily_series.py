@@ -1228,6 +1228,24 @@ def test_a_stopped_publication_loses_no_unpublished_revision(tmp_path, monkeypat
     assert world.run() == [] and not released()
 
 
+def test_a_kept_record_loses_a_waiting_revision_and_joins_a_new_release(tmp_path, monkeypatch):
+    """One hold has a late revision and a repeal. The hold of the other rule ends one day later (#278)."""
+    held = dict(a=rev(day=0), b=rev(day=-1), r=repealed(1))
+    world = World(tmp_path, monkeypatch, {
+        "규정": {0: dict(a=rev(day=0)), 1: held, 20: dict(a=B, b=EARLY, r=repealed(1))},
+        "세칙": {1: dict(a=A, r=repealed(1)), 21: dict(a=PAST, r=repealed(1))}, "기준": {}})
+    world.publish_first_day()
+    for world.day in (0, 1):
+        world.run()
+    late, one, two = world.serials["규정", "b"], world.serials["규정", "r"], world.serials["세칙", "r"]
+    for number, (world.day, record) in enumerate([(20, {late, one}), (21, {one, two}), (22, {one, two})], 1):
+        stop_publication(world, tmp_path, monkeypatch, number)
+        assert (number, released()) == (number, record)
+    published, waiting, _, log = run_with_ledger(world)
+    assert (published, waiting) == ("r", "b") and log.count(f"행정규칙일련번호: {two}\n") == 1
+    assert run_with_ledger(world)[:2] == ("", "b") and not released()
+
+
 BEFORE, AGAIN = dict(a=PAST, r=repealed(0, effective=9)), dict(a=PAST, c=rev(day=0))
 # Case: the revisions by day, and then the published and the waiting revisions from the release on day 2.
 ENDS = {
