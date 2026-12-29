@@ -112,7 +112,7 @@ def test_failed_status_read_is_not_a_missing_file(tmp_path, monkeypatch):
     repo = new_repo(tmp_path / "repo", commit="initial")
     head = git(repo, "rev-parse", "HEAD")
     wrap_git(tmp_path, monkeypatch, '*" status --porcelain "*', "kill -KILL $$")
-    with pytest.raises(RuntimeError, match=r"^git status --porcelain -- gone\.md failed \(signal SIGKILL\): $"):
+    with pytest.raises(RuntimeError, match=r"^git status --porcelain --untracked-files=normal -- gone\.md failed \(signal SIGKILL\): $"):
         git_engine.commit_with_historical_date(repo, [Path("gone.md")], "delete", "2026-01-01")
     assert git(repo, "rev-parse", "HEAD") == head
 
@@ -160,7 +160,7 @@ def test_failed_status_read_of_a_staged_deletion_is_an_error(tmp_path, monkeypat
     git(repo, "rm", "-q", "a.md")
     head = git(repo, "rev-parse", "HEAD")
     wrap_git(tmp_path, monkeypatch, '*" status --porcelain "*', action)
-    with pytest.raises(RuntimeError, match=rf"^git status --porcelain -- a\.md failed {status}: "):
+    with pytest.raises(RuntimeError, match=rf"^git status --porcelain --untracked-files=normal -- a\.md failed {status}: "):
         git_engine.commit_with_historical_date(repo, [Path("a.md")], "delete", "2026-01-01")
     assert git(repo, "rev-parse", "HEAD") == head
 
