@@ -105,6 +105,9 @@ def _add_held_rows(entries: list[dict], committed: Collection[str], *, every: bo
     rows = cache.load_held_revisions()
     if not rows:
         return entries, set()
+    # A row without a serial uses its ID as the key. Do not let that key publish a held revision.
+    recorded = {row["자치법규일련번호"] for row in rows}
+    entries = [entry for entry in entries if entry.get("자치법규일련번호") or entry.get("자치법규ID") not in recorded]
     absent = cache.load_no_result_serials()
     listed = {str(entry.get("자치법규일련번호", "")): entry for entry in entries}
     records, waiting = [], []
@@ -461,12 +464,13 @@ def run(
     if compared:
         entries, current_entries, held = compared
         complete = True
-        listed = {entry["자치법규일련번호"] for entry in entries}
+        listed = in_history = {entry["자치법규일련번호"] for entry in entries}
     else:
         if complete_run:
             logger.error("The full lists are not available. This run uses the search period. It holds late ordinances and final repeals.")
         current_entries, complete = fetch_all_current(types, org=org, sborg=sborg, max_entries=limit, date_range=date_range)
         entries, held = fetch_history_for_entries(current_entries, types) if current_entries else ([], set())
+        in_history = set(_current_serials(entries))
         if not entries:
             entries = current_entries
         complete = complete and not complete_run
@@ -506,10 +510,10 @@ def run(
         entries = entries + [entry for entry in pending if entry["자치법규일련번호"] not in selected]
     check_cached = check_fetched = check_errors = 0
     waiting = set()
-    if compared:
-        unlisted = held_before - listed
+    if commit:
+        unlisted = held_before - in_history
         missing_repeals = [row for row in entries if row.get("자치법규일련번호") in unlisted
-                           and "폐지" in row.get("제개정구분명", "")]
+                           and "폐지" in (row.get("제개정구분명") or "폐지")]  # A row without the kind can be a repeal.
         if missing_repeals:
             waiting, check_cached, check_fetched, check_errors = _recheck_missing_repeals(missing_repeals, workers)
             blocked = {row["자치법규ID"] for row in missing_repeals if row["자치법규일련번호"] in waiting}
