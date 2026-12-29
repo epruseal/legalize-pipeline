@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 from core.config import BOT_AUTHOR
-from core.git_engine import commit_exists as branch_has_commit
+from core.git_engine import FOREGROUND_MAINTENANCE, commit_exists as branch_has_commit
 from core.git_engine import historical_commit_env
 
 logger = logging.getLogger(__name__)
@@ -26,7 +26,7 @@ def _run_git(*args: str, cwd: Path, env: dict | None = None) -> str:
     """Run a git command in the given directory and return stdout."""
     merged_env = {**os.environ, **_LITERAL_PATHS, **(env or {})}
     result = subprocess.run(
-        ["git", *args],
+        ["git", *FOREGROUND_MAINTENANCE, *args],
         cwd=cwd,
         capture_output=True,
         text=True,

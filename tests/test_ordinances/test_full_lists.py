@@ -780,7 +780,7 @@ def kill_update(number, command):
             real = subprocess.run
 
             def kill(args, *rest, **kwargs):
-                if args[:2] == ["git", command]:
+                if args[0] == "git" and command in args:
                     os.kill(os.getpid(), number)
                 return real(args, *rest, **kwargs)
             subprocess.run = kill

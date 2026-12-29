@@ -468,6 +468,18 @@ Markdown 변환 규칙:
   다시 실행됩니다. 이는 24시간 동안 실행 중인 작업을 유지하는 방식이 아니며,
   실제 시작 시각은 GitHub 예약 지연과 공유 캐시 작업 대기열에 따라 늦어질 수 있습니다.
 
+## 커밋과 Git 자동 정리
+
+Git은 커밋 뒤에 자동 정리(`git maintenance run --auto`)를 돌립니다. 기본값에서는 정리가 배경에서 돌고, git 2.47은 그동안 HEAD 기록을 정리하며 `HEAD.lock`을 쥡니다. 그때 다음 커밋이 오면 `cannot lock ref 'HEAD'`로 실패할 수 있습니다(#284).
+
+- 수집이 만드는 커밋은 `-c maintenance.autoDetach=false -c gc.autoDetach=false`로 실행해 정리가 끝난 뒤에 돌아옵니다. 값은 `core/git_engine.FOREGROUND_MAINTENANCE`에 있고, `daily-precedent-update.yml`의 커밋은 같은 옵션을 직접 적습니다.
+- 정리를 끄지 않으며 정리를 시작하는 기준(git 2.47에서는 `gc.auto`와 `gc.autoPackLimit`)도 그대로입니다. 정리가 도는 커밋은 그만큼 오래 걸립니다. 정리가 실패해도 커밋은 성공합니다.
+- 이 커밋이 시작한 정리만 기다립니다. 옵션 없이 부른 다른 git이나 강제로 끝난 앞 실행의 정리가 아직 돌고 있으면 커밋이 실패할 수 있습니다. 그 정리가 끝난 뒤 다시 실행합니다.
+- 정리 중에 SIGKILL이나 메모리 부족으로 git이 끝나면 `.git/objects/maintenance.lock`이 남을 수 있습니다. 그 뒤에도 커밋은 되지만 자동 정리는 알림 없이 건너뜁니다. 그 저장소를 쓰는 git 프로세스가 없는지 확인한 뒤 이 파일을 지웁니다.
+- 저장소와 사용자의 git 설정 파일은 바꾸지 않습니다. 이미 준 `GIT_CONFIG_*` 값도 적용되지만, 두 옵션이 같은 이름의 값보다 우선합니다.
+- `git commit`을 새로 부르는 수집 코드는 이 옵션을 함께 씁니다.
+- 재현: `python -m pytest tests/test_core/test_foreground_maintenance.py --basetemp=<새 전용 경로>`
+
 ## compiler 기준본 인수
 
 법령과 행정규칙 update는 공포일 및 발령일 compiler 기준본만 명시적으로 인수합니다. `--compiler-manifest <파일>`과 `--compiler-attachments on|off`를 함께 전달합니다. manifest 기본 위치는 compiler 출력 경로에 `.date-index.json`을 붙인 외부 sidecar입니다. clone은 sidecar를 복사하지 않으므로 위치를 명시해야 합니다. 첨부 선언은 호출자의 입력이며 manifest가 인증하는 값이 아닙니다. ON 선언에는 실제 `--attachments` 또는 `--prepare-attachments` 렌더 모드가 필요합니다. 직접 함수의 준비 옵션도 ON으로 검사하며 OFF 선언과 함께 쓰면 수집 전에 거부합니다. 명시 인수의 dry-run 준비는 기존 첨부 루트에서 읽기 렌더링만 수행합니다. 루트가 없으면 만들지 않고 거부합니다. manifest 없는 종전 dry-run 준비 동작은 유지합니다.

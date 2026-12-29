@@ -146,7 +146,9 @@ jobs:
             removed=$(git diff --cached --name-only --diff-filter=D -- metadata.json stats.json)
             # git commit takes the content of its paths from the work tree. A file that stays there is not deleted.
             rm -f $removed
-            git commit --author="legalize-kr-bot <bot@legalize.kr>" \
+            # The two options keep the automatic maintenance out of the background (#284).
+            git -c maintenance.autoDetach=false -c gc.autoDetach=false \
+              commit --author="legalize-kr-bot <bot@legalize.kr>" \
               -m "chore: stop tracking metadata.json and stats.json" -- .gitignore $removed
           else
             echo "metadata.json/stats.json already absent and gitignored"
