@@ -733,7 +733,7 @@ def _write_current_tree(repo: Path, removals: list[str], writes: dict[str, str])
 def commit_current_tree(repo: Path, removals: list[str], writes: dict[str, str], observed_on: str) -> bool:
     """Change the current tree in one commit without a revision marker. It is not a publication or a repeal."""
     from core.config import BOT_AUTHOR
-    from core.git_engine import _LITERAL_PATHS, historical_commit_env
+    from core.git_engine import _LITERAL_PATHS, FOREGROUND_MAINTENANCE, historical_commit_env
     from core.publication import remember_commit, source_tip
 
     paths = sorted(set(removals) | writes.keys())
@@ -746,7 +746,7 @@ def commit_current_tree(repo: Path, removals: list[str], writes: dict[str, str],
     options = ["--pathspec-from-file=-", "--pathspec-file-nul"]
     subprocess.run([*git, "add", "-A", *options], input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS})
     env = historical_commit_env(observed_on, author=BOT_AUTHOR)
-    subprocess.run([*git, "commit", "-q", "--only", "-m", "build(admrules): 현행 트리 생성", *options],
+    subprocess.run([*git, *FOREGROUND_MAINTENANCE, "commit", "-q", "--only", "-m", "build(admrules): 현행 트리 생성", *options],
                    input=pathspec, check=True, env={**os.environ, **_LITERAL_PATHS, **env})
     remember_commit(repo, previous, paths)  # Without this, the next check reads the complete history again.
     return True

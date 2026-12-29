@@ -18,12 +18,17 @@ logger = logging.getLogger(__name__)
 # Git refuses this setting together with the other two, so an inherited value of them is set to off.
 _LITERAL_PATHS = {"GIT_LITERAL_PATHSPECS": "1", "GIT_GLOB_PATHSPECS": "0", "GIT_ICASE_PATHSPECS": "0"}
 
+# After a commit, Git 2.47 expires the reflog in the background. That process holds HEAD.lock, so the next
+# commit can fail (#284). These options make the commit wait until the automatic maintenance ends.
+# Git 2.46 and earlier read only the second option.
+FOREGROUND_MAINTENANCE = ["-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false"]
+
 
 def _run_git(*args: str, cwd: Path, env: dict | None = None) -> str:
     """Run a git command in cwd and return stdout."""
     merged_env = {**os.environ, **_LITERAL_PATHS, **(env or {})}
     result = subprocess.run(
-        ["git", *args],
+        ["git", *FOREGROUND_MAINTENANCE, *args],
         cwd=cwd,
         capture_output=True,
         text=True,
