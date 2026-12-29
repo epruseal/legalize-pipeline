@@ -8,13 +8,15 @@ from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from xml.etree import ElementTree
 
 import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
-from core.git_engine import commit_exists, file_has_changes, require_own_repository
+from core.git_engine import file_has_changes, require_own_repository
 from core.revision_guard import RevisionGuard
+from core.xml import parse_xml
 
 from . import cache
 from .config import ORDINANCE_REPO
@@ -23,6 +25,7 @@ from .git_engine import SerialIndex, commit_ordinance, commit_ordinance_deletion
 
 logger = logging.getLogger(__name__)
 REPEAL_AND_ENACT = "폐지제정"
+NO_DATE = "1970-01-01"  # The date of a revision without a valid 공포일자.
 
 
 def build_commit_msg(metadata: dict) -> str:
@@ -60,7 +63,7 @@ def _revision_date(metadata: dict) -> str:
     try:
         return datetime.date.fromisoformat(format_date(metadata.get("공포일자", ""))).isoformat()
     except ValueError:
-        return "1970-01-01"
+        return NO_DATE
 
 
 def _sort_key(entry: dict) -> tuple[str, int, str]:
@@ -130,8 +133,12 @@ class _OlderRevision(ValueError):
 
 
 def _field_from_raw(raw: bytes, name: str) -> str:
-    """Return a field of a detail that the parser refuses, or an empty string."""
-    match = re.search(rf"<{name}>\s*(?:<!\[CDATA\[)?\s*([0-9A-Za-z]+)".encode(), raw)
+    """Return a field of a detail that ``parse_ordinance_xml`` refuses, or an empty string."""
+    try:
+        return (parse_xml(raw, context="failed ordinance", strip_nul=True)[0].findtext(f".//{name}") or "").strip()
+    except ElementTree.ParseError:
+        pass
+    match = re.search(rf"<{name}\s*>\s*(?:<!\[CDATA\[)?\s*([0-9A-Za-z]+)".encode(), raw.replace(b"\0", b""))
     return match[1].decode() if match else ""
 
 
@@ -151,7 +158,7 @@ def import_from_cache(
     """Import the cached revisions. ``documents`` is the result of ``_current_paths_by_identity``, if the caller has it.
 
     ``uncommitted`` has the paths of the documents that a killed import left without a commit, and their versions in HEAD.
-    ``check_rendered`` gets the revisions to publish and the ordinances with a failed revision. It returns the approved ones.
+    ``check_rendered`` gets the revisions to publish and the ordinances that a failed revision holds. It returns the approved ones.
     ``note`` is the last paragraph of each commit message.
     ``listed`` has the ``_document_key`` of the list row of each serial. It gives the order of a detail that the parser refuses.
     When a revision fails, the newer ones of its ordinance wait for the next import (#262). ``waiting`` has their serials.
@@ -237,7 +244,8 @@ def _select_candidates(
             serial = cache_key.removeprefix("history/")
             if not historical and serial == cache_key:
                 serial = _field_from_raw(raw, "자치법규일련번호") or serial  # The key of an old cache file is the 자치법규ID.
-            failed[serial] = listed.get(serial) or (_field_from_raw(raw, "자치법규ID"), ())
+            identity, version = listed.get(serial) or (_field_from_raw(raw, "자치법규ID"), ())
+            failed[serial] = identity, () if version[:1] == (NO_DATE,) else version
             continue
 
         # Keep spool failures outside the per-record conversion handlers.
@@ -323,13 +331,15 @@ def _hold_newer(
 def _report_waiting(entries: list[dict], counters: dict[str, int]) -> None:
     for entry in entries:
         counters.setdefault("waiting", []).append(entry["serial"])
-        logger.error("Ordinance ID=%s MST=%s waits, because an older revision failed", entry["ordinance_id"], entry["serial"])
+        logger.error("Ordinance ID=%s MST=%s waits for a failed revision", entry["ordinance_id"], entry["serial"])
 
 
-def _require_commit(repo_dir: Path, paths: list[str], serial: str) -> None:
-    """Raise an error if a commit function made no commit, but the revision has changes and is not in the history."""
-    if (not paths or file_has_changes(repo_dir, [Path(path) for path in paths])) and not commit_exists(
-            repo_dir, f"자치법규일련번호: {serial}"):
+def _require_changes_committed(repo_dir: Path, paths: list[str], serial: str) -> None:
+    """Raise an error if a commit function made no commit, but the revision has changes.
+
+    The caller skips a serial that the history has, so the commit function has no other correct reason.
+    """
+    if not paths or file_has_changes(repo_dir, [Path(path) for path in paths]):
         raise RuntimeError(f"No commit was made for revision {serial}")
 
 
@@ -378,7 +388,7 @@ def _publish(
                         ):
                             counters["committed"] += 1
                         else:
-                            _require_commit(repo_dir, stale_paths, entry["serial"])
+                            _require_changes_committed(repo_dir, stale_paths, entry["serial"])
                     continue
 
                 target = repo_dir / rel_path
@@ -400,7 +410,7 @@ def _publish(
                     ):
                         counters["committed"] += 1
                     else:
-                        _require_commit(repo_dir, [rel_path, *stale_paths], entry["serial"])
+                        _require_changes_committed(repo_dir, [rel_path, *stale_paths], entry["serial"])
         except Exception as error:
             logger.exception("Failed importing ordinance ID=%s", entry["ordinance_id"])
             counters["errors"] += 1

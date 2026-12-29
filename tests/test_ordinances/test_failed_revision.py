@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from ordinances import cache, import_ordinances
-from tests.test_ordinances.test_full_lists import documents, late  # noqa: F401
+from tests.test_ordinances.test_full_lists import documents, late, older_row  # noqa: F401
 from tests.test_ordinances.test_incomplete_lists import world  # noqa: F401
 from tests.test_ordinances.test_not_found import held, period, repository, site  # noqa: F401
 
@@ -67,7 +67,7 @@ def test_newer_revision_waits_for_a_failed_one(late, broken, caplog, step, days)
     source.add("40", "B", "나 조례", days[1])
     broken.add((step, "20"))
     assert run(code=1, missing=1) == ["40"]
-    assert "'waiting': 1" in caplog.text and "Ordinance ID=A MST=30 waits" in caplog.text
+    assert "'waiting': 1" in caplog.text and "Ordinance ID=A MST=30 waits for a failed revision" in caplog.text
     assert run(code=1, missing=1) == [] and clean()
     broken.clear()
     assert run() == ["20", "30"]
@@ -108,12 +108,71 @@ def test_unreadable_detail_holds_only_the_newer_revisions(late):  # noqa: F811
     assert run() == ["30", "40"]
 
 
+@pytest.mark.parametrize("day, version", [("", ()), ("20260230", ()), ("20260920", ("2026-09-20", 20))])
+def test_list_row_without_a_date_does_not_give_the_order(late, day, version):  # noqa: F811
+    source, _ = late
+    source.add("20", "A", "가 조례", day)
+    details, failed = [("20", spoil(source.request("", {"MST": "20"}).content))], {}
+    listed = {"20": import_ordinances._document_key(source.rows[-1])}
+    import_ordinances._select_candidates(None, details, True, {"errors": 0}, failed, listed)
+    assert failed == {"20": ("A", version)}
+
+
+def test_oldest_of_two_failures_decides(late, broken):  # noqa: F811
+    source, run = late
+    for serial, day in (("20", "20260920"), ("30", "20260921"), ("40", "20260922")):
+        source.add(serial, "A", "가 조례", day)
+    broken.update({("render", "20"), ("render", "40")})
+    assert run(code=1, missing=2) == []
+    broken.clear()
+    assert run() == ["20", "30", "40"]
+
+
 def test_error_after_the_commit_does_not_hold_the_newer_revision(late, broken):  # noqa: F811
     source, run = late
     source.add("20", "A", "가 조례", "20260920")
     source.add("30", "A", "가 조례", "20260921")
     broken.add(("after", "20"))
     assert run(code=1) == ["20", "30"]
+
+
+def test_failure_before_the_commit_holds_after_an_error_after_a_commit(late, broken, monkeypatch):  # noqa: F811
+    """The document of revision 20 cannot be read, so the order of revision 30 is not known."""
+    source, run = late
+    for serial, day in (("20", "20260920"), ("30", "20260921"), ("40", "20260922")):
+        source.add(serial, "A", "가 조례", day)
+    broken.add(("after", "20"))
+    read, reads = import_ordinances._frontmatter_from_markdown, []
+
+    def fail_once(path):
+        fields = read(path)
+        if str(fields["자치법규일련번호"]) == "20" and not reads:
+            reads.append(path)
+            raise OSError("read")
+        return fields
+    monkeypatch.setattr(import_ordinances, "_frontmatter_from_markdown", fail_once)
+    assert run(code=1, missing=1) == ["20"] and reads
+
+
+def test_untracked_files_setting_does_not_hide_a_revision_without_a_commit(late, broken):  # noqa: F811
+    source, run = late
+    source.add("20", "B", "나 조례", "20261010")
+    source.add("30", "B", "나 조례", "20261011")
+    subprocess.run(["git", "-C", str(repository()), "config", "status.showUntrackedFiles", "no"], check=True)
+    broken.add(("no commit", "20"))
+    assert run(code=1, missing=1) == []
+    broken.clear()
+    assert run() == ["20", "30"]
+
+
+def test_serial_in_the_text_of_a_repeal_is_not_a_commit(late, monkeypatch):  # noqa: F811
+    """The commit of a repeal can have the text of the source, and the duplicate check then finds the serial in it."""
+    source, run = late
+    source.add("20", "A", "가 조례", "20260920")
+    source.add("30", "A", "가 조례", "20260921")
+    subprocess.run(["git", "-C", str(repository()), "commit", "-q", "--allow-empty", "-m",
+                    "조례: 다 조례 (폐지)\n\n자치법규ID: C\n자치법규일련번호: 5\n\n자치법규일련번호: 20"], check=True)
+    assert run(code=1, missing=1) == []
 
 
 # The repeals
@@ -158,6 +217,26 @@ def test_failed_revision_of_an_approved_repeal_is_not_a_changed_repeal(late, bro
     assert documents() == ["가 조례", "나 조례"]
     broken.clear()
     assert run() == (["30"] if expected else ["20", "30"]) and documents() == ["나 조례"]
+
+
+@pytest.mark.parametrize("step", ["render", "parse"])
+@pytest.mark.parametrize("older, failed", [
+    ([("20", "20261003", "폐지")], "20"),
+    ([("8", "20261002", "폐지"), ("9", "20261003", "일부개정")], "9"),
+], ids=["repeal", "body-after-a-repeal"])
+def test_failure_older_than_the_publication_does_not_hold_the_last_repeal(late, broken, older, failed, step):  # noqa: F811
+    source, run = late
+    source.add("30", "A", "가 조례", "20261005", "제정")
+    assert run() == ["30"]
+    for serial, day, kind in reversed(older):
+        older_row(source, 0, serial, day, 제개정구분명=kind)
+    source.add("40", "A", "가 조례", "20261010", "폐지")
+    if step == "parse":
+        unreadable(source, failed)
+    else:
+        broken.add(("render", failed))
+    expected = {"dropped": len(older) - 1} if len(older) > 1 else {}
+    assert run(code=1, missing=1, **expected) == ["40"] and documents() == []
 
 
 # The import of the cache
@@ -206,13 +285,20 @@ def test_import_continues_after_an_older_revision(imported, site):  # noqa: F811
     assert run(serials=site[1]) == (["20"], 1)
 
 
-def test_import_holds_the_ordinance_of_an_unreadable_detail(imported, site):  # noqa: F811
+@pytest.mark.parametrize("change", [
+    spoil,
+    lambda raw: spoil(raw).replace("<자치법규ID>A<".encode(), "<자치법규ID ><!-- ID -->A<".encode()),
+    lambda raw: spoil(raw).replace("<자치법규ID>".encode(), "<자치법\0규ID>\0".encode()),
+    lambda raw: raw[:raw.index("<조문>".encode())] if "<조문>".encode() in raw else raw[:-20],
+], ids=["number", "space-and-comment", "nul", "incomplete"])
+def test_import_holds_the_ordinance_of_an_unreadable_detail(imported, site, caplog, change):  # noqa: F811
     """No list gives the order, so all the revisions of the ordinance wait."""
     put, run = imported
     put("20", "A", "가 조례", "20260920")
-    put("30", "A", "가 조례", "20260921", change=spoil)
+    put("30", "A", "가 조례", "20260921", change=change)
     put("40", "B", "나 조례", "20260921")
     assert run(serials=site[1]) == (["40"], 1)
+    assert "'waiting': ['20']}" in caplog.text  # Revision 10 is in the history.
     put("30", "A", "가 조례", "20260921")
     assert run(serials=site[1]) == (["20", "30"], 0)
 
@@ -239,3 +325,19 @@ def test_rebuild_holds_the_newer_revisions_and_the_last_repeal(imported, broken,
     assert run(serials=site[1]) == (["20"], 1) and documents() == ["가 조례", "나 조례"]
     broken.clear()
     assert run(serials=site[1]) == (["21", "30", "31"], 0)
+
+
+def test_import_does_not_wait_for_a_committed_revision(imported, site):  # noqa: F811
+    """A copy of a committed revision is damaged now."""
+    put, run = imported
+    put("20", "A", "가 조례", "20260920")
+    cache.put_detail("10", spoil(cache.get_detail("10", historical=True)), historical=True)
+    assert run(serials=site[1]) == (["20"], 1)
+
+
+def test_import_continues_after_a_document_that_is_the_same(imported, site):  # noqa: F811
+    """The commit of revision 10 has no serial, so the import writes the same text again."""
+    put, run = imported
+    subprocess.run(["git", "-C", str(repository()), "commit", "-q", "--amend", "-m", "가 조례\n\n자치법규ID: A"], check=True)
+    put("20", "A", "가 조례", "20260920")
+    assert run(serials=site[1]) == (["20"], 0)

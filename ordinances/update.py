@@ -347,13 +347,21 @@ def _limit_changes(
         advice = "Wait for the full lists." if fallback else "Check them, and then run with a higher --max-late."
         logger.error("Hold %s ordinances with %s revisions from before the search period: the limit is %s. %s",
                      len(identities), len(late), max_late, advice)
-    return excluded, {identity: repeals[identity] for identity in confirmed}, counts
+    # The publication refuses the older repeals, so they are not in the approved sets (#262).
+    approved = full_lists.ending_repeals(_newer(rows, published), published.versions, enactments)
+    return excluded, {identity: approved[identity] for identity in confirmed & approved.keys()}, counts
+
+
+def _newer(rows: list[dict], published: _Publication) -> list[dict]:
+    """Return the rows, or the metadata of the details, that are newer than the publication."""
+    keys = [(row, *_document_key(row)) for row in rows]
+    return [row for row, identity, version in keys if version > published.versions.get(identity, ())]
 
 
 def _changed_repeals(rendered: list[dict], published: _Publication, allowed: dict[str, set[str]]) -> set[str]:
     """Compare the complete approved sets with the revisions that the importer can publish."""
     enactments = {entry["serial"] for entry in rendered if not entry["repeal"]}
-    found = full_lists.ending_repeals([entry["metadata"] for entry in rendered], published.versions, enactments)
+    found = full_lists.ending_repeals(_newer([entry["metadata"] for entry in rendered], published), published.versions, enactments)
     changed = {identity for identity in found.keys() | allowed.keys() if found.get(identity) != allowed.get(identity)}
     if changed:
         logger.error("Hold %s ordinances: the lists and the details do not agree about the repeals: ID=%s. "
@@ -611,8 +619,7 @@ def run(
         serials=selected_serials,
         skip_dedup=False,
         **({"documents": published.documents, "uncommitted": published.uncommitted, "check_rendered": check_rendered,
-            "listed": {row["자치법규일련번호"]: _document_key(row) for row in fetch_entries
-                       if row.get("자치법규일련번호") and row.get("공포일자")}}
+            "listed": {row["자치법규일련번호"]: _document_key(row) for row in fetch_entries if row.get("자치법규일련번호")}}
            if commit and selected_serials else {}),
     )
     refused = set(import_stats.pop("older", ()))
