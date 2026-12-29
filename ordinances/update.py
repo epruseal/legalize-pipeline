@@ -93,6 +93,10 @@ def _is_late(entry: dict, date_range: str) -> bool:
     return "" < _compact_date(entry.get("공포일자", "")) < date_range.partition("~")[0]
 
 
+def _late_serials(rows: list[dict], date_range: str, held: Collection[str]) -> set[str]:
+    return {serial for row in rows if (serial := row.get("자치법규일련번호")) and serial not in held and _is_late(row, date_range)}
+
+
 def _add_held_rows(entries: list[dict], committed: Collection[str], *, every: bool) -> tuple[list[dict], set[str]]:
     """Add the revisions that an earlier run held because of a 404. Also return their serials (#256).
 
@@ -511,52 +515,56 @@ def run(
     holds: dict[str, str] = {}
     requested: set[str] = set()
     fallback = complete_run and not compared
-    if commit:
-        selected = set(import_serials)
-        rows = [entry for entry in entries if entry.get("자치법규일련번호") in selected]
-        # The lists do not have the text that tells whether a repeal-and-enact revision is a repeal. Get its detail
-        # first, and only once. A revision without a usable detail removes no document. The fallback holds each
-        # ordinance with a late revision, so it needs no detail.
-        skipped = {row["자치법규ID"] for row in rows if _is_late(row, date_range)} if fallback else set()
-        enacting = [row for row in rows if row.get("제개정구분명") == REPEAL_AND_ENACT and row["자치법규ID"] not in skipped]
-        if enacting:
-            requested = {row["자치법규일련번호"] for row in enacting}
-            late_enacting = {row["자치법규일련번호"] for row in enacting if _is_late(row, date_range)}
-            counter = fetch_details(enacting, workers=workers, refresh_cached=True, holds=holds, held=held_before | late_enacting)
-            check_cached, check_fetched, check_errors = map(
-                sum, zip((check_cached, check_fetched, check_errors), counter.snapshot()))
-        enactments = requested - _known_repeals(enacting, holds)
-        # A record of a held revision does not prove a repeal. The history list of this run must have it.
-        removed = {identity for identity, repeals in full_lists.ending_repeals(rows, published.versions, enactments).items()
-                   if repeals <= listed and identity not in current_ids}
-        if removed:
-            absent = full_lists.absent_ids(fetch_all_current, removed)
-            complete = absent is not None
-            removed = absent or set()
-        exempt = held_before | set(_current_serials(pending))
-        excluded, allowed, limited = _limit_changes(
-            rows, published, date_range, removed, exempt, max_late, max_repeals, fallback=fallback, enactments=enactments)
-        import_serials = [serial for serial in import_serials if serial not in excluded]
-    import_serial_set = set(import_serials)
-    fetch_entries = [
-        entry
-        for entry in entries
-        if (str(entry.get("자치법규일련번호", "")) or str(entry.get("자치법규ID", ""))) in import_serial_set
-    ]
-    late = {serial for entry in fetch_entries if (serial := entry.get("자치법규일련번호"))
-            and serial not in held_before and _is_late(entry, date_range)} if commit else set()
+    hold_rows: list[dict] = []  # The rows that this run requests, and the rows that wait with them.
+    late: set[str] = set()
     try:
+        if commit:
+            selected = set(import_serials)
+            rows = [entry for entry in entries if entry.get("자치법규일련번호") in selected]
+            # The lists do not have the text that tells whether a repeal-and-enact revision is a repeal. Get its detail
+            # first, and only once. A revision without a usable detail removes no document. The fallback holds each
+            # ordinance with a late revision, so it needs no detail.
+            skipped = {row["자치법규ID"] for row in rows if _is_late(row, date_range)} if fallback else set()
+            enacting = [row for row in rows if row.get("제개정구분명") == REPEAL_AND_ENACT and row["자치법규ID"] not in skipped]
+            if enacting:
+                requested = {row["자치법규일련번호"] for row in enacting}
+                hold_rows = enacting
+                late = _late_serials(hold_rows, date_range, held_before)
+                counter = fetch_details(enacting, workers=workers, refresh_cached=True, holds=holds, held=held_before | late)
+                check_cached, check_fetched, check_errors = map(
+                    sum, zip((check_cached, check_fetched, check_errors), counter.snapshot()))
+            enactments = requested - _known_repeals(enacting, holds)
+            # A record of a held revision does not prove a repeal. The history list of this run must have it.
+            removed = {identity for identity, repeals in full_lists.ending_repeals(rows, published.versions, enactments).items()
+                       if repeals <= listed and identity not in current_ids}
+            if removed:
+                absent = full_lists.absent_ids(fetch_all_current, removed)
+                complete = absent is not None
+                removed = absent or set()
+            exempt = held_before | set(_current_serials(pending))
+            excluded, allowed, limited = _limit_changes(
+                rows, published, date_range, removed, exempt, max_late, max_repeals, fallback=fallback, enactments=enactments)
+            import_serials = [serial for serial in import_serials if serial not in excluded]
+        import_serial_set = set(import_serials)
+        fetch_entries = [
+            entry
+            for entry in entries
+            if (str(entry.get("자치법규일련번호", "")) or str(entry.get("자치법규ID", ""))) in import_serial_set
+        ]
+        # The limits can exclude an early row, but its failure must stay in the record and in the count of the failures.
+        hold_rows = fetch_entries + [row for row in hold_rows if row["자치법규일련번호"] not in import_serial_set]
+        late = _late_serials(hold_rows, date_range, held_before) if commit else set()
         fetch_counter = fetch_details([entry for entry in fetch_entries if entry.get("자치법규일련번호") not in requested],
                                       workers=workers, refresh_cached=commit, holds=holds, held=held_before | late)
     finally:
         holds, overflow = _stop_for_many_errors(holds, late)
         # Also keep the held revisions when the fetch stops with an exception.
-        older = _older_than_publication([entry for entry in fetch_entries
+        older = _older_than_publication([entry for entry in hold_rows
                                          if holds.get(serial := entry.get("자치법규일련번호")) == "HTTP 404"
                                          # The publication itself decides about a revision with a detail.
                                          and cache.get_detail(serial, historical=True) is None], published) if commit else set()
         holds = {serial: reason for serial, reason in holds.items() if serial not in older}
-        recordable = [row for row in fetch_entries if row.get("자치법규일련번호") not in overflow]
+        recordable = [row for row in hold_rows if row.get("자치법규일련번호") not in overflow]
         withheld = _hold_failures(recordable, holds, commit=commit) | older
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     cached += check_cached

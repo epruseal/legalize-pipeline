@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from ordinances import cache, fetch_cache, full_lists, import_ordinances
+from ordinances import cache, fetch_cache, full_lists, import_ordinances, update
 from ordinances.converter import SOURCE_WARNING, parse_ordinance_xml
 from tests.test_ordinances.test_full_lists import documents, late, older_row  # noqa: F401
 from tests.test_ordinances.test_incomplete_lists import world  # noqa: F401
@@ -41,6 +41,7 @@ REPEAL_CASES = [
     (KIND, one(SENTENCE) * 2, False),
     (KIND, one(f"{ARTICLE}\n{SENTENCE}"), False),
     (KIND, one("시험 조례를 폐지한다. 새 조례를 둔다."), False),
+    (KIND, one("새 조례를 둔다. 시험 조례를 폐지한다."), True),  # The rule reads only the end of the line.
     (KIND, "", False),
     ("폐지", one(ARTICLE), True),
     ("타법폐지", one(ARTICLE), True),
@@ -54,12 +55,16 @@ def test_only_one_repeal_sentence_is_a_repeal(kind, articles, repeal):
     assert import_ordinances._is_repeal_detail(parsed) is repeal
 
 
-TWICE = "<조><조문번호>000100</조문번호><조문여부>Y</조문여부><조내용>제1조(목적) 새 조례다.</조내용></조>" * 2
+def numbered(text):
+    return f"<조><조문번호>000100</조문번호><조문여부>Y</조문여부><조내용>{text}</조내용></조>"
 
 
-@pytest.mark.parametrize("articles, enacted", [(TWICE[:len(TWICE) // 2], True), (TWICE, True), (one("옛 조례를 폐지한다."), False)])
-def test_import_replaces_the_text_or_removes_it(tmp_path, monkeypatch, articles, enacted):
-    """A source error stays in the document of an enactment."""
+@pytest.mark.parametrize("articles, enacted, error", [
+    (numbered(ARTICLE), True, False), (numbered(ARTICLE) * 2, True, True),
+    (numbered(SENTENCE), False, False), (numbered("제1조제1조 시험 조례를 폐지한다."), False, True),
+])
+def test_import_replaces_the_text_or_removes_it(tmp_path, monkeypatch, articles, enacted, error):
+    """A source error stays in the document of an enactment, and in the commit of a repeal."""
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(cache, "HISTORY_DIR", tmp_path / "cache/history")
     cache.put_detail("1", detail("1", "옛 조례", "20240101", "제정", one("제1조(목적) 옛 조례다.")).encode(), historical=True)
@@ -73,9 +78,9 @@ def test_import_replaces_the_text_or_removes_it(tmp_path, monkeypatch, articles,
     texts = {path.parent.name: path.read_text() for path in repo.rglob("본문.md")}
     assert list(texts) == (["새 조례"] if enacted else [])
     message = subprocess.check_output(["git", "-C", str(repo), "log", "-1", "--format=%B"], text=True)
-    assert SOURCE_WARNING not in message
+    assert (SOURCE_WARNING in message) is (error and not enacted)
     if enacted:
-        assert "새 조례다." in texts["새 조례"] and (SOURCE_WARNING in texts["새 조례"]) is (articles == TWICE)
+        assert "새 조례다." in texts["새 조례"] and (SOURCE_WARNING in texts["새 조례"]) is error
 
 
 # The update
@@ -152,6 +157,49 @@ def test_error_of_a_detail_of_the_search_period_stops_the_run(late):  # noqa: F8
     source.status["20"] = 500
     source.add("30", "B", "나 조례", "20261010")
     assert run(code=1, missing=2) == [] and documents() == ["가 조례"]
+
+
+@pytest.mark.parametrize("fault, record", [(404, ["20"]), (500, ["20"])])
+def test_failure_of_an_early_detail_stays_in_the_record_with_a_limit(late, fault, record):  # noqa: F811
+    source, run = late
+    add(source, "20", "20260920")
+    source.status["20"] = fault
+    source.add("30", "A", "가 조례", "20261010")
+    source.add("40", "B", "나 조례", "20261010")
+    assert run("--max-late", "0", code=3, held=1, late_limited=1) == ["40"] and held() == record
+    source.unlisted.add("20")
+    assert run(code=3, held=1) == []  # The newer revision waits for it.
+
+
+def test_many_failures_of_early_details_stop_the_run_with_a_limit(late):  # noqa: F811
+    source, run = late
+    for serial in range(100, 111):
+        add(source, str(serial), "20260920")
+        source.status[str(serial)] = 500
+    source.add("200", "B", "나 조례", "20261010")
+    assert run("--max-late", "0", code=1, late_limited=1, missing=1) == [] and held() == []
+
+
+def test_hold_stays_when_the_early_fetch_stops_with_an_exception(late, monkeypatch):  # noqa: F811
+    source, _ = late
+    add(source, "20", "20261001")
+    add(source, "40", "20261010", name="나 조례", identity="B")
+    source.status.update({"20": 404, "40": 500})
+
+    def full_disk(*args, **kwargs):
+        raise OSError("No space left on device")
+    monkeypatch.setattr(fetch_cache, "append_failure", full_disk)
+    with pytest.raises(OSError, match="No space"):
+        update.main()
+    assert held() == ["20"]
+
+
+def test_detail_that_cannot_be_read_removes_no_document(late, caplog):  # noqa: F811
+    source, run = late
+    add(source, "20", "20260920", numbered(SENTENCE).replace("000100", "²"))
+    source.add("30", "B", "나 조례", "20261010")
+    assert run(code=1, missing=1) == ["30"] and documents() == ["가 조례", "나 조례"]
+    assert "Cannot read the text of ordinance MST=20" in caplog.text
 
 
 def test_old_detail_does_not_replace_a_failed_one(late):  # noqa: F811
