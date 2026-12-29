@@ -105,6 +105,9 @@ def _add_held_rows(entries: list[dict], committed: Collection[str], *, every: bo
     rows = cache.load_held_revisions()
     if not rows:
         return entries, set()
+    # A row without a serial uses its ID as the key. Do not let that key publish a held revision.
+    recorded = {row["자치법규일련번호"] for row in rows}
+    entries = [entry for entry in entries if entry.get("자치법규일련번호") or entry.get("자치법규ID") not in recorded]
     absent = cache.load_no_result_serials()
     listed = {str(entry.get("자치법규일련번호", "")): entry for entry in entries}
     records, waiting = [], []
@@ -347,13 +350,21 @@ def _limit_changes(
         advice = "Wait for the full lists." if fallback else "Check them, and then run with a higher --max-late."
         logger.error("Hold %s ordinances with %s revisions from before the search period: the limit is %s. %s",
                      len(identities), len(late), max_late, advice)
-    return excluded, {identity: repeals[identity] for identity in confirmed}, counts
+    # The publication refuses the older repeals, so they are not in the approved sets (#262).
+    approved = full_lists.ending_repeals(_newer(rows, published), published.versions, enactments)
+    return excluded, {identity: approved[identity] for identity in confirmed & approved.keys()}, counts
+
+
+def _newer(rows: list[dict], published: _Publication) -> list[dict]:
+    """Return the rows, or the metadata of the details, that are newer than the publication."""
+    keys = [(row, *_document_key(row)) for row in rows]
+    return [row for row, identity, version in keys if version > published.versions.get(identity, ())]
 
 
 def _changed_repeals(rendered: list[dict], published: _Publication, allowed: dict[str, set[str]]) -> set[str]:
     """Compare the complete approved sets with the revisions that the importer can publish."""
     enactments = {entry["serial"] for entry in rendered if not entry["repeal"]}
-    found = full_lists.ending_repeals([entry["metadata"] for entry in rendered], published.versions, enactments)
+    found = full_lists.ending_repeals(_newer([entry["metadata"] for entry in rendered], published), published.versions, enactments)
     changed = {identity for identity in found.keys() | allowed.keys() if found.get(identity) != allowed.get(identity)}
     if changed:
         logger.error("Hold %s ordinances: the lists and the details do not agree about the repeals: ID=%s. "
@@ -453,12 +464,13 @@ def run(
     if compared:
         entries, current_entries, held = compared
         complete = True
-        listed = {entry["자치법규일련번호"] for entry in entries}
+        listed = in_history = {entry["자치법규일련번호"] for entry in entries}
     else:
         if complete_run:
             logger.error("The full lists are not available. This run uses the search period. It holds late ordinances and final repeals.")
         current_entries, complete = fetch_all_current(types, org=org, sborg=sborg, max_entries=limit, date_range=date_range)
         entries, held = fetch_history_for_entries(current_entries, types) if current_entries else ([], set())
+        in_history = set(_current_serials(entries))
         if not entries:
             entries = current_entries
         complete = complete and not complete_run
@@ -498,10 +510,10 @@ def run(
         entries = entries + [entry for entry in pending if entry["자치법규일련번호"] not in selected]
     check_cached = check_fetched = check_errors = 0
     waiting = set()
-    if compared:
-        unlisted = held_before - listed
+    if commit:
+        unlisted = held_before - in_history
         missing_repeals = [row for row in entries if row.get("자치법규일련번호") in unlisted
-                           and "폐지" in row.get("제개정구분명", "")]
+                           and "폐지" in (row.get("제개정구분명") or "폐지")]  # A row without the kind can be a repeal.
         if missing_repeals:
             waiting, check_cached, check_fetched, check_errors = _recheck_missing_repeals(missing_repeals, workers)
             blocked = {row["자치법규ID"] for row in missing_repeals if row["자치법규일련번호"] in waiting}
@@ -584,8 +596,8 @@ def run(
         withheld |= late_older
         selected_serials = [serial for serial in selected_serials if serial not in withheld]
 
-    def check_rendered(rendered: list[dict]) -> list[dict]:
-        blocked = {row["자치법규ID"] for row in fetch_entries if row.get("자치법규일련번호") in holds}
+    def check_rendered(rendered: list[dict], failed: set[str]) -> list[dict]:
+        blocked = failed | {row["자치법규ID"] for row in fetch_entries if row.get("자치법규일련번호") in holds}
         expected = {identity: group for identity, group in allowed.items() if identity not in blocked}
         changed = _changed_repeals(rendered, published, expected)
         if changed:
@@ -610,12 +622,15 @@ def run(
         commit=commit,
         serials=selected_serials,
         skip_dedup=False,
-        **({"documents": published.documents, "uncommitted": published.uncommitted, "check_rendered": check_rendered}
+        **({"documents": published.documents, "uncommitted": published.uncommitted, "check_rendered": check_rendered,
+            "listed": {row["자치법규일련번호"]: _document_key(row) for row in fetch_entries if row.get("자치법규일련번호")}}
            if commit and selected_serials else {}),
     )
     refused = set(import_stats.pop("older", ()))
     import_stats["errors"] -= len(refused)
     older |= refused
+    behind = set(import_stats.pop("waiting", ()))  # They are newer than a failed revision (#262).
+    withheld |= behind
     for entry in fetch_entries:
         if entry.get("자치법규일련번호") in older:
             logger.warning("Drop ordinance ID=%s MST=%s: a newer revision is published. Only a rebuild can add this revision.",
@@ -635,6 +650,7 @@ def run(
         **({"dropped": len(dropped)} if dropped else {}),
         **limited,
         **({"late_older": len(late_older)} if late_older else {}),  # This does not fail the run.
+        **({"waiting": len(behind)} if behind else {}),
         **import_stats,
     }
     if commit:
@@ -685,7 +701,7 @@ def main() -> None:
     report_partial_fetch("Ordinances", stats)
     failed = stats["errors"] or stats["fetch_errors"] or stats.get("missing", 0)
     names = ("list_errors", "held", "dropped")
-    limited = {name: stats[name] for name in ("late_limited", "repeals_limited", "repeals_changed") if name in stats}
+    limited = {name: stats[name] for name in ("late_limited", "repeals_limited", "repeals_changed", "waiting") if name in stats}
     if failed or limited or any(stats.get(name, 0) for name in names):
         counts = {name: stats.get(name, 0) for name in ("errors", "missing", "fetch_errors", *names)} | limited
         message = "Ordinance update failed: " + ", ".join(f"{name}={count}" for name, count in counts.items())
