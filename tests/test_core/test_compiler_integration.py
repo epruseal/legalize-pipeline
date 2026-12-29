@@ -67,7 +67,7 @@ def compile_baseline(root, corpus, sources, *, attachments=None, selected='123')
     for serial, raw in sources.items():
         (detail / (serial + '.xml')).write_bytes(raw)
     if corpus == 'admrules':
-        (cache / 'current_snapshot.json').write_text(json.dumps({'schema_version': 1, 'observed_on': '2025-01-01', 'rules': {'ABC': selected}}))
+        (cache / 'current_snapshot.json').write_text(json.dumps({'schema_version': 1, 'observed_on': '2025-01-01', 'rules': selected if isinstance(selected, dict) else {'ABC': selected}}))
     bare = root / 'baseline.git'
     manifest = root / 'manifest.json'
     command = [str(binary), str(cache), '-o', str(bare), '--manifest', str(manifest)]
@@ -212,3 +212,52 @@ def test_real_admin_current_selection_transition(environment, monkeypatch, mode,
         assert stats['committed'] == stats['snapshot_committed'] == 0
         assert int(git(repo, 'rev-list', '--count', 'HEAD')) == before + 1
         assert not git(repo, 'status', '--porcelain')
+
+
+def test_real_admin_exchanged_names_keep_the_compiler_paths(tmp_path, monkeypatch):
+    """The compiler gives two rules that exchanged their names the plain paths. The daily update keeps them (#260).
+
+    The history has both current bodies at a path with a suffix, because the other rule had the name first.
+    """
+    from functools import partial
+
+    from admrules import fetch_cache, update
+    from admrules.converter import xml_to_markdown
+    from tests.test_admrules.test_daily_series import PATH, TREE, World, rev
+
+    title, first, second = '규정', '{} 하나', '{} 둘'
+    past = dict(a=rev(name=first, state='past'), b=rev('C', name=second, state='past'))
+    days = {
+        0: past | dict(c=rev(day=0, name=second), r=rev('C', day=0, name=first)),
+        2: past | dict(c=rev(day=0, name=second, file='정정한 서식'), r=rev('C', day=0, name=first, file='정정한 서식')),
+        3: past | dict(c=rev(day=0, name=second, state='past'), r=rev('C', day=0, name=first, file='정정한 서식'),
+                       d=rev(day=3, name=second)),
+    }
+    world = World(tmp_path, monkeypatch, {title: days})
+    monkeypatch.setattr(fetch_cache, 'CYCLE_DAYS', 1)  # Each update receives the current details again.
+    serials = {key: serial for (_, key), serial in world.serials.items()} | {'d': '1009'}
+    world.serials[title, 'd'] = serials['d']
+    sources = {serial: world.source(serial) for _, _, serial, _ in world.revisions()}
+    current = {world.identity(title, item): serial for _, _, serial, item in world.revisions() if item.state == 'current'}
+    world.repo, _, manifest = compile_baseline(tmp_path, 'admrules', sources, selected=current)
+    monkeypatch.setattr(update, 'run', partial(update.run, compiler_manifest=manifest, compiler_attachments='off'))
+
+    plain = {key: PATH.format(name.format(title)) for key, name in (('c', second), ('r', first), ('d', second))}
+    history = git(world.repo, '-c', 'core.quotePath=false', 'log', '--no-renames', '--format=', '--name-only').decode()
+    assert all(f'{plain[key]}_제1호/본문.md' in history for key in 'cr')
+
+    def documents(keys):
+        return {serials[key]: (plain[key], xml_to_markdown(world.source(serials[key])).encode()) for key in keys}
+
+    # Day: the serials that the update publishes, whether it corrects the tree, and the documents after it.
+    expected = [('', False, 'cr'), ('', False, 'cr'), ('', True, 'cr'), ('d', False, 'rd'), ('', False, 'rd')]
+    with rendering_disabled():
+        assert world.documents() == documents('cr')
+        for world.day, (new, corrected, keys) in enumerate(expected):
+            head = git(world.repo, 'rev-parse', 'HEAD')
+            commits = world.run()
+            assert (world.day, [serial for _, serial, _ in commits if serial]) == (world.day, [serials[key] for key in new])
+            assert (world.day, [subject for subject, serial, _ in commits if not serial]) == (world.day, [TREE] * corrected)
+            assert (git(world.repo, 'rev-parse', 'HEAD') == head) is not bool(commits)
+            assert not world.held()
+            assert world.documents() == documents(keys)

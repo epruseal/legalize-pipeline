@@ -21,7 +21,9 @@ and the Rust `admrule-kr-compiler`.
   The pipeline selects `nw=1` rows marked `현행`, excluding explicit repeals.
   It also retains absent candidates after live detail confirmation of `현행여부=Y`.
   The snapshot records these source discrepancies in `supplemental`.
-  Python and Rust restore the same selected paths and bytes.
+  Python and Rust restore the same selected bytes. Their paths can differ if a rule
+  has a name that another rule published first. See "전체 만들기와 compiler의 경로 차이"
+  in `README.md`.
   YAML strings do not wrap at a fixed width. Strings with line breaks or control
   characters use escaped double quotes, so attachment titles preserve their values.
   `소관부처명_원문` follows `기관경로` in both implementations.
@@ -99,6 +101,11 @@ and the Rust `admrule-kr-compiler`.
   `발령번호` is empty, use `행정규칙일련번호`. Path ownership across revisions
   is tracked by the history identity above, so a name change for the same
   `행정규칙ID` removes the previous path.
+  In a full build, the first rule in the text order of the serials owns the plain
+  name in the history, and no later change releases it. Rust also counts repeal
+  revisions, and Python does not. In the current tree, Rust gives the plain name to
+  the selected revision whose serial is first in text order. A full Python build
+  keeps the published paths. The daily update keeps the current paths.
 - `발령일자` is the future Git author date source. Dates before 1970-01-01 are
   clamped to 1970-01-01 in frontmatter with `발령일자보정: true` and the raw
   API text preserved in `발령일자원문`.
