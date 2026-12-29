@@ -3,16 +3,20 @@
 import argparse
 import datetime
 import logging
+import re
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from xml.etree import ElementTree
 
 import yaml
 
 from core.attachments import AttachmentCacheError, add_rendering_argument, apply_rendering_argument
 from core.atomic_io import atomic_write_text
-from core.git_engine import require_own_repository
+from core.git_engine import file_has_changes, require_own_repository
 from core.revision_guard import RevisionGuard
+from core.xml import parse_xml
 
 from . import cache
 from .config import ORDINANCE_REPO
@@ -21,6 +25,7 @@ from .git_engine import SerialIndex, commit_ordinance, commit_ordinance_deletion
 
 logger = logging.getLogger(__name__)
 REPEAL_AND_ENACT = "폐지제정"
+NO_DATE = "1970-01-01"  # The date of a revision without a valid 공포일자.
 
 
 def build_commit_msg(metadata: dict) -> str:
@@ -58,7 +63,7 @@ def _revision_date(metadata: dict) -> str:
     try:
         return datetime.date.fromisoformat(format_date(metadata.get("공포일자", ""))).isoformat()
     except ValueError:
-        return "1970-01-01"
+        return NO_DATE
 
 
 def _sort_key(entry: dict) -> tuple[str, int, str]:
@@ -123,6 +128,20 @@ def _current_paths_by_identity(repo_dir: Path) -> dict[str, list[str]]:
     return paths
 
 
+class _OlderRevision(ValueError):
+    """The repository has a newer revision. This is not a failure of the revision, so the next ones do not wait."""
+
+
+def _field_from_raw(raw: bytes, name: str) -> str:
+    """Return a field of a detail that ``parse_ordinance_xml`` refuses, or an empty string."""
+    try:
+        return (parse_xml(raw, context="failed ordinance", strip_nul=True)[0].findtext(f".//{name}") or "").strip()
+    except ElementTree.ParseError:
+        pass
+    match = re.search(rf"<{name}\s*>\s*(?:<!\[CDATA\[)?\s*([0-9A-Za-z]+)".encode(), raw.replace(b"\0", b""))
+    return match[1].decode() if match else ""
+
+
 def import_from_cache(
     repo_dir: Path = ORDINANCE_REPO,
     *,
@@ -132,22 +151,27 @@ def import_from_cache(
     skip_dedup: bool = False,
     documents: dict[str, list[str]] | None = None,
     uncommitted: dict[str, tuple | None] | None = None,
-    check_rendered: Callable[[list[dict]], list[dict]] | None = None,
+    check_rendered: Callable[[list[dict], set[str]], list[dict]] | None = None,
     note: str = "",
+    listed: dict[str, tuple[str, tuple]] | None = None,
 ) -> dict[str, int]:
     """Import the cached revisions. ``documents`` is the result of ``_current_paths_by_identity``, if the caller has it.
 
     ``uncommitted`` has the paths of the documents that a killed import left without a commit, and their versions in HEAD.
+    ``check_rendered`` gets the revisions to publish and the ordinances that a failed revision holds. It returns the approved ones.
     ``note`` is the last paragraph of each commit message.
+    ``listed`` has the ``_document_key`` of the list row of each serial. It gives the order of a detail that the parser refuses.
+    When a revision fails, the newer ones of its ordinance wait for the next import (#262). ``waiting`` has their serials.
     """
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     if commit:
         require_own_repository(repo_dir)
     repo_dir.mkdir(parents=True, exist_ok=True)
     reset_path_registry()
+    failed: dict[str, tuple[str, tuple]] = {}  # The ordinance and the version of each revision that failed. () is not known.
     with TemporaryDirectory(prefix=".ordinance-import-", dir=repo_dir.parent) as directory:
         details = iter_cached_entries(limit, serials)
-        candidates = _select_candidates(Path(directory), details, serials is not None, counters)
+        candidates = _select_candidates(Path(directory), details, serials is not None, counters, failed, listed or {})
         if not candidates:
             documents = {}
         elif documents is None:
@@ -157,17 +181,24 @@ def import_from_cache(
         older = {identity: paths[1:] for identity, paths in documents.items() if paths[1:]} if commit else {}
         guard = RevisionGuard(repo_dir, _document_key, latest_paths, commit=commit and bool(candidates), older=older)
         reset_path_registry(guard.lost_owners() | {path: identity for identity, paths in documents.items() for path in paths})
-        entries = _render_candidates(candidates, counters)
+        entries = _render_candidates(candidates, counters, failed)
+        index = SerialIndex() if commit and not skip_dedup else None
+        history = committed_metadata(repo_dir, index=index) if commit and entries else (set(), {})
+        published = partial(_published_version, repo_dir, latest_paths, uncommitted or {}, guard, history[1])
+        held: set[str] = set()
+        if commit and failed:
+            entries, held = _hold_newer(entries, failed, set() if skip_dedup else history[0], published, counters)
         if check_rendered is not None:
-            entries = check_rendered(entries)
+            entries = check_rendered(entries, held)
         if entries:
-            _publish(repo_dir, entries, latest_paths, counters, guard, commit=commit, skip_dedup=skip_dedup,
-                     uncommitted=uncommitted or {}, note=note)
+            _publish(repo_dir, entries, published, counters, guard, commit=commit, skip_dedup=skip_dedup,
+                     committed_serials=history[0], index=index, note=note)
     return counters
 
 
 def _select_candidates(
     spool: Path, details: Iterator[tuple[str, bytes]], historical: bool, counters: dict[str, int],
+    failed: dict[str, tuple[str, tuple]], listed: dict[str, tuple[str, tuple]],
 ) -> dict[str, dict]:
     candidates: dict[str, dict] = {}
     for cache_key, raw in details:
@@ -210,6 +241,11 @@ def _select_candidates(
         except Exception:
             logger.exception("Failed parsing ordinance cache_key=%s", cache_key)
             counters["errors"] += 1
+            serial = cache_key.removeprefix("history/")
+            if not historical and serial == cache_key:
+                serial = _field_from_raw(raw, "자치법규일련번호") or serial  # The key of an old cache file is the 자치법규ID.
+            identity, version = listed.get(serial) or (_field_from_raw(raw, "자치법규ID"), ())
+            failed[serial] = identity, () if version[:1] == (NO_DATE,) else version
             continue
 
         # Keep spool failures outside the per-record conversion handlers.
@@ -223,7 +259,9 @@ def _select_candidates(
     return candidates
 
 
-def _render_candidates(candidates: dict[str, dict], counters: dict[str, int]) -> list[dict]:
+def _render_candidates(
+    candidates: dict[str, dict], counters: dict[str, int], failed: dict[str, tuple[str, tuple]],
+) -> list[dict]:
     entries = []
     for serial in sorted(candidates):
         candidate = candidates[serial]
@@ -239,6 +277,7 @@ def _render_candidates(candidates: dict[str, dict], counters: dict[str, int]) ->
         except Exception:
             logger.exception("Failed rendering ordinance cache_key=%s", candidate["cache_key"])
             counters["errors"] += 1
+            failed[serial] = candidate["identity"], _document_key(candidate["metadata"])[1]
         else:
             # Replace the XML snapshot only after rendering succeeds.
             if not candidate["repeal"]:
@@ -248,16 +287,75 @@ def _render_candidates(candidates: dict[str, dict], counters: dict[str, int]) ->
     return entries
 
 
+def _published_version(
+    repo_dir: Path, latest_paths: dict[str, str], uncommitted: dict[str, tuple | None], guard: RevisionGuard,
+    history: dict[str, tuple], identity: str,
+) -> tuple:
+    """Return the newest published version of the ordinance now, or ``()``."""
+    published = history.get(identity)
+    previous_path = latest_paths.get(identity)
+    if previous_path in uncommitted:
+        published = uncommitted[previous_path] or published
+    elif guard.commit and previous_path:
+        published = _document_key(_frontmatter_from_markdown(repo_dir / previous_path))[1]
+    return max(published or (), guard.newest_lost(identity))
+
+
+def _hold_newer(
+    entries: list[dict], failed: dict[str, tuple[str, tuple]], committed: set[str], published: Callable[[str], tuple],
+    counters: dict[str, int],
+) -> tuple[list[dict], set[str]]:
+    """Remove the revisions that are newer than a failed one. The publication would refuse the failed one after them (#262).
+
+    Also return the ordinances with such a failed revision.
+    A repeal that is then the last revision also waits, because it would remove the document.
+    """
+    ready = {entry["serial"] for entry in entries} | committed  # Another copy of the detail can be correct.
+    first: dict[str, tuple] = {}
+    for serial, (identity, version) in failed.items():
+        if serial not in ready and not (version and version < published(identity)):
+            first[identity] = min(first.get(identity, version), version)
+    waiting = []
+    for identity, version in first.items():
+        group = sorted((entry for entry in entries if entry["identity"] == identity and entry["serial"] not in committed),
+                       key=_sort_key)
+        rest = [entry for entry in group if _sort_key(entry)[:2] < version]
+        while rest and rest[-1]["repeal"]:
+            rest.pop()
+        waiting += group[len(rest):]
+    _report_waiting(waiting, counters)
+    serials = {entry["serial"] for entry in waiting}
+    return [entry for entry in entries if entry["serial"] not in serials], set(first)
+
+
+def _report_waiting(entries: list[dict], counters: dict[str, int]) -> None:
+    for entry in entries:
+        counters.setdefault("waiting", []).append(entry["serial"])
+        logger.error("Ordinance ID=%s MST=%s waits for a failed revision", entry["ordinance_id"], entry["serial"])
+
+
+def _require_changes_committed(repo_dir: Path, paths: list[str], serial: str) -> None:
+    """Raise an error if a commit function made no commit, but the revision has changes.
+
+    The caller skips a serial that the history has, so the commit function has no other correct reason.
+    """
+    if not paths or file_has_changes(repo_dir, [Path(path) for path in paths]):
+        raise RuntimeError(f"No commit was made for revision {serial}")
+
+
 def _publish(
-    repo_dir: Path, entries: list[dict], latest_paths: dict[str, str], counters: dict[str, int], guard: RevisionGuard,
-    *, commit: bool, skip_dedup: bool, uncommitted: dict[str, tuple | None], note: str,
+    repo_dir: Path, entries: list[dict], published_version: Callable[[str], tuple], counters: dict[str, int], guard: RevisionGuard,
+    *, commit: bool, skip_dedup: bool, committed_serials: set[str], index: SerialIndex | None, note: str,
 ) -> None:
-    index = SerialIndex() if commit and not skip_dedup else None
-    committed_serials, published_versions = committed_metadata(repo_dir, index=index) if commit else (set(), {})
+    failed: set[str] = set()
     for entry in sorted(entries, key=_sort_key):
         if not skip_dedup and entry["serial"] in committed_serials:
             counters["skipped"] += 1
             continue
+        if entry["identity"] in failed:
+            _report_waiting([entry], counters)
+            continue
+        guard.committed = False
         if entry["repeal"]:
             source = entry["source"].read_bytes().decode("utf-8") if commit and "source" in entry else ""
         else:
@@ -265,17 +363,10 @@ def _publish(
         try:
             meta = entry["metadata"]
             rel_path = entry["rel_path"]
-            previous_path = latest_paths.get(entry["identity"])
-            published = published_versions.get(entry["identity"])
-            if previous_path in uncommitted:
-                published = uncommitted[previous_path] or published
-            elif commit and previous_path:
-                current = _frontmatter_from_markdown(repo_dir / previous_path)
-                published = _document_key(current)[1]
-            published = max(published or (), guard.newest_lost(entry["identity"]))
+            published = published_version(entry["identity"])
             if published and published > _sort_key(entry)[:2]:
                 counters.setdefault("older", []).append(entry["serial"])  # ordinances.update does not stop for it (#256).
-                raise ValueError(
+                raise _OlderRevision(
                     f"Older revision {entry['serial']} would replace a newer ordinance; "
                     "rebuild its history in an isolated repository before publication"
                 )
@@ -296,6 +387,8 @@ def _publish(
                             preserve_message=bool(source),
                         ):
                             counters["committed"] += 1
+                        else:
+                            _require_changes_committed(repo_dir, stale_paths, entry["serial"])
                     continue
 
                 target = repo_dir / rel_path
@@ -316,9 +409,13 @@ def _publish(
                         stale_paths=stale_paths,
                     ):
                         counters["committed"] += 1
-        except Exception:
+                    else:
+                        _require_changes_committed(repo_dir, [rel_path, *stale_paths], entry["serial"])
+        except Exception as error:
             logger.exception("Failed importing ordinance ID=%s", entry["ordinance_id"])
             counters["errors"] += 1
+            if commit and not guard.committed and not isinstance(error, _OlderRevision):
+                failed.add(entry["identity"])
 
 
 def main() -> None:

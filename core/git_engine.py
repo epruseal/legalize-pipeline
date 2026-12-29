@@ -41,7 +41,8 @@ def _run_git(*args: str, cwd: Path, env: dict | None = None) -> str:
 
 def file_has_changes(repo_dir: Path, file_paths: list[Path]) -> bool:
     """Check whether any path has uncommitted changes or is untracked."""
-    args = ["status", "--porcelain", "--", *[str(p) for p in file_paths]]
+    # Do not let status.showUntrackedFiles hide a new file.
+    args = ["status", "--porcelain", "--untracked-files=normal", "--", *[str(p) for p in file_paths]]
     return bool(_run_git(*args, cwd=repo_dir))
 
 
