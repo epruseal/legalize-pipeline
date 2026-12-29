@@ -220,6 +220,12 @@ def repeal_only_in_the_list(source):
     return ["A"]
 
 
+def repeal_only_in_the_detail(source):
+    source.status["10"] = source.request("", {"MST": "10"}).content.decode().replace("일부개정", "폐지제정")
+    assert "폐지제정" in source.status["10"]
+    return ["A"]
+
+
 def quoted_revision_of_another_document(source):
     """The same as the case before, but with other quotes."""
     path = next(path for path in repository().rglob("본문.md") if "가 조례" in str(path))
@@ -269,7 +275,7 @@ def newer_revision_in_the_history(source):
     (wrong_id, "has 0 rows of ordinance ID=X"), (has_a_document, "ID=B MST=20 has a document"),
     (not_in_the_history, "No commit names MST=60"), (incomplete_list, "Cannot get the full current list"),
     (failed_detail, "MST=10: HTTPError"), (absent_detail, "MST=10: NoResultError"), (other_day, "MST=10: RuntimeError"),
-    (other_id, "MST=10: RuntimeError"), (repeal_and_enact, "MST=10 is a repeal"), (repeal_only_in_the_list, "MST=10 is a repeal"), (used_path, "path of a document to restore is in use"), (changed_document, "differ from HEAD"),
+    (other_id, "MST=10: RuntimeError"), (repeal_and_enact, "MST=10 is a repeal"), (repeal_only_in_the_list, "MST=10 is a repeal"), (repeal_only_in_the_detail, "MST=10 is a repeal"), (used_path, "path of a document to restore is in use"), (changed_document, "differ from HEAD"),
     (revision_of_another_document, "ID=A MST=20 has a document"),
     (quoted_revision_of_another_document, "ID=A MST=20 has a document"), (has_an_older_document, "ID=A MST=10 has a document"),
     (newer_revision_in_the_history, "newer revision of ordinance ID=A"),
@@ -290,6 +296,13 @@ def test_two_rows_of_an_ordinance_change_nothing(overwritten, monkeypatch):
     with pytest.raises(SystemExit, match="has 2 rows of ordinance ID=A"):
         restore.restore(repository(), ["A"], commit=True)
     assert git("rev-parse", "HEAD") == before
+
+
+def test_import_without_a_commit_is_not_a_success(overwritten, monkeypatch, caplog):
+    monkeypatch.setattr(restore, "import_from_cache", lambda *args, **kwargs: {"errors": 0})
+    with pytest.raises(SystemExit):
+        restore.restore(repository(), ["A"], commit=True)
+    assert "only with these ordinances: A" in caplog.text
 
 
 def test_other_changed_files_stay(overwritten):
