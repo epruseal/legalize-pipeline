@@ -48,7 +48,10 @@ def make_maintenance_due(repo: Path) -> None:
     """Make the next commit start the automatic maintenance, which is slow and runs in the background."""
     for name in ("maintenance.autoDetach", "gc.autoDetach"):
         git(repo, "config", name, "true")
-    git(repo, "config", "gc.autoPackLimit", "1")
+    # Git 2.56 has another default strategy that does not read gc.autoPackLimit. The user can change the other two.
+    for name, value in {"maintenance.strategy": "gc", "gc.autoPackLimit": "1", "gc.auto": "6700",
+                        "core.hooksPath": str(repo / ".git" / "hooks")}.items():
+        git(repo, "config", name, value)
     for name in ("first", "second"):
         git(repo, "-c", "gc.auto=0", "commit", "-q", "--allow-empty", "-m", name)
         git(repo, "repack", "-q", "-d")

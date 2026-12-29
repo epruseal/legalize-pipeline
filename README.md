@@ -470,10 +470,12 @@ Markdown 변환 규칙:
 
 ## 커밋과 Git 자동 정리
 
-Git은 커밋 뒤에 자동 정리(`git maintenance run --auto`)를 돌립니다. 기본값에서는 정리가 배경에서 돌고, git 2.47은 그동안 HEAD 기록을 정리하며 `HEAD.lock`을 쥡니다. 그때 다음 커밋이 오면 `cannot lock ref 'HEAD'`로 실패합니다(#284).
+Git은 커밋 뒤에 자동 정리(`git maintenance run --auto`)를 돌립니다. 기본값에서는 정리가 배경에서 돌고, git 2.47은 그동안 HEAD 기록을 정리하며 `HEAD.lock`을 쥡니다. 그때 다음 커밋이 오면 `cannot lock ref 'HEAD'`로 실패할 수 있습니다(#284).
 
 - 수집이 만드는 커밋은 `-c maintenance.autoDetach=false -c gc.autoDetach=false`로 실행해 정리가 끝난 뒤에 돌아옵니다. 값은 `core/git_engine.FOREGROUND_MAINTENANCE`에 있고, `daily-precedent-update.yml`의 커밋은 같은 옵션을 직접 적습니다.
-- 정리를 끄지 않으며 정리를 시작하는 기준(`gc.auto`, `gc.autoPackLimit`)도 그대로입니다. 정리가 도는 커밋은 그만큼 오래 걸립니다.
+- 정리를 끄지 않으며 정리를 시작하는 기준(git 2.47에서는 `gc.auto`와 `gc.autoPackLimit`)도 그대로입니다. 정리가 도는 커밋은 그만큼 오래 걸립니다. 정리가 실패해도 커밋은 성공합니다.
+- 이 커밋이 시작한 정리만 기다립니다. 옵션 없이 부른 다른 git이나 강제로 끝난 앞 실행의 정리가 아직 돌고 있으면 커밋이 실패할 수 있습니다. 그 정리가 끝난 뒤 다시 실행합니다.
+- 정리 중에 SIGKILL이나 메모리 부족으로 git이 끝나면 `.git/objects/maintenance.lock`이 남을 수 있습니다. 그 뒤에도 커밋은 되지만 자동 정리는 알림 없이 건너뜁니다. 그 저장소를 쓰는 git 프로세스가 없는지 확인한 뒤 이 파일을 지웁니다.
 - 저장소와 사용자의 git 설정 파일은 바꾸지 않습니다. 이미 준 `GIT_CONFIG_*` 값도 적용되지만, 두 옵션이 같은 이름의 값보다 우선합니다.
 - `git commit`을 새로 부르는 수집 코드는 이 옵션을 함께 씁니다.
 - 재현: `python -m pytest tests/test_core/test_foreground_maintenance.py --basetemp=<새 전용 경로>`

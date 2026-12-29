@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 _LITERAL_PATHS = {"GIT_LITERAL_PATHSPECS": "1", "GIT_GLOB_PATHSPECS": "0", "GIT_ICASE_PATHSPECS": "0"}
 
 # After a commit, Git 2.47 expires the reflog in the background. That process holds HEAD.lock, so the next
-# commit fails (#284). These options make the commit wait until the automatic maintenance ends.
+# commit can fail (#284). These options make the commit wait until the automatic maintenance ends.
 # Git 2.46 and earlier read only the second option.
 FOREGROUND_MAINTENANCE = ["-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false"]
 
