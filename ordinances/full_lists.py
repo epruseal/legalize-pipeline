@@ -8,6 +8,7 @@ import requests
 
 from .config import API_TYPES, STORAGE_TYPES
 from .import_ordinances import _document_key, _is_repeal_revision
+from .moved_ids import MovedRevisions
 
 logger = logging.getLogger(__name__)
 PAGE_ROWS = 500  # The API guide says 100, but the source gives 500. A smaller page ends the list with an error.
@@ -31,49 +32,54 @@ def full_list(fetch: Callable, **options) -> list[dict] | None:
 
 
 def compare(
-    fetch: Callable, serials: Collection[str], versions: dict[str, tuple], date_range: str, see: Callable[[dict], None],
+    fetch: Callable, serials: Collection[str], versions: dict[str, tuple], date_range: str, moved: MovedRevisions,
 ) -> tuple[list[dict], list[dict], set[str]] | None:
     """Return the unpublished revisions to consider, the current list, and the ordinances with a gap between the lists.
 
     Consider a revision that is newer than the publication, or that is in the search period. An ordinance without a
     publication must be in the current list. The baseline omits the ordinances that were repealed before it.
-    ``see`` gets each row of both lists, also when a list is incomplete.
+    ``moved`` gets each received row, also when a list is incomplete.
     """
-    current = full_list(fetch)
+    current = full_list(fetch, keep=moved.see)
     if current is None:
         return None
-    for entry in current:
-        see(entry)
     start, _, end = date_range.partition("~")
     current_ids = {entry["자치법규ID"] for entry in current}
 
+    def new(entry: dict) -> bool:
+        serial = entry.get("자치법규일련번호")
+        return bool(serial) and serial not in serials and entry.get("자치법규종류") not in set(API_TYPES) - set(STORAGE_TYPES)
+
     def keep(entry: dict) -> bool:
-        serial, identity = entry.get("자치법규일련번호"), entry.get("자치법규ID")
-        if not serial or serial in serials or entry.get("자치법규종류") in set(API_TYPES) - set(STORAGE_TYPES):
+        identity = entry.get("자치법규ID")
+        if not new(entry):
             return False
         if identity not in versions:
             return identity in current_ids
         day = "".join(ch for ch in entry.get("공포일자", "") if ch.isdigit())
         return day <= end and (day >= start or _document_key(entry)[1] > versions[identity])
 
-    def see_and_keep(entry: dict) -> bool:
-        see(entry)
-        return keep(entry)
-
     # The full history has about 900,000 rows, so keep only the necessary ones.
-    rows = full_list(fetch, history=True, keep=see_and_keep)
+    rows = full_list(fetch, history=True, keep=lambda entry: moved.see(entry) and keep(entry))
     if rows is None:
         return None
     listed = {entry["자치법규일련번호"] for entry in rows}
+    if targets := moved.unpublished({entry["자치법규ID"] for entry in rows}, current_ids):
+        # The source moved a published revision to these ordinances, so this is not their first publication. Only their
+        # next revision, often a repeal, lets the old ID continue (#285). This is rare, so read the list again.
+        rows += full_list(fetch, history=True, keep=lambda entry: (
+            entry.get("자치법규ID") in targets and new(entry) and entry["자치법규일련번호"] not in listed
+            and _document_key(entry)[1] > targets[entry["자치법규ID"]]
+            and "".join(ch for ch in entry.get("공포일자", "") if ch.isdigit()) <= end)) or []
     gaps = {entry["자치법규ID"] for entry in current if keep(entry) and entry["자치법규일련번호"] not in listed}
     for identity in sorted(gaps):
         logger.error("Hold ordinance ID=%s: the history list does not have its current revision", identity)
     return rows, current, gaps
 
 
-def absent_ids(fetch: Callable, identities: Collection[str]) -> set[str] | None:
+def absent_ids(fetch: Callable, identities: Collection[str], moved: MovedRevisions) -> set[str] | None:
     """Return the ordinances that a second current list also omits. A row that moves between pages can hide one."""
-    current = full_list(fetch)
+    current = full_list(fetch, keep=moved.see)
     return None if current is None else set(identities) - {entry["자치법규ID"] for entry in current}
 
 
