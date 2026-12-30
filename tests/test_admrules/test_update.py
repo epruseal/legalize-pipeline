@@ -6,6 +6,7 @@ from tests.git_fault import new_repo
 
 
 def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
+    from admrules import cache
     from core.attachments import AttachmentCacheError, PreparationOptions
     from tests.test_admrules.test_snapshot import init_repo
     from tests.test_core.test_compiler_integration import git
@@ -26,6 +27,7 @@ def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
         events.append(ids)
         raise AttachmentCacheError("failed")
 
+    monkeypatch.setattr(cache, "list_cached_serials", lambda: ["1", "2"])
     monkeypatch.setattr(update, "prepare_attachments", prepare)
     monkeypatch.setattr(update, "_publish_incremental", lambda *args: pytest.fail("published before preparation"))
     with pytest.raises(AttachmentCacheError):
