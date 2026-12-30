@@ -166,6 +166,7 @@ def import_from_cache(
     check_rendered: Callable[[list[dict], set[str]], list[dict]] | None = None,
     note: str = "",
     listed: dict[str, tuple[str, tuple]] | None = None,
+    moved: tuple[str, str] | None = None,
 ) -> dict[str, int]:
     """Import the cached revisions. ``documents`` is the result of ``_current_paths_by_identity``, if the caller has it.
 
@@ -173,6 +174,7 @@ def import_from_cache(
     ``check_rendered`` gets the revisions to publish and the ordinances that a failed revision holds. It returns the approved ones.
     ``note`` is the last paragraph of each commit message.
     ``listed`` has the ``_document_key`` of the list row of each serial. It gives the order of a detail that the parser refuses.
+    ``moved`` is for ``committed_metadata``. Only ``ordinances.restore`` gives it.
     When a revision fails, the newer ones of its ordinance wait for the next import (#262). ``waiting`` has their serials.
     """
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
@@ -195,7 +197,7 @@ def import_from_cache(
         reset_path_registry(guard.lost_owners() | {path: identity for identity, paths in documents.items() for path in paths})
         entries = _render_candidates(candidates, counters, failed)
         index = SerialIndex() if commit and not skip_dedup else None
-        history = committed_metadata(repo_dir, index=index) if commit and entries else (set(), {})
+        history = committed_metadata(repo_dir, index=index, moved=moved) if commit and entries else (set(), {})
         published = partial(_published_version, repo_dir, latest_paths, uncommitted or {}, guard, history[1])
         held: set[str] = set()
         if commit and failed:

@@ -276,8 +276,7 @@ def newer_revision_in_the_history(source):
     (not_in_the_history, "No commit names MST=60"), (incomplete_list, "Cannot get the full current list"),
     (failed_detail, "MST=10: HTTPError"), (absent_detail, "MST=10: NoResultError"), (other_day, "MST=10: RuntimeError"),
     (other_id, "MST=10: RuntimeError"), (repeal_and_enact, "MST=10 is a repeal"), (repeal_only_in_the_list, "MST=10 is a repeal"), (repeal_only_in_the_detail, "MST=10 is a repeal"), (used_path, "path of a document to restore is in use"), (changed_document, "differ from HEAD"),
-    (revision_of_another_document, "ID=A MST=20 has a document"),
-    (quoted_revision_of_another_document, "ID=A MST=20 has a document"), (has_an_older_document, "ID=A MST=10 has a document"),
+    (has_an_older_document, "ID=A MST=10 has a document"),
     (newer_revision_in_the_history, "newer revision of ordinance ID=A"),
 ])
 def test_doubt_changes_nothing(overwritten, fault, reason):
@@ -338,3 +337,14 @@ def test_failed_commit_names_the_ordinances_that_are_left(overwritten, monkeypat
     assert owners() == {"가 조례": ("B", "20"), "가 조례_7825": ("A", "10")} and git("status", "--porcelain") == ""
     restore.restore(repository(), ["C"], commit=True)
     assert owners()["다 조례"] == ("C", "40")
+
+
+@pytest.mark.parametrize("fault", [revision_of_another_document, quoted_revision_of_another_document])
+def test_moved_revision_of_an_ordinance_that_is_not_current(overwritten, fault):
+    """B is not in the current list, so it needs no document."""
+    source, _ = overwritten
+    identities = fault(source)
+    before = git("rev-parse", "HEAD").strip()
+    paths = restore.restore(repository(), identities, commit=True)
+    assert owners() == {"가 조례": ("A", "20")}
+    assert git("diff", "--name-status", before, "HEAD").splitlines() == [f"M\t{path}" for path in paths]
