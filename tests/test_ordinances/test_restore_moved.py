@@ -2,12 +2,12 @@
 
 import pytest
 
-from ordinances import import_ordinances, restore
+from ordinances import fetch_cache, import_ordinances, restore
 from tests.test_ordinances.test_full_lists import late  # noqa: F401
 from tests.test_ordinances.test_incomplete_lists import world  # noqa: F401
 from tests.test_ordinances.test_moved_ids import move
 from tests.test_ordinances.test_not_found import period, repository, site  # noqa: F401
-from tests.test_ordinances.test_restore import git, owners
+from tests.test_ordinances.test_restore import git, old_commit, owners
 
 A = {"가 조례": ("A", "10")}
 WRONG = {**A, "나 조례": ("C", "15"), "라 조례": ("B", "20")}
@@ -189,6 +189,20 @@ def test_failure_of_the_second_commit(misplaced, monkeypatch, caplog, error, sto
     assert owners() == CORRECT and run() == []
 
 
+@pytest.mark.parametrize("raw", [None, b""])
+def test_first_revision_without_a_commit_or_an_error(misplaced, monkeypatch, caplog, raw):
+    """The import skips a detail that it cannot find in the cache, and it counts no error."""
+    before = state()
+    read = import_ordinances.iter_cached_entries
+    with monkeypatch.context() as patch:
+        patch.setattr(import_ordinances, "iter_cached_entries", lambda limit, serials: (
+            (key, raw if key.endswith("16") else detail) for key, detail in read(limit, serials)))
+        with pytest.raises(SystemExit):
+            restore.restore(repository(), ["C", "B"], commit=True)
+    assert state() == before
+    assert "only with these ordinances: B, C" in caplog.text
+
+
 # The refusals
 
 
@@ -198,6 +212,51 @@ def without_the_old_id(source):
 
 def two_ids(source):
     source.rows.append({**source.rows[-1], "자치법규ID": "D"})
+    return ["C", "B"]
+
+
+def two_ids_of_the_lost_revision(source):
+    source.rows.append({**source.rows[-2], "자치법규ID": "D"})
+    assert source.rows[-1]["자치법규일련번호"] == "16"
+    return ["C", "B"]
+
+
+def lost_document_without_a_commit(source):
+    """A killed run left revision 16 in the work tree, and Git does not show new files."""
+    head = git("rev-parse", "HEAD").strip()
+    old_commit(source, "16")
+    git("reset", "-q", "--mixed", head)
+    git("config", "status.showUntrackedFiles", "no")
+    assert git("status", "--porcelain") == "" and owners()["다 조례"] == ("B", "16")
+    return ["C"]
+
+
+def newer_document_of_the_new_id_with_an_old_commit(source):
+    """The commit of the document has no date line, as many old commits, and its own date is earlier."""
+    path = repository() / f"{FOLDER}/나 조례/본문.md"
+    path.write_text(path.read_text().replace("20260903", "20260930").replace("2026-09-03", "2026-09-30"))
+    git("commit", "-qam", "나 조례")
+    return ["C", "B"]
+
+
+def copy_of_the_document(source, identity):
+    path = repository() / f"{FOLDER}/라 조례/본문.md"
+    other = path.parent.with_name("라 조례_2") / path.name
+    other.parent.mkdir()
+    other.write_text(path.read_text().replace("자치법규ID: 'B'", f"자치법규ID: '{identity}'"))
+    git("add", "-A")
+    git("commit", "-qm", "라 조례")
+    return ["C", "B"]
+
+
+def two_documents_of_the_revision(source):
+    return copy_of_the_document(source, "D")
+
+
+def document_without_an_id(source):
+    copy_of_the_document(source, "")
+    git("rm", "-q", f"{FOLDER}/라 조례/본문.md")
+    git("commit", "-qm", "라 조례")
     return ["C", "B"]
 
 
@@ -235,6 +294,10 @@ def two_moves(source):
 
 @pytest.mark.parametrize("fault, reason", [
     (without_the_old_id, "Also give --id B"), (two_ids, "gives MST=20 to ordinance ID=D"),
+    (two_ids_of_the_lost_revision, "gives MST=16 to ordinance ID=D"),
+    (lost_document_without_a_commit, "are not the documents of HEAD"),
+    (newer_document_of_the_new_id_with_an_old_commit, "is newer than the row"),
+    (two_documents_of_the_revision, "ID=C MST=20 has a document"), (document_without_an_id, "ID=C MST=20 has a document"),
     (newer_revision_of_the_new_id, "No commit names MST=35"),
     (older_document_of_the_new_id_moved_too, "gives MST=15 to ordinance ID=D"),
     (waiting_revision_that_the_update_refuses, "the update cannot publish"),
@@ -257,5 +320,24 @@ def test_newer_document_of_the_new_id(misplaced):
     assert run(moved=1) == ["35"]
     before = state()
     with pytest.raises(SystemExit, match="has a document"):
+        restore.restore(repository(), ["C"], commit=True)
+    assert state() == before
+
+
+def test_current_list_that_omits_the_old_id(misplaced, monkeypatch):
+    """A row moved between two pages: another row is there two times, and the total is correct."""
+    source, run = misplaced
+    search = fetch_cache.search_ordinances
+
+    def answer(**options):
+        result = search(**options)
+        if source.searches.count("current") == 1:
+            rows = result["ordinances"]
+            result["ordinances"] = [rows[0] if row["자치법규ID"] == "B" else row for row in rows]
+        return result
+    monkeypatch.setattr(fetch_cache, "search_ordinances", answer)
+    source.searches.clear()
+    before = state()
+    with pytest.raises(SystemExit, match="ID=B is not in the first current list"):
         restore.restore(repository(), ["C"], commit=True)
     assert state() == before

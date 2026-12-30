@@ -23,11 +23,12 @@ from .api_client import live_detail, validate_recovery
 from .config import ORDINANCE_REPO
 from .converter import parse_ordinance_xml, reset_path_registry, xml_to_markdown
 from .fetch_cache import _QuotaBatch, fetch_all_current
-from .full_lists import full_list
+from .full_lists import absent_ids, full_list
 from .git_engine import committed_metadata
 from .import_ordinances import (
     _document_key, _frontmatter_from_markdown, _is_repeal_revision, import_from_cache,
 )
+from .moved_ids import MovedRevisions
 
 logger = logging.getLogger(__name__)
 DOCUMENTS = ":(glob)**/본문.md"
@@ -100,27 +101,39 @@ def _find_move(rows: list[dict], documents: list[_Document]) -> _Move | None:
     return move
 
 
-def _check_move(move: _Move, rows: list[dict], entries: list[dict], documents: list[_Document], history: tuple[set[str], dict]) -> None:
-    """Stop if the correction could remove a current document, or if it could leave the old ordinance without one."""
-    old, new = move.document.identity, move.row["자치법규ID"]
-    # The new revision also removes the older documents of its ordinance.
-    replaced = {move.document.serial} | {document.serial for document in documents if document.identity == new}
+def _check_owners(rows: list[dict], move: _Move | None, entries: list[dict], documents: list[_Document]) -> None:
+    """Stop if the current list gives a revision to restore, or a document to remove, to another ordinance."""
+    owners = {row["자치법규일련번호"]: row["자치법규ID"] for row in rows}
+    if move:  # The new revision also removes the older documents of its ordinance.
+        owners |= {document.serial: document.identity for document in documents if document.identity == move.row["자치법규ID"]}
     for entry in entries:
-        if entry["자치법규일련번호"] in replaced and entry["자치법규ID"] != new:
-            raise SystemExit(f"The current list gives MST={entry['자치법규일련번호']} to ordinance ID={entry['자치법규ID']}, "
-                             f"but its document would be removed for ID={new}. Nothing is changed.")
-    if move.document.version > _document_key(move.row)[1]:
-        raise SystemExit(f"The document {move.document.path} is newer than the row of the source. Nothing is changed.")
+        owner = owners.get(serial := entry["자치법규일련번호"], entry["자치법규ID"])
+        if entry["자치법규ID"] != owner:
+            raise SystemExit(f"The current list gives MST={serial} to ordinance ID={entry['자치법규ID']}, not only to ID={owner}. "
+                             "Nothing is changed.")
+
+
+def _check_move(move: _Move, rows: list[dict], entries: list[dict], documents: list[_Document], history: tuple[set[str], dict]) -> None:
+    """Stop if the correction could remove a newer document, or if it could leave the old ordinance without a document."""
+    old, new = move.document.identity, move.row["자치법규ID"]
+    for document in documents:
+        if (document == move.document or document.identity == new) and document.version > _document_key(move.row)[1]:
+            raise SystemExit(f"The document {document.path} is newer than the row of the source. Nothing is changed.")
     if old in [row["자치법규ID"] for row in rows]:
         return
+    current = [entry for entry in entries if entry["자치법규ID"] == old]
+    # A row that moves between two pages can hide the old ID, as for a repeal.
+    if not current and absent_ids(fetch_all_current, {old}, MovedRevisions(())) != {old}:
+        raise SystemExit(f"Ordinance ID={old} is not in the first current list, and a second list does not confirm this. "
+                         "Nothing is changed.")
     published = {document.serial for document in documents if document.identity == old}
-    for entry in entries:
-        if entry["자치법규ID"] != old or entry["자치법규일련번호"] in published:
+    for entry in current:
+        if entry["자치법규일련번호"] in published:
             continue
         if entry["자치법규일련번호"] in history[0]:
             raise SystemExit(f"Ordinance ID={old} would have no document, because its current revision is already in the history. "
                              f"Also give --id {old}. Nothing is changed.")
-        if _document_key(entry)[1] <= max(history[1].get(old, ()), move.document.version):
+        if _document_key(entry)[1] <= history[1].get(old, ()):
             raise SystemExit(f"Ordinance ID={old} would have no document, because the update cannot publish its current revision. "
                              "Nothing is changed.")
 
@@ -131,12 +144,16 @@ def _check_repository(repo: Path, rows: list[dict], entries: list[dict]) -> tupl
     if _git(repo, "status", "--porcelain", "--", DOCUMENTS):
         raise SystemExit("The work tree has documents that differ from HEAD. Nothing is changed.")
     documents = _published_documents(repo)
+    committed = {path for path in _git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD").split("\0") if path.split("/")[-1] == "본문.md"}
+    if committed != {document.path for document in documents}:  # The status can omit new files.
+        raise SystemExit("The documents in the work tree are not the documents of HEAD. Nothing is changed.")
     serials, newest = history = committed_metadata(repo)
     for row in rows:
         if (serial := row["자치법규일련번호"]) not in serials:
             raise SystemExit(f"No commit names MST={serial} of ordinance ID={row['자치법규ID']}, so this is not a lost document. "
                              "Nothing is changed.")
     move = _find_move(rows, documents)
+    _check_owners(rows, move, entries, documents)
     if move:
         _check_move(move, rows, entries, documents, history)
         newest = committed_metadata(repo, moved=move.document[1:3])[1]
@@ -181,6 +198,10 @@ def _expected_changes(repo: Path, path: str, old: list[str]) -> set[str]:
     return {f"{'M' if path in old else 'A'}\t{path}", *(f"D\t{other}" for other in old if other != path)}
 
 
+def _changes(repo: Path, before: str) -> set[str]:
+    return set(_git(repo, "diff", "--name-status", "--no-renames", before, "HEAD").splitlines())
+
+
 def restore(repo: Path, identities: list[str], *, commit: bool = False) -> list[str]:
     """Return the paths of the restored documents. Without ``commit``, change neither the repository nor the details."""
     identities = list(dict.fromkeys(identities))
@@ -212,11 +233,12 @@ def restore(repo: Path, identities: list[str], *, commit: bool = False) -> list[
                 note = MOVED_NOTE.format(old=move.document.identity, new=move.row["자치법규ID"])
             errors = import_from_cache(repo, commit=True, serials=group, skip_dedup=True, documents=documents, note=note,
                                        moved=move.document[1:3] if move else None)["errors"]
-            if errors:
+            # The import can also skip a revision without an error. Then the moved document must stay.
+            if errors or not set().union(*(expected[serial] for serial in group)) <= _changes(repo, before):
                 break
             documents.update({owner[serial]: [paths[serial]] for serial in group})
     finally:  # An exception must also show what is left.
-        changes = set(_git(repo, "diff", "--name-status", "--no-renames", before, "HEAD").splitlines())
+        changes = _changes(repo, before)
         done = {serial for serial, lines in expected.items() if lines <= changes}
         left = [owner[serial] for serial in paths if serial not in done]
         failed = bool(left or errors or changes != set().union(*expected.values()))
@@ -230,7 +252,7 @@ def restore(repo: Path, identities: list[str], *, commit: bool = False) -> list[
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Publish again current ordinances whose documents another ordinance removed")
+    parser = argparse.ArgumentParser(description="Publish again current ordinances whose documents another ordinance removed, or have the old ID")
     parser.add_argument("--repo", type=Path, default=ORDINANCE_REPO)
     parser.add_argument("--id", dest="identities", action="append", required=True, help="자치법규ID. Repeatable.")
     parser.add_argument("--commit", action="store_true", help="Add the commits. Without it, only check and show the paths.")
