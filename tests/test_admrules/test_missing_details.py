@@ -69,13 +69,15 @@ each_mode = pytest.mark.parametrize("prepare", [False, True], ids=["off", "prepa
 @admrules_only
 @each_mode
 @pytest.mark.parametrize("scope", PARTIAL)
-def test_partial_update_publishes_the_other_rules_and_fails(daily, update_run, scope, prepare):  # noqa: F811
+@pytest.mark.parametrize("commit", [False, True], ids=["files", "commit"])
+def test_partial_update_publishes_the_other_rules_and_fails(daily, update_run, commit, scope, prepare):  # noqa: F811
     source = daily[3]
     update_run.lose("501")
-    code, stats, names = update_run(*PARTIAL[scope], prepare=prepare)
-    assert (code, stats["fetch_errors"], stats["committed"], stats["errors"], names) == (1, 1, 1, 0, ["나 지침"])
-    assert source["requests"] == [GOOD] * prepare
-    assert ("변환상태: 변환됨" in "".join(bodies(update_run.repo).values()).replace("'", "")) == prepare
+    code, stats, names = update_run(*PARTIAL[scope], prepare=prepare, commit=commit)
+    assert (code, stats["fetch_errors"], stats["written"], stats["committed"], stats["errors"]) == (1, 1, 1, int(commit), 0)
+    assert names == ["나 지침"] and source["requests"] == [GOOD] * prepare
+    if commit:
+        assert ("변환상태: 변환됨" in "".join(bodies(update_run.repo).values()).replace("'", "")) == prepare
 
 
 @admrules_only
@@ -99,6 +101,35 @@ def test_full_run_continues_after_a_known_failure_of_an_old_revision(update_run,
     known("401")
     code, stats, names = update_run(prepare=prepare, commit=commit)
     assert (code, stats["fetch_errors"], stats["written"], names) == (0, 0, 2, ["가 지침", "나 지침"])
+
+
+@admrules_only
+@each_mode
+@pytest.mark.parametrize("commit", [False, True], ids=["files", "commit"])
+def test_full_run_still_stops_at_an_unregistered_failure_of_an_old_revision(update_run, commit, prepare):
+    """The preparation skips the revision without an error, so the run must stop before it."""
+    update_run.older.append({"행정규칙ID": "R1", "행정규칙일련번호": "401", "현행연혁구분": "연혁", "제개정구분명": "일부개정",
+                             "발령일자": "20190101"})
+    update_run.lose("401")
+    head = git(update_run.repo, "rev-parse", "HEAD")
+    code, _, names = update_run(prepare=prepare, commit=commit)
+    assert str(code).startswith("RuntimeError: Incomplete administrative rule update: 1 detail failures")
+    assert names == [] and git(update_run.repo, "rev-parse", "HEAD") == head
+
+
+@admrules_only
+@each_mode
+@pytest.mark.parametrize("scope", PARTIAL)
+def test_partial_update_still_stops_at_a_detail_without_a_result(daily, update_run, monkeypatch, scope, prepare):  # noqa: F811
+    """Only a full run can hold the rule (#272)."""
+    (cache.CACHE_DIR / "501.xml").unlink()
+
+    def no_result(*args, **kwargs):
+        raise api_client.NoResultError("no detail")
+    monkeypatch.setattr(fetch_cache, "get_admrule_detail", no_result)
+    monkeypatch.setattr(fetch_cache, "sleep", lambda seconds: None)
+    code, _, names = update_run(*PARTIAL[scope], prepare=prepare)
+    assert code.startswith("NoResultError: Missing live details") and names == [] and daily[3]["requests"] == []
 
 
 @admrules_only
@@ -133,7 +164,11 @@ def test_preparation_includes_a_retired_detail(daily, update_run):  # noqa: F811
     (cache.CACHE_DIR / "retired").mkdir()
     (cache.CACHE_DIR / "601.xml").rename(cache.CACHE_DIR / "retired/601.xml")
     update_run.lose("501")
-    code, _, names = update_run("--limit", "5", prepare=True)
+    (cache.CACHE_DIR / "retired").chmod(0o300)  # The import can read the file, but nobody can list the folder.
+    try:
+        code, _, names = update_run("--limit", "5", prepare=True)
+    finally:
+        (cache.CACHE_DIR / "retired").chmod(0o700)
     assert (code, names, daily[3]["requests"]) == (1, ["나 지침"], [GOOD])
 
 

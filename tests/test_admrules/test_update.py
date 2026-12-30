@@ -27,7 +27,7 @@ def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
         events.append(ids)
         raise AttachmentCacheError("failed")
 
-    monkeypatch.setattr(cache, "list_cached_serials", lambda: ["1", "2"])
+    monkeypatch.setattr(cache, "get_detail", lambda serial: b"detail")
     monkeypatch.setattr(update, "prepare_attachments", prepare)
     monkeypatch.setattr(update, "_publish_incremental", lambda *args: pytest.fail("published before preparation"))
     with pytest.raises(AttachmentCacheError):

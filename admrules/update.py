@@ -344,8 +344,9 @@ def run(
 def _prepare_attachments(serials: list[str], options: PreparationOptions):
     """Prepare the attachments of the revisions with a detail. The import also skips a revision without one (#301)."""
     from . import cache
-    available = set(cache.list_cached_serials())
-    return prepare_attachments(ATTACHMENT_CORPUS, [serial for serial in dict.fromkeys(serials) if serial in available], options)
+    # Read the detail as the import does. A folder that cannot be listed must not hide a detail.
+    available = [serial for serial in dict.fromkeys(serials) if cache.get_detail(serial) is not None]
+    return prepare_attachments(ATTACHMENT_CORPUS, available, options)
 
 
 def _decide(run: source_run.SourceRun, repo: Path, serials: list[str], selection: dict, unpublished: set[str],

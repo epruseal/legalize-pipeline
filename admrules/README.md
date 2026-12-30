@@ -58,8 +58,8 @@ A full fetch with `--published-repo` can record it under `unresolved_history` in
 
 The next full fetch requests it again. In all other cases the page is an error.
 
-`data/known_detail_failures.yaml` has exceptions for three published revisions that return this error page (#45).
-A published revision cannot become unresolved history. Each exception matches only the digest of the page and has an expiration date.
+`data/known_detail_failures.yaml` has exceptions for three revisions that return this error page (#45).
+Only the repository before the replacement of 2026-12-28 has a publication of them. The current repository does not have them (#247). Each exception matches only the digest of the page and has an expiration date.
 The collector counts them as `known_failures` and requests them on each full fetch.
 Do not add a no-result response to this file. An exception cannot bypass the detail of a listed current rule.
 
@@ -306,17 +306,21 @@ compiler의 `admrules/tests/python_parity.rs`는 갈리는 입력에서 두 프�
 
 ## 자동 첨부 준비
 
-`admrules.update --prepare-attachments`는 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 전체 증분 게시에서는 이미 게시한 과거 판을 빼고 준비합니다. 상세를 받지 못한 판도 뺍니다(아래 "받지 못한 상세" 절). 첨부의 확정된 실패는 상태를 적고 게시하며, 일시 오류와 손상된 캐시는 import와 게시를 차단합니다(루트 `README.md`의 자동 첨부 준비 절). 묶음 원문의 링크 없는 파일은 게시를 막지 않습니다. 끝날 때의 요약에 `without a link`로 따로 셉니다. 현행 문서를 원천에 맞춰 정정할 때(원 게시 충돌과 ID 재발급 포함)의 원천 증거 검증은 `수집실패`와 링크 없는 첨부를 계속 거부합니다. 그래서 첨부를 켜면, 확정 실패한 첨부가 있는 현행 문서를 정정해야 하는 날에는 그 실행 전체가 `RebuildRequired`로 멈춥니다(#189). 기존 worktree 검증, fast-forward 및 `RebuildRequired`는 유지합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
+`admrules.update --prepare-attachments`는 snapshot 확정 뒤 import 대상과 snapshot 현행 일련번호의 합집합을 준비합니다. 전체 증분 게시에서는 이미 게시한 과거 판을 빼고 준비합니다. 상세가 없는 판도 뺍니다(아래 "받지 못한 상세" 절). 첨부의 확정된 실패는 상태를 적고 게시하며, 일시 오류와 손상된 캐시는 import와 게시를 차단합니다(루트 `README.md`의 자동 첨부 준비 절). 묶음 원문의 링크 없는 파일은 게시를 막지 않습니다. 끝날 때의 요약에 `without a link`로 따로 셉니다. 현행 문서를 원천에 맞춰 정정할 때(원 게시 충돌과 ID 재발급 포함)의 원천 증거 검증은 `수집실패`와 링크 없는 첨부를 계속 거부합니다. 그래서 첨부를 켜면, 확정 실패한 첨부가 있는 현행 문서를 정정해야 하는 날에는 그 실행 전체가 `RebuildRequired`로 멈춥니다(#189). 기존 worktree 검증, fast-forward 및 `RebuildRequired`는 유지합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
 
 실패 재시도에는 `--retry-failed-attachments`를 명시합니다. 변환기와 timeout, 모의 시험 명령 및 미완료 운영 전환 절차는 루트 `README.md`의 자동 첨부 준비 절을 따릅니다.
 
 ## 받지 못한 상세
 
-첨부 준비를 켜거나 꺼도 결과와 종료 코드가 같습니다(#301).
+첨부의 일시 오류나 손상된 첨부 캐시가 없으면, 첨부 준비를 켜거나 꺼도 게시할 판과 종료 코드가 같습니다(#301). 처리는 받지 못한 까닭과 실행의 종류에 따라 다릅니다.
 
-- **부분 갱신(`--limit`, `--knd`, `--org`):** 상세 요청이 실패하면 그 판만 빼고 나머지를 게시합니다. `fetch_errors`로 세고 1로 끝납니다.
-- **전체 실행:** 상세 요청이 하나라도 실패하면 `Incomplete administrative rule update`로 멈추고 아무것도 게시하지 않습니다.
-- **알려진 실패(`data/known_detail_failures.yaml`):** 그 판만 빼고 나머지를 게시합니다. 실패로 세지 않으므로 이것만으로는 종료 코드가 1이 되지 않습니다. 전체 실행에서 현행 판의 상세가 없으면 등록했어도 멈춥니다.
+| 까닭 | 부분 갱신(`--limit`, `--knd`, `--org`) | 전체 실행 |
+|---|---|---|
+| 요청 실패 | 그 판만 빼고 나머지를 게시합니다. `fetch_errors`로 세고 1로 끝납니다. | `Incomplete administrative rule update`로 멈추고 게시하지 않습니다. |
+| 무결과 | `Missing live details`로 멈추고 게시하지 않습니다. | `--commit`이면 그 규칙을 보류합니다("판단할 수 없는 규칙의 보류" 절). 아니면 멈춥니다. |
+| 알려진 실패(`data/known_detail_failures.yaml`) | 그 판만 빼고 나머지를 게시합니다. 실패로 세지 않습니다. | 게시하지 않은 과거 판이면 부분 갱신과 같습니다. 현행 판, 현행 판보다 늦게 발령된 판과 보류 중인 판이면 등록했어도 멈춥니다. |
+
+빠진 판보다 새로운 판은 기다리지 않고 게시합니다. 나중에 원천이 빠진 판을 주면 그 판은 복구 대기에 들어갑니다("누락 이력 복구 대기" 절). 순서대로 게시하려면 요청이 성공할 때까지 부분 갱신을 `--commit`으로 실행하지 않습니다.
 
 ## Attachment originals (optional)
 
