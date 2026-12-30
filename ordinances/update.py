@@ -373,7 +373,7 @@ def _changed_repeals(rendered: list[dict], published: _Publication, allowed: dic
 
 
 def _recheck_missing_repeals(
-    rows: list[dict], workers: int, published: _Publication,
+    rows: list[dict], current: list[dict], workers: int, published: _Publication,
 ) -> tuple[set[str], set[str], int, int, int]:
     """Get the details of the held repeals that are not in the history. Return the serials that still wait.
 
@@ -390,33 +390,37 @@ def _recheck_missing_repeals(
     if absent:
         cache.save_held_revisions([row for row in cache.load_held_revisions() if row["자치법규일련번호"] not in absent])
     # An error is a failure of a reviewed revision. The cache can then have an old detail.
-    older = set() if errors else {row["자치법규일련번호"] for row in rows if row["자치법규일련번호"] not in absent
-                                  and _is_before_publication(row, failures.get(row["자치법규일련번호"]), versions)}
+    older = set()
+    if not errors:
+        listed = {row.get("자치법규일련번호"): row for row in current}
+        for serial, row in ((row["자치법규일련번호"], row) for row in rows if row["자치법규일련번호"] not in absent):
+            if _is_before_publication([row, listed.get(serial, row)], failures.get(serial), versions):
+                older.add(serial)
     waiting = serials - absent - older
     if waiting:
         logger.error("Hold ordinances with unconfirmed historical repeals: MST=%s", _first(sorted(waiting)))
     return waiting, older, cached, fetched, errors
 
 
-def _is_before_publication(row: dict, failure: str | None, versions: dict[str, tuple]) -> bool:
+def _is_before_publication(rows: list[dict], failure: str | None, versions: dict[str, tuple]) -> bool:
     """Tell whether the publication has a later date than a held revision after a new request for its detail.
 
-    The new detail decides. The recorded row decides only after a 404 without a detail in the cache, as in ``run``.
-    A date that is equal, missing or not valid is not proof.
+    The new detail decides. The rows, from the record and from the current list, decide only after a 404 without a
+    detail in the cache. A date that is equal, missing or not valid is not proof.
     """
-    raw = cache.get_detail(row["자치법규일련번호"], historical=True)
+    raw = cache.get_detail(rows[0]["자치법규일련번호"], historical=True)
     if raw is None and failure == "HTTP 404":
-        fields = row
+        sources = rows
     elif raw is not None and failure is None:
         try:
-            fields = parse_ordinance_xml(raw)["metadata"]
+            sources = [parse_ordinance_xml(raw)["metadata"]]
         except (ElementTree.ParseError, ValueError):
             return False
     else:
         return False
-    identity, (date, _) = _document_key(fields)
-    newest = versions.get(identity, (NO_DATE,))[0]
-    return identity == row["자치법규ID"] and NO_DATE not in (date, newest) and date < newest
+    dates = [_document_key(fields)[1][0] for fields in sources]
+    newest = versions.get(rows[0]["자치법규ID"], (NO_DATE,))[0]
+    return NO_DATE not in (*dates, newest) and max(dates) < newest
 
 
 def _late_and_older(rows: list[dict], published: _Publication) -> set[str]:
@@ -547,7 +551,8 @@ def run(
         missing_repeals = [row for row in entries if row.get("자치법규일련번호") in unlisted
                            and "폐지" in (row.get("제개정구분명") or "폐지")]  # A row without the kind can be a repeal.
         if missing_repeals:
-            waiting, too_old, check_cached, check_fetched, check_errors = _recheck_missing_repeals(missing_repeals, workers, published)
+            waiting, too_old, check_cached, check_fetched, check_errors = _recheck_missing_repeals(
+                missing_repeals, current_entries, workers, published)
             blocked = {row["자치법규ID"] for row in missing_repeals if row["자치법규일련번호"] in waiting}
             checked = set(_current_serials(missing_repeals))
             entries = [row for row in entries if row.get("자치법규일련번호") not in checked and row["자치법규ID"] not in blocked]
