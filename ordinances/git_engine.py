@@ -125,7 +125,14 @@ def commit_ordinance_deletion(
     )
 
 
-def committed_metadata(repo: Path, *, index: SerialIndex | None = None) -> tuple[set[str], dict[str, tuple[str, int]]]:
+def committed_metadata(
+    repo: Path, *, index: SerialIndex | None = None, moved: tuple[str, str] | None = None,
+) -> tuple[set[str], dict[str, tuple[str, int]]]:
+    """Return the committed serials and the newest version of each ordinance.
+
+    ``moved`` is the ID and the serial of a revision that the source later gave to another ordinance. It is not a version
+    of this one (#299).
+    """
     if not (repo / ".git").exists():
         return set(), {}
     if index:
@@ -172,7 +179,7 @@ def committed_metadata(repo: Path, *, index: SerialIndex | None = None) -> tuple
                 break
         if serial:
             serials.add(serial)
-        if identity:
+        if identity and (identity, serial) != moved:
             version = date, int(serial) if serial.isdecimal() else 2**63 - 1
             latest[identity] = max(latest.get(identity, version), version)
     if index and (result.stderr or not _plain_history(repo)):
