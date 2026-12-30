@@ -31,16 +31,19 @@ def full_list(fetch: Callable, **options) -> list[dict] | None:
 
 
 def compare(
-    fetch: Callable, serials: Collection[str], versions: dict[str, tuple], date_range: str,
+    fetch: Callable, serials: Collection[str], versions: dict[str, tuple], date_range: str, see: Callable[[dict], None],
 ) -> tuple[list[dict], list[dict], set[str]] | None:
     """Return the unpublished revisions to consider, the current list, and the ordinances with a gap between the lists.
 
     Consider a revision that is newer than the publication, or that is in the search period. An ordinance without a
     publication must be in the current list. The baseline omits the ordinances that were repealed before it.
+    ``see`` gets each row of both lists, also when a list is incomplete.
     """
     current = full_list(fetch)
     if current is None:
         return None
+    for entry in current:
+        see(entry)
     start, _, end = date_range.partition("~")
     current_ids = {entry["자치법규ID"] for entry in current}
 
@@ -53,8 +56,12 @@ def compare(
         day = "".join(ch for ch in entry.get("공포일자", "") if ch.isdigit())
         return day <= end and (day >= start or _document_key(entry)[1] > versions[identity])
 
+    def see_and_keep(entry: dict) -> bool:
+        see(entry)
+        return keep(entry)
+
     # The full history has about 900,000 rows, so keep only the necessary ones.
-    rows = full_list(fetch, history=True, keep=keep)
+    rows = full_list(fetch, history=True, keep=see_and_keep)
     if rows is None:
         return None
     listed = {entry["자치법규일련번호"] for entry in rows}
