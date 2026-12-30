@@ -6,7 +6,8 @@ import sys
 
 import pytest
 
-from ordinances import cache, import_ordinances
+from core import attachments
+from ordinances import cache, import_ordinances, update
 from tests.test_ordinances.test_full_lists import documents, late, older_row  # noqa: F401
 from tests.test_ordinances.test_incomplete_lists import world  # noqa: F401
 from tests.test_ordinances.test_not_found import held, period, repository, site  # noqa: F401
@@ -341,3 +342,98 @@ def test_import_continues_after_a_document_that_is_the_same(imported, site):  # 
     subprocess.run(["git", "-C", str(repository()), "commit", "-q", "--amend", "-m", "가 조례\n\n자치법규ID: A"], check=True)
     put("20", "A", "가 조례", "20260920")
     assert run(serials=site[1]) == (["20"], 0)
+
+
+@pytest.fixture
+def prepared(monkeypatch, attachment_store):
+    """Replace the download and kordoc. Return the keys that the run requests."""
+    keys = []
+
+    def download(self, url):
+        keys.append(attachments.link_key(url))
+        return attachments.FetchResult("ok", 1, b"%PDF " + keys[-1].encode(), "pdf")
+    monkeypatch.setattr(attachments.Fetcher, "download", download)
+    monkeypatch.setattr(attachments, "kordoc_version", lambda executable: "test")
+    monkeypatch.setattr(attachments, "_run_kordoc", lambda *args: ("ok", "변환 본문\n"))
+    return keys
+
+
+def with_key(source, serial):
+    """Give the detail of one revision its own attachment. The key is the serial."""
+    raw = source.request("", {"MST": serial}).content.decode()
+    source.status[serial] = raw.replace("</자치법규>", f"""<별표단위><별표번호>1</별표번호><별표첨부파일명>
+        http://www.law.go.kr/flDownload.do?gubun=ELIS&amp;flSeq={serial}&amp;flNm=test</별표첨부파일명></별표단위></자치법규>""")
+    assert source.status[serial] != raw
+
+
+def test_unreadable_detail_does_not_stop_the_attachment_preparation(late, prepared, attachment_store):  # noqa: F811
+    """#291."""
+    source, run = late
+    for serial, identity, name, day in (("20", "A", "가 조례", "20260920"), ("30", "A", "가 조례", "20260921"),
+                                        ("40", "A", "가 조례", "20260922"), ("50", "B", "나 조례", "20260921")):
+        source.add(serial, identity, name, day)
+        with_key(source, serial)
+    readable = source.status["30"]
+    source.status["30"] = spoil(readable.encode()).decode()
+    assert run("--prepare-attachments", code=1, missing=1) == ["20", "50"] and clean()
+    assert "30" not in prepared and not attachment_store.dir("30").exists()
+    source.status["30"] = readable
+    assert run("--prepare-attachments") == ["30", "40"] and sorted(set(prepared)) == ["20", "30", "40", "50"]
+
+
+@pytest.mark.parametrize("change", [
+    spoil,
+    lambda raw: raw[:-20],
+    lambda raw: raw.replace(b'encoding="UTF-8"', b'encoding="x-invalid"'),
+    lambda raw: raw.replace(b'encoding="UTF-8"', b'encoding="EUC-KR"'),
+    lambda raw: raw.replace("<자치법규일련번호>20<".encode(), "<자치법규일련번호>21<".encode()),
+    lambda raw: raw.replace("<자치법규일련번호>20<".encode(), "<자치법규일련번호>21<".encode()).replace(">조례<".encode(), ">기타<".encode()),
+], ids=["number", "incomplete", "unknown-encoding", "multi-byte-encoding", "serial", "serial-and-type"])
+def test_preparation_without_a_commit_continues_after_an_unusable_cached_detail(late, prepared, monkeypatch, caplog, change):  # noqa: F811
+    """This run does not request a cached detail again, so the cache can also have damaged XML or another revision."""
+    source, _ = late
+    for serial, identity, name in (("20", "A", "가 조례"), ("50", "B", "나 조례")):
+        source.add(serial, identity, name, "20261005")
+        with_key(source, serial)
+    cache.put_detail("20", change(source.status["20"].encode()), historical=True)
+    monkeypatch.setattr(sys, "argv", [argument for argument in sys.argv if argument != "--commit"] + ["--prepare-attachments"])
+    with pytest.raises(SystemExit) as stop:
+        update.main()
+    assert str(stop.value).startswith("Ordinance update failed: errors=1, ") and "'errors': 1" in caplog.text
+    assert prepared == ["50"] and documents() == ["가 조례", "나 조례"]
+
+
+@pytest.mark.parametrize("encoding", ["x-invalid", "EUC-KR"])
+@pytest.mark.parametrize("prepare", [False, True])
+def test_old_cache_file_with_an_unusable_encoding_does_not_stop_the_run(late, prepared, monkeypatch, prepare, encoding):  # noqa: F811
+    """The file has the serial as its name, but nothing proves that it has this revision. The run requests the detail."""
+    source, _ = late
+    for serial, identity, name in (("20", "A", "가 조례"), ("50", "B", "나 조례")):
+        source.add(serial, identity, name, "20261005")
+        with_key(source, serial)
+    cache.put_detail("20", source.status["20"].encode().replace(b"UTF-8", encoding.encode()))
+    assert cache.get_detail("20", historical=True) is None
+    monkeypatch.setattr(sys, "argv", [argument for argument in sys.argv if argument != "--commit"]
+                        + ["--prepare-attachments"] * prepare)
+    update.main()
+    assert documents() == ["가 조례", "나 조례"] and prepared == ["20", "50"] * prepare
+
+
+@pytest.mark.parametrize("fault", ["damaged", "pending"])
+def test_attachment_cache_stops_the_run_with_an_unreadable_detail(late, prepared, attachment_store, monkeypatch, fault):  # noqa: F811
+    source, _ = late
+    for serial, identity, name in (("20", "A", "가 조례"), ("50", "B", "나 조례")):
+        source.add(serial, identity, name, "20261005")
+        with_key(source, serial)
+    source.status["20"] = spoil(source.status["20"].encode()).decode()
+    if fault == "damaged":
+        attachment_store.write("50", "meta.json", "[]")
+    else:
+        monkeypatch.setattr(attachments.Fetcher, "download",
+                            lambda self, url: attachments.FetchResult("failed", 3, reason="http_503"))
+    head = subprocess.run(["git", "-C", str(repository()), "rev-parse", "HEAD"], check=True, capture_output=True).stdout
+    sys.argv.append("--prepare-attachments")
+    with pytest.raises(attachments.AttachmentCacheError if fault == "damaged" else attachments.AttachmentPending):
+        update.main()
+    assert clean() and head == subprocess.run(["git", "-C", str(repository()), "rev-parse", "HEAD"], check=True,
+                                              capture_output=True).stdout
