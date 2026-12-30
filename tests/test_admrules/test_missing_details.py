@@ -135,3 +135,20 @@ def test_preparation_includes_a_retired_detail(daily, update_run):  # noqa: F811
     update_run.lose("501")
     code, _, names = update_run("--limit", "5", prepare=True)
     assert (code, names, daily[3]["requests"]) == (1, ["나 지침"], [GOOD])
+
+
+@admrules_only
+def test_full_run_prepares_a_detail_that_only_this_run_has(daily, update_run):  # noqa: F811
+    """The cache folder gets the new detail after the publication."""
+    (cache.CACHE_DIR / "601.xml").unlink()
+    received = []
+
+    def prepare(corpus, ids, options):
+        received.extend(ids)
+        assert not (cache.CACHE_DIR / "601.xml").exists()
+        return attachments.prepare_attachments(corpus, ids, options)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(update, "prepare_attachments", prepare)
+        code, _, names = update_run(prepare=True)
+    assert (code, names) == (0, ["가 지침", "나 지침"]) and sorted(received) == ["501", "601"]
+    assert GOOD in daily[3]["requests"] and (cache.CACHE_DIR / "601.xml").exists()
