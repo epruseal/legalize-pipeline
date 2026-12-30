@@ -429,8 +429,9 @@ def test_older_revision_with_another_name_is_reported(partial):
 
 
 def test_move_in_the_list_of_the_search_period(partial, caplog):
-    """The name is the same, but the date search has the moved revision with its new ID."""
+    """The name is the same, and only the date search has the moved revision with its new ID."""
     source, run, options, errors = partial
+    source.unlisted.add("20")
     move(source, "20", "C")
     source.rows[-1]["공포일자"] = "20261002"
     source.add("30", "B", "나 규칙", "20261005")
