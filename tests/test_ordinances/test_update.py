@@ -63,7 +63,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
     monkeypatch.setattr(
         update,
         "fetch_history_for_entries",
-        lambda entries, types: calls.append(("history", entries, types))
+        lambda entries, types, see: calls.append(("history", entries, types, see))
         or ([
             {"자치법규ID": "1", "자치법규일련번호": "old", "자치법규명": "이전 조례", "공포일자": "20200101"},
             {"자치법규ID": "1", "자치법규일련번호": "current", "자치법규명": "현재 조례", "공포일자": "20260101"},
@@ -94,6 +94,8 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
         "errors": 7,
         "missing": 2,
     }
+    see = calls[0][2].pop("see")
+    assert see.__name__ == "see" and calls[1][3] == see  # Both searches record the received rows (#285).
     assert calls[0] == ("fetch", ["조례"], {"org": "11", "sborg": "110", "max_entries": 10, "date_range": "20260101~20260115"})
     assert calls[2][0] == "details"
     assert [entry["자치법규일련번호"] for entry in calls[2][1]] == ["old", "current"]
