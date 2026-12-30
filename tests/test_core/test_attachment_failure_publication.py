@@ -82,7 +82,7 @@ def daily(request, tmp_path, monkeypatch, attachment_store):
                 for serial, name in (("501", "가 조례"), ("601", "나 조례"))]
         monkeypatch.setattr(update, "fetch_all_current",
                         lambda *args, keep=None, **kw: ([row for row in rows if keep is None or keep(row)], True))
-        monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: (rows, set()))
+        monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: (rows, set()))
         monkeypatch.setattr(update, "fetch_details", lambda *args, **kw: Counter())
 
         def run():

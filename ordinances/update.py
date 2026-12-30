@@ -212,7 +212,7 @@ class _Publication:
         versions += [(identity, _document_key(_frontmatter_from_markdown(self._repo / path))[1])
                      for identity, paths in self.documents.items() for path in paths[1:]]
         versions += [(identity, version) for identity, paths in self.lost.items() for version in paths.values()]
-        return MovedRevisions({(identity, str(version[1])): version for identity, version in versions}, self.versions)
+        return MovedRevisions((identity, str(version[1])) for identity, version in versions)
 
     def has_only_names(self, identity: str, names: set[str]) -> bool:
         """Tell whether the names are the names of all documents of the ordinance in HEAD.
@@ -399,6 +399,14 @@ def _changed_repeals(rendered: list[dict], published: _Publication, allowed: dic
     return changed
 
 
+def _warn_moved(found: dict[str, dict[str, list[str]]]) -> int:
+    """Report the published documents to which the source gave another ID. Return their number (#285)."""
+    moves = [f"MST={serial} from ID={identity} to ID={'/'.join(others)}"
+             for identity, serials in found.items() for serial, others in serials.items()]
+    logger.warning("The source gave another ID to %s published ordinance documents: %s", len(moves), _first(moves))
+    return len(moves)
+
+
 def _hold_moved(entries: list[dict], protected: dict[str, dict[str, list[str]]], selected: Collection[str]) -> int:
     """Report the ordinances that must wait, because their next revision would remove the document of another one (#285)."""
     waiting: dict[str, dict[str, bool]] = {}
@@ -556,10 +564,10 @@ def run(
     else:
         if complete_run:
             logger.error("The full lists are not available. This run uses the search period. It holds late ordinances and final repeals.")
-        current_entries, complete = fetch_all_current(types, org=org, sborg=sborg, max_entries=limit, date_range=date_range)
-        entries, held = fetch_history_for_entries(current_entries, types) if current_entries else ([], set())
-        for entry in current_entries + entries if commit else []:
-            moved.see(entry)
+        see = moved.see if moved else None
+        current_entries, complete = fetch_all_current(types, org=org, sborg=sborg, max_entries=limit, date_range=date_range,
+                                                      see=see)
+        entries, held = fetch_history_for_entries(current_entries, types, see=see) if current_entries else ([], set())
         in_history = set(_current_serials(entries))
         if not entries:
             entries = current_entries
@@ -571,7 +579,7 @@ def run(
     entries, held_before = _add_held_rows(entries, published.serials, every=complete_run) if commit else (entries, set())
     if commit:
         # An ordinance can leave the current list while it waits. Do not publish it for the first time then.
-        left = {entry["자치법규일련번호"] for entry in entries if entry.get("자치법규일련번호") in held_before - listed
+        left = {entry["자치법규일련번호"] for entry in entries if entry.get("자치법규일련번호") in held_before
                 and entry["자치법규ID"] not in current_ids and entry["자치법규ID"] not in published.versions}
         if left:
             logger.info("%s held ordinance revisions wait, because their new ordinances are not in the current list: MST=%s",
@@ -600,11 +608,8 @@ def run(
         entries = entries + [entry for entry in pending if entry["자치법규일련번호"] not in selected]
     moved_counts: dict[str, int] = {}
     if commit:
-        if documents := moved.documents():
-            moved_counts["moved"] = len(documents)
-            logger.warning("The source gave another ID to %s published ordinance documents: %s", len(documents), _first(
-                [f"MST={serial} from ID={identity} to ID={'/'.join(others)}" for (identity, serial), others in documents.items()]))
-        if protected := moved.protected():
+        if protected := moved.found():
+            moved_counts["moved"] = _warn_moved(protected)
             rows = [entry for entry in entries if entry["자치법규ID"] in protected]
             selected = {*_import_serials(rows, published, date_range, held=held_before), *_current_serials(pending)}
             if count := _hold_moved(rows, protected, selected):
@@ -659,7 +664,9 @@ def run(
                 absent = full_lists.absent_ids(fetch_all_current, removed, moved)
                 complete = absent is not None
                 removed = absent or set()
-                if protected := moved.protected():  # The second list can show another move.
+                if (found := moved.found()) != protected:  # The second list can show another move.
+                    protected = found
+                    moved_counts["moved"] = _warn_moved(protected)
                     if count := _hold_moved(rows, protected, selected):
                         moved_counts["moved_held"] = moved_counts.get("moved_held", 0) + count
                         waiting_rows = {row["자치법규일련번호"] for row in rows if row["자치법규ID"] in protected}

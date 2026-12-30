@@ -40,19 +40,15 @@ def compare(
     publication must be in the current list. The baseline omits the ordinances that were repealed before it.
     ``moved`` gets each received row, also when a list is incomplete.
     """
-    current = full_list(fetch, keep=moved.see)
+    current = full_list(fetch, see=moved.see)
     if current is None:
         return None
     start, _, end = date_range.partition("~")
     current_ids = {entry["자치법규ID"] for entry in current}
 
-    def new(entry: dict) -> bool:
-        serial = entry.get("자치법규일련번호")
-        return bool(serial) and serial not in serials and entry.get("자치법규종류") not in set(API_TYPES) - set(STORAGE_TYPES)
-
     def keep(entry: dict) -> bool:
-        identity = entry.get("자치법규ID")
-        if not new(entry):
+        serial, identity = entry.get("자치법규일련번호"), entry.get("자치법규ID")
+        if not serial or serial in serials or entry.get("자치법규종류") in set(API_TYPES) - set(STORAGE_TYPES):
             return False
         if identity not in versions:
             return identity in current_ids
@@ -60,17 +56,10 @@ def compare(
         return day <= end and (day >= start or _document_key(entry)[1] > versions[identity])
 
     # The full history has about 900,000 rows, so keep only the necessary ones.
-    rows = full_list(fetch, history=True, keep=lambda entry: moved.see(entry) and keep(entry))
+    rows = full_list(fetch, history=True, see=moved.see, keep=keep)
     if rows is None:
         return None
     listed = {entry["자치법규일련번호"] for entry in rows}
-    if targets := moved.unpublished({entry["자치법규ID"] for entry in rows}, current_ids):
-        # The source moved a published revision to these ordinances, so this is not their first publication. Only their
-        # next revision, often a repeal, lets the old ID continue (#285). This is rare, so read the list again.
-        rows += full_list(fetch, history=True, keep=lambda entry: (
-            entry.get("자치법규ID") in targets and new(entry) and entry["자치법규일련번호"] not in listed
-            and _document_key(entry)[1] > targets[entry["자치법규ID"]]
-            and "".join(ch for ch in entry.get("공포일자", "") if ch.isdigit()) <= end)) or []
     gaps = {entry["자치법규ID"] for entry in current if keep(entry) and entry["자치법규일련번호"] not in listed}
     for identity in sorted(gaps):
         logger.error("Hold ordinance ID=%s: the history list does not have its current revision", identity)
@@ -79,7 +68,7 @@ def compare(
 
 def absent_ids(fetch: Callable, identities: Collection[str], moved: MovedRevisions) -> set[str] | None:
     """Return the ordinances that a second current list also omits. A row that moves between pages can hide one."""
-    current = full_list(fetch, keep=moved.see)
+    current = full_list(fetch, see=moved.see)
     return None if current is None else set(identities) - {entry["자치법규ID"] for entry in current}
 
 

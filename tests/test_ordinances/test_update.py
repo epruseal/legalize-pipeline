@@ -22,7 +22,7 @@ def test_preparation_excludes_deferred_and_no_result(tmp_path, monkeypatch, fail
 
     entries = [{"자치법규ID": serial, "자치법규일련번호": serial} for serial in ["1", "2", "3"]]
     monkeypatch.setattr(update, "fetch_all_current", lambda *args, **kwargs: (entries, True))
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: (entries, set()))
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: (entries, set()))
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
     monkeypatch.setattr(update, "_committed_metadata", lambda repo: (set(), {}))
     monkeypatch.setattr(update, "_deferred_serials", lambda serials: {"2"})
@@ -479,7 +479,7 @@ def listed_update(tmp_path, monkeypatch):
         "666": {"expires_on": "2000-01-01", "expected_error": "broken", "reason": "test"},
     }
     monkeypatch.setattr(detail_failure_allowlist, "load_allowlist", lambda: failures)
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: (entries, set()))
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: (entries, set()))
     calls = []
 
     def fail(identity, *, mst, refresh=False, **kwargs):
@@ -510,7 +510,7 @@ def _old_revision(monkeypatch):
 
     old = {"자치법규ID": "2000111", "자치법규일련번호": "777", "공포일자": "20200101"}
     current = {"자치법규ID": "2000111", "자치법규일련번호": "12345", "공포일자": "20261011"}
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: ([old, current], set()))
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: ([old, current], set()))
     return SAMPLE_XML.replace("12345", "777").replace("20210930", "20200101").encode()
 
 
@@ -597,7 +597,7 @@ def test_update_publishes_normal_revision_beside_listed_gap(tmp_path, monkeypatc
         {"자치법규ID": "99", "자치법규일련번호": "555"},
         {"자치법규ID": "2000111", "자치법규일련번호": "12345"},
     ]
-    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args: (entries, set()))
+    monkeypatch.setattr(update, "fetch_history_for_entries", lambda *args, **kwargs: (entries, set()))
     monkeypatch.setattr(detail_failure_allowlist, "is_listed", lambda serial: serial == "555")
     stats = update.run(repo=repo, commit=True)
     assert stats["missing"] == stats["fetch_errors"] == stats["errors"] == 0
