@@ -6,8 +6,9 @@ from tests.git_fault import new_repo
 
 
 def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
+    from admrules import cache
     from core.attachments import AttachmentCacheError, PreparationOptions
-    from tests.test_admrules.test_snapshot import init_repo
+    from tests.test_admrules.test_snapshot import detail, init_repo
     from tests.test_core.test_compiler_integration import git
 
     init_repo(tmp_path)
@@ -20,12 +21,13 @@ def test_prepare_snapshot_union_before_publication(tmp_path, monkeypatch):
     events = []
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [{"행정규칙일련번호": "1"}])
     monkeypatch.setattr(update, "fetch_details", lambda *args, **kwargs: Counter())
-    monkeypatch.setattr(update, "write_current_snapshot", lambda *args, **kwargs: events.append("snapshot") or {"rules": {"id": "2"}, "observed_on": "2026-01-01", "refreshed_details": 0})
+    monkeypatch.setattr(update, "write_current_snapshot", lambda *args, **kwargs: events.append("snapshot") or {"rules": {"123": "2"}, "observed_on": "2026-01-01", "refreshed_details": 0})
 
     def prepare(corpus, ids, options):
         events.append(ids)
         raise AttachmentCacheError("failed")
 
+    monkeypatch.setattr(cache, "get_detail", detail)
     monkeypatch.setattr(update, "prepare_attachments", prepare)
     monkeypatch.setattr(update, "_publish_incremental", lambda *args: pytest.fail("published before preparation"))
     with pytest.raises(AttachmentCacheError):

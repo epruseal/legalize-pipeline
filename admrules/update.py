@@ -341,6 +341,14 @@ def run(
         source_run.active.reset(token)
 
 
+def _prepare_attachments(serials: list[str], options: PreparationOptions):
+    """Prepare the attachments of the revisions with a detail. The import also skips a revision without one (#301)."""
+    from . import cache
+    # Read the detail as the import does. A folder that cannot be listed must not hide a detail.
+    available = [serial for serial in dict.fromkeys(serials) if cache.get_detail(serial) is not None]
+    return prepare_attachments(ATTACHMENT_CORPUS, available, options)
+
+
 def _decide(run: source_run.SourceRun, repo: Path, serials: list[str], selection: dict, unpublished: set[str],
             attachment_preparation):
     """Decide what the run changes for each rule, and return the attachment failures. A ``Hold`` names a rule without a decision."""
@@ -351,8 +359,7 @@ def _decide(run: source_run.SourceRun, repo: Path, serials: list[str], selection
     if attachment_preparation is not None:
         # A published past revision is not rendered again.
         selected = [serial for serial in serials if serial in unpublished]
-        failures = prepare_attachments(ATTACHMENT_CORPUS, list(dict.fromkeys([*selected, *selection["rules"].values()])),
-                                       attachment_preparation)
+        failures = _prepare_attachments([*selected, *selection["rules"].values()], attachment_preparation)
         run.forget_rendering()
     run.select_corrections(repo, selection)
     return failures
@@ -430,8 +437,8 @@ def _collect(repo, limit, workers, commit, knd, org, days, attachment_preparatio
     if run is None and attachment_preparation is not None:
         # A published past revision is not rendered again.
         selected = [serial for serial in import_serials if unpublished is None or serial in unpublished]
-        selected = list(dict.fromkeys(selected + (list(selection["rules"].values()) if full_run else [])))
-        attachment_failures = prepare_attachments(ATTACHMENT_CORPUS, selected, attachment_preparation)
+        attachment_failures = _prepare_attachments([*selected, *(selection["rules"].values() if full_run else [])],
+                                                   attachment_preparation)
     if run is not None:
         for item in selection.get("held", []):
             logger.warning("Hold admrule id=%s serial=%s (%s) since=%s unpublished=%s: %s", ",".join(item["ids"]),
@@ -499,7 +506,8 @@ def main() -> None:
     except RebuildRequired as exc:
         raise SystemExit(str(exc)) from exc
     report_partial_fetch("Administrative rules", stats)
-    if stats.get("errors") or stats.get("recovery_pending") or stats.get("held"):
+    # A full run stops at a fetch error. A partial update publishes the other rules, and then fails (#301).
+    if stats.get("errors") or stats.get("fetch_errors") or stats.get("recovery_pending") or stats.get("held"):
         raise SystemExit(f"Administrative rule update incomplete: {stats}")
 
 

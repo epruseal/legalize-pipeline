@@ -14,8 +14,8 @@
 # Loader: admrules/detail_failure_allowlist.py
 
 entries:
-  # The source answers these published revisions with its XML error page (#45). They have a publication,
-  # so a full fetch cannot record them as unresolved history.
+  # The source answers these revisions with its XML error page (#45). Only the repository before the replacement
+  # of 2026-12-28 has a publication of them. The current repository does not have them (#247).
   - serial: "2000000002205"
     reason: "upstream_html_error_page"
     expected_error:
