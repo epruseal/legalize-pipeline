@@ -266,9 +266,7 @@ def test_newer_revision_of_the_new_id_does_not_end_the_hold(published, period, k
     move(source, "20", "C")
     source.add("30", "B", "다 조례", "20261005")
     source.add("35", "C", "마 규칙", "20261006", kind)
-    selected = ["35"] if known or kind != "폐지" else []  # A new ordinance must be in the current list.
-    if kind == "폐지제정" and not known:
-        selected = []
+    selected = ["35"] if known or kind == "일부개정" else []  # A new ordinance must be in the current list.
     assert run(code=3, moved=1, moved_held=1) == selected
     assert owners()["나 규칙"] == ("B", "20")
     period("20261101~20261111")
