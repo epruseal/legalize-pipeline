@@ -88,10 +88,12 @@ def fetch_all_current(
     check_quota: bool = False,
     require_complete: bool = False,
     keep: Callable[[dict], bool] | None = None,
+    see: Callable[[list[dict]], None] | None = None,
 ) -> tuple[list[dict], bool]:
     """Fetch ordinance list pages and filter selected types client-side. Tell if the list is complete.
 
     ``keep`` selects the rows to return. The full history does not fit in the memory of the server.
+    ``see`` gets all rows of each received page before any check or filter.
 
     The law.go.kr ordinance ``knd`` parameter has shown inconsistent behavior
     during probes. Fetching unfiltered pages once and classifying by
@@ -105,7 +107,7 @@ def fetch_all_current(
     quota = _QuotaBatch()
 
     def fetch_page(page: int) -> dict:
-        return search_ordinances(
+        result = search_ordinances(
             page=page,
             display=display,
             org=org,
@@ -114,6 +116,9 @@ def fetch_all_current(
             nw="2" if history else "1",
             on_request_attempt=quota.record_attempt,
         )
+        if see:  # Here, a failure of another page does not lose this one.
+            see(result["ordinances"])
+        return result
 
     def append_page(result: dict, page: int) -> None:
         if require_complete and (
@@ -185,10 +190,12 @@ def fetch_history_for_entries(
     ordinance_types: list[str] | None = None,
     *,
     display: int = 100,
+    see: Callable[[list[dict]], None] | None = None,
 ) -> tuple[list[dict], set[str]]:
     """Fetch full ``nw=2`` history for the identities represented by entries.
 
     Also return the identities with an incomplete list. The caller must not publish them (#212).
+    ``see`` gets all rows of each received page, also those of other identities.
     """
     wanted = set(ordinance_types or API_TYPES)
     history_entries: list[dict] = []
@@ -219,6 +226,8 @@ def fetch_history_for_entries(
                                            on_request_attempt=quota.record_attempt)
             finally:
                 quota.flush()
+            if see:
+                see(result["ordinances"])
             for candidate in result["ordinances"]:
                 serial = str(candidate.get("자치법규일련번호", ""))
                 if (

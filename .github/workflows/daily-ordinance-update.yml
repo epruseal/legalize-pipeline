@@ -123,5 +123,5 @@ jobs:
       - name: Report incomplete update
         if: ${{ steps.update.outputs.incomplete == 'true' }}
         run: |
-          echo "::error::The update did not publish some revisions: a source list was incomplete, the source gave no detail, a newer revision is already published, or there were too many changes. It published the other ordinances. See the step \"Run ordinances update\"."
+          echo "::error::The update did not publish some revisions: a source list was incomplete, the source gave no detail, a newer revision is already published, there were too many changes, or a revision waits because the lists and the details do not agree or the source moved an ID. It published the other ordinances. See the step \"Run ordinances update\"."
           exit 1

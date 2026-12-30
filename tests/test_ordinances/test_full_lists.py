@@ -43,7 +43,8 @@ def late(site, period, caplog, monkeypatch):  # noqa: F811
         assert status == code, caplog.text
         text = re.search(r"ordinance update done: (\{.*\})", caplog.text)[1]
         stats = {name: int(count) for name, count in re.findall(r"'(\w+)': (\d+)", text)}
-        names = ("list_errors", "held", "dropped", "missing", "late_limited", "repeals_limited", "repeals_changed")
+        names = ("list_errors", "held", "dropped", "missing", "late_limited", "repeals_limited", "repeals_changed",
+                 "moved", "moved_held", "renamed_held")
         assert {name: stats[name] for name in names if stats.get(name)} == expected
         after = serials()
         assert after[:len(before)] == before
