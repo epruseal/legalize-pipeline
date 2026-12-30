@@ -33,7 +33,7 @@ from .moved_ids import MovedRevisions
 logger = logging.getLogger(__name__)
 DOCUMENTS = ":(glob)**/본문.md"
 NOTE = "복구: 다른 자치법규의 커밋이 없앤 현행 문서를 다시 게시합니다(legalize-pipeline #277)."
-MOVED_NOTE = "정정: 원천이 자치법규ID를 {old}에서 {new}로 바꾼 판의 문서를 다시 게시합니다(legalize-pipeline #299)."
+MOVED_NOTE = "정정: 원천이 자치법규ID를 바꾼 판의 문서를 다시 게시합니다({old} -> {new}, legalize-pipeline #299)."
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -220,9 +220,10 @@ def restore(repo: Path, identities: list[str], *, commit: bool = False) -> list[
     for serial, lines in expected.items():
         logger.info("%s ordinance ID=%s MST=%s: %s", "Restore" if commit else "Would restore", owner[serial], serial,
                     ", ".join(line.replace("\t", " ") for line in sorted(lines)))
-    if not commit:
-        return list(paths.values())
     before = _git(repo, "rev-parse", "HEAD").strip()
+    if not commit:
+        logger.info("HEAD is %s. Nothing is changed. Give --commit to add the commits.", before)
+        return list(paths.values())
     for serial, raw in details.items():
         cache.put_detail(serial, raw, historical=True)
     errors = 1
@@ -247,7 +248,7 @@ def restore(repo: Path, identities: list[str], *, commit: bool = False) -> list[
                          before, ", ".join(left) or "none")
     if failed:
         raise SystemExit(1)
-    logger.info("Restored %s ordinance documents after %s", len(done), before)
+    logger.info("Restored %s ordinance documents. HEAD was %s and is now %s.", len(done), before, _git(repo, "rev-parse", "HEAD").strip())
     return list(paths.values())
 
 

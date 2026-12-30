@@ -1,8 +1,10 @@
 """Correct the document of a revision to which the source later gave another 자치법규ID (#299). The source is fake."""
 
+import sys
+
 import pytest
 
-from ordinances import fetch_cache, import_ordinances, restore
+from ordinances import fetch_cache, git_engine, import_ordinances, rebuild, restore, update
 from tests.test_ordinances.test_full_lists import late  # noqa: F401
 from tests.test_ordinances.test_incomplete_lists import world  # noqa: F401
 from tests.test_ordinances.test_moved_ids import move
@@ -70,17 +72,19 @@ def fail(monkeypatch, serial, error=OSError):
 
 
 @pytest.mark.parametrize("identities", [["C", "B"], ["B", "C"]])
-def test_correction(misplaced, caplog, identities):
+def test_correction(misplaced, monkeypatch, caplog, identities):
     source, run = misplaced
     before, old = git("rev-parse", "HEAD").strip(), blobs()
     expected = [f"A\t{FOLDER}/다 조례/본문.md", f"D\t{FOLDER}/나 조례/본문.md", f"M\t{FOLDER}/라 조례/본문.md"]
     first = state()
-    restore.restore(repository(), identities)
-    assert state() == first
+    monkeypatch.setattr(sys, "argv", ["restore", "--repo", str(repository()), *(f"--id={identity}" for identity in identities)])
+    restore.main()  # The command only shows the changes without --commit.
+    assert state() == first and f"HEAD is {before}. Nothing is changed." in caplog.text
     assert all(line.replace("\t", " ") in caplog.text for line in expected)
     restore.restore(repository(), identities, commit=True)
     assert owners() == CORRECT and changes(before) == expected
     assert "not complete" not in caplog.text
+    assert f"HEAD was {before} and is now {git('rev-parse', 'HEAD').strip()}." in caplog.text
     assert git("merge-base", before, "HEAD").strip() == before and git("status", "--porcelain") == ""
     assert git("log", "--reverse", "--format=%as", f"{before}..HEAD").split() == ["2026-09-04", "2026-09-10"]
     # The first commit only adds the lost document.
@@ -88,7 +92,7 @@ def test_correction(misplaced, caplog, identities):
     assert blobs()["가 조례"] == old["가 조례"] and blobs()["하 조례"] == old["하 조례"]
     messages = git("log", "--reverse", "--format=%B%x00", f"{before}..HEAD").split("\0")
     assert restore.NOTE in messages[0]
-    assert "정정: 원천이 자치법규ID를 B에서 C로 바꾼 판의 문서를 다시 게시합니다(legalize-pipeline #299)." in messages[1]
+    assert "정정: 원천이 자치법규ID를 바꾼 판의 문서를 다시 게시합니다(B -> C, legalize-pipeline #299)." in messages[1]
 
 
 def test_updates_after_the_correction(misplaced):
@@ -144,6 +148,30 @@ def test_new_name_is_the_name_of_the_restored_document(misplaced):
     restore.restore(repository(), ["C", "B"], commit=True)
     found = owners()
     assert found.pop("다 조례") == ("B", "16") and sorted(found.values()) == [("A", "10"), ("C", "20")]
+
+
+def test_only_this_command_ignores_the_moved_revision(misplaced, monkeypatch):
+    """The other commands count revision 20 for B, as before."""
+    source, run = misplaced
+    serials, newest = git_engine.committed_metadata(repository())
+    assert newest["B"][1] == 20
+    assert git_engine.committed_metadata(repository(), moved=("B", "20")) == (serials, {**newest, "B": ("2026-09-04", 16)})
+    calls = []
+
+    def committed_metadata(repo, **options):
+        calls.append(options.get("moved"))
+        return git_engine.committed_metadata(repo, **options)
+    monkeypatch.setattr(import_ordinances, "committed_metadata", committed_metadata)
+    monkeypatch.setattr(update, "_committed_metadata", committed_metadata)
+    source.add("40", "D", "바 조례", "20261005")
+    assert run(moved=1) == ["40"]
+    monkeypatch.setattr(sys, "argv", ["import_ordinances", "--repo", str(repository()), "--commit"])
+    import_ordinances.main()
+    assert len(calls) >= 3 and set(calls) == {None}
+    assert rebuild.main is import_ordinances.main
+    calls.clear()
+    restore.restore(repository(), ["C", "B"], commit=True)
+    assert calls == [("B", "20")] * 2
 
 
 # An incomplete correction
