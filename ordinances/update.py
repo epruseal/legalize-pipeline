@@ -21,6 +21,7 @@ from .converter import UnsupportedOrdinanceType, parse_ordinance_xml, require_st
 from .fetch_cache import fetch_all_current, fetch_details, fetch_history_for_entries
 from .import_ordinances import (
     NO_DATE, REPEAL_AND_ENACT, _current_paths_by_identity, _document_key, _frontmatter_from_markdown, _is_repeal_detail, import_from_cache,
+    parse_revision,
 )
 from .git_engine import committed_metadata as _committed_metadata
 
@@ -643,16 +644,19 @@ def run(
             withheld.update(rejected)
         return [entry for entry in rendered if entry["identity"] not in changed]
 
-    storage_excluded = set()
+    storage_excluded, unreadable = set(), set()
     if attachment_preparation is not None:
         for serial in selected_serials:
             raw = cache.get_detail(serial, historical=True)
             if raw:
                 try:
-                    require_storage_type(parse_ordinance_xml(raw)["metadata"])
+                    require_storage_type(parse_revision(raw, serial)["metadata"])
                 except UnsupportedOrdinanceType:
                     storage_excluded.add(serial)
-        attachment_failures = prepare_attachments(ATTACHMENT_CORPUS, [f"history/{serial}" for serial in selected_serials if serial not in storage_excluded], attachment_preparation)
+                except Exception:  # The import reads the detail with the same function and reports the error (#291).
+                    unreadable.add(serial)
+        prepared = [f"history/{serial}" for serial in selected_serials if serial not in storage_excluded | unreadable]
+        attachment_failures = prepare_attachments(ATTACHMENT_CORPUS, prepared, attachment_preparation)
     import_stats = import_from_cache(
         repo,
         limit=None,

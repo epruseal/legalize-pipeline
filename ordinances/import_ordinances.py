@@ -132,11 +132,23 @@ class _OlderRevision(ValueError):
     """The repository has a newer revision. This is not a failure of the revision, so the next ones do not wait."""
 
 
+def parse_revision(raw: bytes, serial: str) -> dict:
+    """Parse the detail of the revision ``serial``. Refuse a detail of another revision."""
+    detail = parse_ordinance_xml(raw)
+    actual_serial = str(detail["metadata"].get("자치법규일련번호", ""))
+    if actual_serial != serial:
+        raise ValueError(
+            f"history cache key {serial} returned invalid "
+            f"자치법규일련번호={actual_serial or '<missing>'}"
+        )
+    return detail
+
+
 def _field_from_raw(raw: bytes, name: str) -> str:
     """Return a field of a detail that ``parse_ordinance_xml`` refuses, or an empty string."""
     try:
         return (parse_xml(raw, context="failed ordinance", strip_nul=True)[0].findtext(f".//{name}") or "").strip()
-    except ElementTree.ParseError:
+    except (ElementTree.ParseError, LookupError, ValueError):  # An unknown encoding is a LookupError.
         pass
     match = re.search(rf"<{name}\s*>\s*(?:<!\[CDATA\[)?\s*([0-9A-Za-z]+)".encode(), raw.replace(b"\0", b""))
     return match[1].decode() if match else ""
@@ -206,15 +218,10 @@ def _select_candidates(
             counters["skipped"] += 1
             continue
         try:
-            detail = parse_ordinance_xml(raw)
             if historical or cache_key.startswith("history/"):
-                expected_serial = cache_key.removeprefix("history/")
-                actual_serial = str(detail["metadata"].get("자치법규일련번호", ""))
-                if actual_serial != expected_serial:
-                    raise ValueError(
-                        f"history cache key {expected_serial} returned invalid "
-                        f"자치법규일련번호={actual_serial or '<missing>'}"
-                    )
+                detail = parse_revision(raw, cache_key.removeprefix("history/"))
+            else:
+                detail = parse_ordinance_xml(raw)
             serial = str(detail["metadata"].get("자치법규일련번호") or cache_key)
             ordinance_id = str(detail["metadata"].get("자치법규ID") or cache_key)
             repeal = _is_repeal_detail(detail)
