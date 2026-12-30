@@ -138,7 +138,28 @@ def test_document_moves_to_the_name_of_the_source(misplaced):
     assert [line[0] for line in changes(before)] == ["A", "D", "M"]
 
 
+def test_new_name_is_the_name_of_the_restored_document(misplaced):
+    source, run = misplaced
+    source.rows[-1]["자치법규명"] = "다 조례"
+    restore.restore(repository(), ["C", "B"], commit=True)
+    found = owners()
+    assert found.pop("다 조례") == ("B", "16") and sorted(found.values()) == [("A", "10"), ("C", "20")]
+
+
 # An incomplete correction
+
+
+def test_other_change_is_reported(misplaced, monkeypatch, caplog):
+    publish = restore.import_from_cache
+
+    def import_from_cache(*args, **options):
+        git("rm", "-q", "--ignore-unmatch", f"{FOLDER}/가 조례/본문.md")
+        git("commit", "-q", "--allow-empty", "-m", "가 조례")
+        return publish(*args, **options)
+    monkeypatch.setattr(restore, "import_from_cache", import_from_cache)
+    with pytest.raises(SystemExit):
+        restore.restore(repository(), ["C", "B"], commit=True)
+    assert "The restoration is not complete" in caplog.text and "only with these ordinances: none" in caplog.text
 
 
 @pytest.mark.parametrize("error, stop", [(OSError, SystemExit), (KeyboardInterrupt, KeyboardInterrupt)])
