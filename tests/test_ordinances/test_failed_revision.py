@@ -385,9 +385,10 @@ def test_unreadable_detail_does_not_stop_the_attachment_preparation(late, prepar
     spoil,
     lambda raw: raw[:-20],
     lambda raw: raw.replace(b'encoding="UTF-8"', b'encoding="x-invalid"'),
+    lambda raw: raw.replace(b'encoding="UTF-8"', b'encoding="EUC-KR"'),
     lambda raw: raw.replace("<자치법규일련번호>20<".encode(), "<자치법규일련번호>21<".encode()),
     lambda raw: raw.replace("<자치법규일련번호>20<".encode(), "<자치법규일련번호>21<".encode()).replace(">조례<".encode(), ">기타<".encode()),
-], ids=["number", "incomplete", "encoding", "serial", "serial-and-type"])
+], ids=["number", "incomplete", "unknown-encoding", "multi-byte-encoding", "serial", "serial-and-type"])
 def test_preparation_without_a_commit_continues_after_an_unusable_cached_detail(late, prepared, monkeypatch, caplog, change):  # noqa: F811
     """This run does not request a cached detail again, so the cache can also have damaged XML or another revision."""
     source, _ = late
@@ -402,16 +403,37 @@ def test_preparation_without_a_commit_continues_after_an_unusable_cached_detail(
     assert prepared == ["50"] and documents() == ["가 조례", "나 조례"]
 
 
-def test_damaged_attachment_cache_stops_the_run_with_an_unreadable_detail(late, prepared, attachment_store):  # noqa: F811
+@pytest.mark.parametrize("encoding", ["x-invalid", "EUC-KR"])
+@pytest.mark.parametrize("prepare", [False, True])
+def test_old_cache_file_with_an_unusable_encoding_does_not_stop_the_run(late, prepared, monkeypatch, prepare, encoding):  # noqa: F811
+    """The file has the serial as its name, but nothing proves that it has this revision. The run requests the detail."""
+    source, _ = late
+    for serial, identity, name in (("20", "A", "가 조례"), ("50", "B", "나 조례")):
+        source.add(serial, identity, name, "20261005")
+        with_key(source, serial)
+    cache.put_detail("20", source.status["20"].encode().replace(b"UTF-8", encoding.encode()))
+    assert cache.get_detail("20", historical=True) is None
+    monkeypatch.setattr(sys, "argv", [argument for argument in sys.argv if argument != "--commit"]
+                        + ["--prepare-attachments"] * prepare)
+    update.main()
+    assert documents() == ["가 조례", "나 조례"] and prepared == ["20", "50"] * prepare
+
+
+@pytest.mark.parametrize("fault", ["damaged", "pending"])
+def test_attachment_cache_stops_the_run_with_an_unreadable_detail(late, prepared, attachment_store, monkeypatch, fault):  # noqa: F811
     source, _ = late
     for serial, identity, name in (("20", "A", "가 조례"), ("50", "B", "나 조례")):
         source.add(serial, identity, name, "20261005")
         with_key(source, serial)
     source.status["20"] = spoil(source.status["20"].encode()).decode()
-    attachment_store.write("50", "meta.json", "[]")
+    if fault == "damaged":
+        attachment_store.write("50", "meta.json", "[]")
+    else:
+        monkeypatch.setattr(attachments.Fetcher, "download",
+                            lambda self, url: attachments.FetchResult("failed", 3, reason="http_503"))
     head = subprocess.run(["git", "-C", str(repository()), "rev-parse", "HEAD"], check=True, capture_output=True).stdout
     sys.argv.append("--prepare-attachments")
-    with pytest.raises(attachments.AttachmentCacheError):
+    with pytest.raises(attachments.AttachmentCacheError if fault == "damaged" else attachments.AttachmentPending):
         update.main()
     assert clean() and head == subprocess.run(["git", "-C", str(repository()), "rev-parse", "HEAD"], check=True,
                                               capture_output=True).stdout

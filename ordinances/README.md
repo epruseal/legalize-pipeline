@@ -224,7 +224,7 @@ python -m ordinances.restore --repo <저장소> --id <자치법규ID> --id <자�
 
 ### 자동 첨부 준비
 
-`ordinances.update --prepare-attachments`는 상세 수신과 유보 판 제외 뒤 실제 import 대상의 첨부를 준비합니다. no-result는 준비와 import에서 제외합니다. 준비와 import는 historical 캐시를 우선하며 일련번호가 일치하는 legacy 캐시만 fallback으로 읽습니다. 첨부의 확정된 실패는 상태를 적고 게시하며, 일시 오류와 손상된 캐시는 게시를 차단합니다(루트 `README.md`의 자동 첨부 준비 절). 상세를 해석하지 못하거나 상세의 일련번호가 다른 판은 첨부 준비에서 빼고, import가 오류로 셉니다. 다른 자치법규는 게시합니다(#291, 위의 "앞 판의 실패" 절). 그 판을 기다리는 더 새 판의 첨부는 미리 준비합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
+`ordinances.update --prepare-attachments`는 상세 수신과 유보 판 제외 뒤 실제 import 대상의 첨부를 준비합니다. no-result는 준비와 import에서 제외합니다. 준비와 import는 historical 캐시를 우선하며 일련번호가 일치하는 legacy 캐시만 fallback으로 읽습니다. 첨부의 확정된 실패는 상태를 적고 게시하며, 일시 오류와 손상된 캐시는 게시를 차단합니다(루트 `README.md`의 자동 첨부 준비 절). 상세를 해석하지 못하거나 상세의 일련번호가 다른 판은 첨부 준비에서 빼고, import가 오류로 셉니다. 다른 자치법규는 게시합니다(#291, 위의 "앞 판의 실패" 절). 상세를 받는 단계에서 거절한 판은 여기까지 오지 않고 수신 실패로 처리합니다. 실패한 판을 기다리는 더 새 판의 첨부는 미리 준비합니다. 기존 `--attachments`는 렌더링 전용이며 기본값은 OFF입니다.
 
 실패 재시도에는 `--retry-failed-attachments`를 명시합니다. 변환기와 timeout, 모의 시험 명령 및 미완료 운영 전환 절차는 루트 `README.md`의 자동 첨부 준비 절을 따릅니다.
 

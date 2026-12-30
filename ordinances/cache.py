@@ -37,7 +37,7 @@ def _serial_from_raw(raw: bytes) -> str:
     try:
         root, _repaired = parse_xml(raw, context="ordinance cache", strip_nul=True)
         return (root.findtext(".//자치법규일련번호") or "").strip()
-    except ElementTree.ParseError:
+    except (ElementTree.ParseError, LookupError, ValueError):  # An unknown encoding is a LookupError.
         return ""
 
 
